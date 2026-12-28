@@ -110,6 +110,22 @@ The [ninfer backend](backends/ninfer.py) uses the same [Qwen chat template](mode
 - **The next screenshot is taken 40 ms after an action** (`settle_ms`), so that the program can draw what the action did. Without a network in between, the model otherwise often sees the old screen and repeats a click or a text.
 - **Nothing is prepared ahead.** ninfer keeps its state at marks in the prompt. While idle, a changing screen is read at most twice a second.
 
+## Run with an OpenAI-compatible server (Mistral-5-Nano)
+
+Use `LIVE_ENGINE=openai` (or [live/openai.sh](openai.sh)) to connect FlashCUA Live to an existing OpenAI-compatible multimodal Chat Completions endpoint—such as an unmodified vLLM server serving `Mistral-5-Nano` (`--tokenizer-mode mistral`)—without PyTorch, Modal, or vLLM source patches.
+
+```bash
+live/openai.sh setup
+OPENAI_BASE_URL=http://127.0.0.1:8000/v1 \
+OPENAI_MODEL=Mistral-5-Nano \
+OPENAI_API_KEY="$YOUR_API_KEY" \
+live/openai.sh serve
+```
+
+- **Coordinates**: The `mistral` profile uses the normalized `0..999` grid (`GRID`) so clicks remain aspect-ratio consistent across resolutions.
+- **Vision sizing**: Screenshots are capped by `OPENAI_MAX_IMAGE_EDGE` (default `1540`) and encoded off the event loop as JPEG (`OPENAI_IMAGE_FORMAT=png` for lossless), cached per frame identity.
+- **Protocol compatibility**: Streams SSE (including multi-line `data:` events) from `/v1/chat/completions` with `stream_options.include_usage`, forwards `reasoning_effort` (default `low`; maps `off` to `none` on the `mistral` profile and omits it on others), never sends `chat_template_kwargs`, and handles both structured `reasoning_content`/`reasoning` and inline `<think>...</think>` blocks safely across chunk boundaries. Non-loopback plaintext `http://` URLs print a stderr warning at startup (credentials redacted); use HTTPS or a private encrypted tunnel.
+
 ## Clients
 
 ### Windows

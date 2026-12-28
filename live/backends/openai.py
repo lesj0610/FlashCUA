@@ -1,0 +1,859 @@
+"""OpenAI-compatible Chat Completions SSE backend for FlashCUA Live.
+
+Supports Mistral-5-Nano (vLLM --tokenizer-mode mistral) and any other
+multimodal model served behind an OpenAI-compatible /v1/chat/completions
+endpoint without modifying the inference server or requiring PyTorch/vLLM.
+
+Needs numpy, Pillow and aiohttp, but neither PyTorch nor a tokenizer.
+"""
+import asyncio
+import base64
+import contextlib
+import io
+import json
+import os
+import signal
+import sys
+import threading
+from collections import OrderedDict
+from urllib.parse import urlsplit
+
+import aiohttp
+from PIL import Image
+
+import models
+import session
+import wire
+from models.common import COLLAPSED
+from session import now
+from . import Delta
+from .rgb import RGBFrames
+
+retry_warmup = False
+
+DEFAULTS = {
+    "full_keep": 4,
+    "ahead": False,
+    "prime": False,
+    "shrink_ahead": False,
+    "settle_ms": 40,
+    "keep": [12, 24],
+    "max_tokens": 512,
+}
+MIN_CONTEXT = 8192
+DEFAULT_CONTEXT = 131072
+DEFAULT_MAX_IMAGE_EDGE = 1540
+DEFAULT_IMAGE_QUALITY = 85
+DEFAULT_IMAGE_FORMAT = "jpeg"
+IMAGE_CACHE_LIMIT = 64
+DRAIN_TIMEOUT_S = 0.08
+_OPEN_THINK = "<think>"
+_CLOSE_THINK = "</think>"
+_THINK_SEP = models.mistral.THINK_SEP
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+class OpenAIError(RuntimeError):
+    """The OpenAI-compatible server refused a request or broke off a stream."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def normalize_base_url(url: str) -> str:
+    """Normalize a server base URL so /models and /chat/completions resolve cleanly."""
+    clean = (url or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    if clean.endswith("/chat/completions"):
+        clean = clean[: -len("/chat/completions")]
+    parsed = urlsplit(clean)
+    if parsed.path in ("", "/"):
+        return clean + "/v1"
+    return clean
+
+
+def safe_url(url: str) -> str:
+    """Return scheme://host[:port] with credentials, path, query, and fragment stripped."""
+    parsed = urlsplit((url or "").strip())
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = f":{parsed.port}" if parsed.port else ""
+    except ValueError:
+        port = ""
+    if parsed.scheme and host:
+        return f"{parsed.scheme}://{host}{port}"
+    return host or "<invalid-url>"
+
+
+def image_tokens(w: int, h: int, patch: int = 28) -> int:
+    """Approximate vision token budget (patch=14, merge=2 -> 28 px effective patch)."""
+    return max(1, -(-w // patch)) * max(1, -(-h // patch))
+
+
+def encode_frame_data_url(
+    frame: session.Frame,
+    max_edge: int = DEFAULT_MAX_IMAGE_EDGE,
+    fmt: str = DEFAULT_IMAGE_FORMAT,
+    quality: int = DEFAULT_IMAGE_QUALITY,
+) -> str:
+    """Encode an RGB Frame into a base64 data URL, capping the long edge if configured."""
+    raw = frame.raw
+    if raw is None:
+        raise OpenAIError(f"Frame {frame.ident} has no raw RGB pixels")
+    img = Image.frombytes("RGB", (frame.w, frame.h), bytes(raw))
+    if max_edge > 0 and max(frame.w, frame.h) > max_edge:
+        scale = max_edge / max(frame.w, frame.h)
+        new_w = max(1, round(frame.w * scale))
+        new_h = max(1, round(frame.h * scale))
+        img = img.resize((new_w, new_h), Image.LANCZOS)
+    buf = io.BytesIO()
+    fmt_lower = (fmt or DEFAULT_IMAGE_FORMAT).strip().lower()
+    if fmt_lower == "png":
+        img.save(buf, format="PNG")
+        mime = "image/png"
+    else:
+        img.save(buf, format="JPEG", quality=int(quality))
+        mime = "image/jpeg"
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _partial_suffix_len(text: str, tag: str) -> int:
+    """Return length of the longest non-empty suffix of `text` that prefixes `tag`."""
+    limit = min(len(text), len(tag) - 1)
+    for size in range(limit, 0, -1):
+        if text.endswith(tag[:size]):
+            return size
+    return 0
+
+
+def _validate_profile(profile: str) -> str:
+    clean = (profile or "mistral").strip()
+    if clean not in models.PROFILES:
+        supported = ", ".join(sorted(models.PROFILES))
+        raise OpenAIError(f"Unknown OPENAI_PROFILE {clean!r}. Choose one of: {supported}")
+    return clean
+
+
+# ---- history and tokenizer
+
+
+class PieceTokenizer:
+    """Text-piece stand-in so session.Context and session._dump work without a local tokenizer."""
+
+    def encode(self, text, add_special_tokens=False):
+        return [text] if text else []
+
+    def decode(self, pieces):
+        return "".join(map(str, pieces))
+
+
+class Answer:
+    """Incremental parser for OpenAI Chat Completions SSE chunks.
+
+    Handles both structured reasoning channels (`delta.reasoning_content` / `delta.reasoning`)
+    and inline `<think>...</think>` tags in `delta.content` even when split across chunks,
+    never releasing text inside an unclosed `<think>` block as executable content.
+    """
+
+    def __init__(self, thinking: bool):
+        self.thinking = thinking
+        self.text = ""
+        self.finished = False
+        self.finish_reason: str | None = None
+        self.cached_tokens: int | None = None
+        self.prompt_tokens: int | None = None
+        self.answer_tokens: int | None = None
+        self._inline_state = "start"  # "start" | "in_think" | "body"
+        self._buf = ""
+
+    def __str__(self):
+        rendered = self.text.replace(_THINK_SEP, _CLOSE_THINK)
+        return rendered + _CLOSE_THINK if self.thinking else rendered
+
+    def _emit_thought(self, chunk: str) -> str:
+        # Strip the internal thought/body separator so model reasoning text (including
+        # literal "</think>" or control chars) can never forge an executable body boundary.
+        return chunk.replace(_THINK_SEP, "") if self.thinking and chunk else ""
+
+    def _emit_body(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        if self.thinking:
+            self.thinking = False
+            return _THINK_SEP + chunk
+        return chunk
+
+    def _consume_content(self, content: str, eof: bool) -> str:
+        out: list[str] = []
+        if self._inline_state == "start":
+            self._buf += content
+            stripped = self._buf.lstrip()
+            if not stripped:
+                if eof and self._buf:
+                    self._inline_state = "body"
+                    out.append(self._emit_body(self._buf))
+                    self._buf = ""
+                return "".join(out)
+            if stripped.startswith(_OPEN_THINK):
+                self._inline_state = "in_think"
+                self._buf = stripped[len(_OPEN_THINK) :]
+                # Fall through to check whether </think> already arrived in the same chunk.
+            elif _OPEN_THINK.startswith(stripped) and not eof:
+                return ""
+            else:
+                self._inline_state = "body"
+                out.append(self._emit_body(self._buf))
+                self._buf = ""
+                return "".join(out)
+        elif self._inline_state == "in_think":
+            self._buf += content
+        else:
+            return self._emit_body(content)
+
+        if self._inline_state == "in_think":
+            idx = self._buf.find(_CLOSE_THINK)
+            if idx != -1:
+                thought_part = self._buf[:idx]
+                after_part = self._buf[idx + len(_CLOSE_THINK) :]
+                self._buf = ""
+                self._inline_state = "body"
+                if self.thinking:
+                    self.thinking = False
+                    out.append(thought_part.replace(_THINK_SEP, "") + _THINK_SEP + after_part)
+                else:
+                    # With effort="off", session.Context.answer() does not split on THINK_SEP;
+                    # discard inline thought text so examples inside <think> never execute.
+                    out.append(after_part)
+            elif eof:
+                # Truncated inside <think> without closing tag: never emit separator or body.
+                if self.thinking and self._buf:
+                    out.append(self._emit_thought(self._buf))
+                self._buf = ""
+            else:
+                hold = _partial_suffix_len(self._buf, _CLOSE_THINK)
+                safe = self._buf[:-hold] if hold else self._buf
+                self._buf = self._buf[-hold:] if hold else ""
+                if self.thinking and safe:
+                    out.append(self._emit_thought(safe))
+        return "".join(out)
+
+    def add(self, event: dict) -> str:
+        """Consume one SSE JSON event and return newly arrived text."""
+        if usage := event.get("usage"):
+            if (pt := usage.get("prompt_tokens")) is not None:
+                self.prompt_tokens = int(pt)
+            if (ct := usage.get("completion_tokens")) is not None:
+                self.answer_tokens = int(ct)
+            details = usage.get("prompt_tokens_details") or {}
+            cached = details.get("cached_tokens")
+            if cached is None:
+                cached = usage.get("prompt_cache_hit_tokens", usage.get("cached_tokens"))
+            if cached is not None:
+                self.cached_tokens = int(cached)
+
+        choices = event.get("choices") or []
+        if not choices:
+            return ""
+        choice = choices[0]
+        delta = choice.get("delta") or {}
+        reason = choice.get("finish_reason")
+        if reason:
+            self.finished = True
+            self.finish_reason = str(reason)
+
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+        content = delta.get("content") or ""
+        parts: list[str] = []
+        if reasoning:
+            # Keep inline_state independent so a subsequent content "<think>..." is still gated.
+            parts.append(self._emit_thought(reasoning))
+        if content or (self.finished and self._buf):
+            parts.append(self._consume_content(content, eof=self.finished))
+
+        new = "".join(parts)
+        self.text += new
+        return new
+
+
+def estimate(pieces) -> int:
+    return sum(len(str(piece)) // 3 + 1 for piece in pieces)
+
+
+class Context(session.Context):
+    """Builds standard OpenAI multimodal Chat Completions messages alongside session history."""
+
+    def __init__(self, frames):
+        super().__init__(frames)
+        self.system = ""
+        self._last_messages: list[dict] = []
+
+    def start(self, system, words=False, format="mistral", role="tool", effort="low"):
+        super().start(system, words, format, role, effort)
+        # Never prefill assistant text ("«") on Chat Completions endpoints.
+        self.lead = ""
+        self.system = system
+        self.mark = _THINK_SEP
+
+    def length(self) -> int:
+        return estimate(self.head) + sum(map(self.turn_length, range(len(self.turns))))
+
+    def turn_length(self, i: int) -> int:
+        turn = self.turns[i]
+        tokens = estimate(turn.reply) + len(turn.say) // 3 + len(turn.stamp) // 3 + 32
+        picture = self.pic(i)
+        if picture is not None and i >= self.cut:
+            tokens += image_tokens(picture.w, picture.h)
+        return tokens
+
+    def prompt(self, upto, cut, frame=None, say="", stamp="", tail=True, small_all=False):
+        pieces, shown, seen = super().prompt(upto, cut, frame, say, stamp, tail=tail, small_all=small_all)
+        self._last_messages = self._build_messages(upto, cut, frame, say, stamp, tail=tail, small_all=small_all)
+        return pieces, shown, seen
+
+    def _build_messages(self, upto, cut, frame, say, stamp, *, tail=True, small_all=False) -> list[dict]:
+        messages: list[dict] = []
+        if self.system:
+            messages.append({"role": "system", "content": self.system})
+
+        def add_user(pic, shown, say_text, stamp_text):
+            text_parts = []
+            if pic is not None and not shown:
+                text_parts.append(COLLAPSED)
+            if stamp_text:
+                text_parts.append(stamp_text)
+            if say_text:
+                text_parts.append(say_text)
+            joined = "\n".join(text_parts)
+            if pic is not None and shown:
+                parts: list[dict] = [{"type": "image_frame", "frame": pic}]
+                if joined:
+                    parts.append({"type": "text", "text": joined})
+                messages.append({"role": "user", "content": parts})
+            else:
+                messages.append({"role": "user", "content": joined or "Continue."})
+
+        for i, turn in enumerate(self.turns[:upto]):
+            add_user(self.pic(i, small_all), i >= cut, turn.say, turn.stamp)
+            reply_text = "".join(str(p) for p in turn.reply if str(p) != self.end).strip()
+            if reply_text:
+                messages.append({"role": "assistant", "content": reply_text})
+
+        if tail:
+            add_user(frame, True, say, stamp)
+        return messages
+
+
+# ---- HTTP client
+
+
+class Engine:
+    """Persistent OpenAI-compatible Chat Completions client."""
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        *,
+        reasoning_effort: str | None = None,
+        max_image_edge: int = DEFAULT_MAX_IMAGE_EDGE,
+        image_format: str = DEFAULT_IMAGE_FORMAT,
+        image_quality: int = DEFAULT_IMAGE_QUALITY,
+        profile: str = "mistral",
+    ):
+        self.base_url = normalize_base_url(base_url)
+        self.safe_url = safe_url(self.base_url)
+        self.model = (model or "").strip()
+        self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self.reasoning_effort = reasoning_effort
+        self.max_image_edge = int(max_image_edge)
+        self.image_format = image_format
+        self.image_quality = int(image_quality)
+        self.profile = _validate_profile(profile)
+        self.context = DEFAULT_CONTEXT
+        self.last_request: dict = {}
+        self.last_usage: dict = {}
+        self._image_cache: OrderedDict[tuple, str] = OrderedDict()
+        self._inflight: dict[tuple, threading.Event] = {}
+        self._cache_lock = threading.Lock()
+
+    async def __aenter__(self):
+        connector = aiohttp.TCPConnector(keepalive_timeout=30)
+        self.http = aiohttp.ClientSession(connector=connector, headers=self.headers)
+        return self
+
+    async def __aexit__(self, *error):
+        await self.http.close()
+
+    def _cache_key(self, frame: session.Frame) -> tuple:
+        return (frame.ident, frame.w, frame.h, self.max_image_edge, self.image_format, self.image_quality)
+
+    def _has_cached_or_inflight(self, frame: session.Frame) -> bool:
+        key = self._cache_key(frame)
+        with self._cache_lock:
+            return key in self._image_cache or key in self._inflight
+
+    def _encode_cached(self, frame: session.Frame) -> str:
+        key = self._cache_key(frame)
+        while True:
+            waiter: threading.Event | None = None
+            owner: threading.Event | None = None
+            with self._cache_lock:
+                cached = self._image_cache.get(key)
+                if cached is not None:
+                    self._image_cache.move_to_end(key)
+                    return cached
+                waiter = self._inflight.get(key)
+                if waiter is None:
+                    owner = threading.Event()
+                    self._inflight[key] = owner
+            if waiter is not None:
+                waiter.wait()
+                continue
+            try:
+                url = encode_frame_data_url(
+                    frame,
+                    max_edge=self.max_image_edge,
+                    fmt=self.image_format,
+                    quality=self.image_quality,
+                )
+                with self._cache_lock:
+                    self._image_cache[key] = url
+                    while len(self._image_cache) > IMAGE_CACHE_LIMIT:
+                        self._image_cache.popitem(last=False)
+                return url
+            finally:
+                with self._cache_lock:
+                    self._inflight.pop(key, None)
+                    owner.set()
+
+    async def preencode_async(self, frame: session.Frame) -> bool:
+        """Warm the frame data-URL cache off the event loop before a turn starts."""
+        if frame.raw is None or self._has_cached_or_inflight(frame):
+            return False
+        try:
+            await asyncio.to_thread(self._encode_cached, frame)
+            return True
+        except (OpenAIError, ValueError):
+            return False
+
+    def materialize_messages(self, messages: list[dict]) -> list[dict]:
+        """Replace internal image_frame placeholders with OpenAI image_url content blocks."""
+        out = []
+        for msg in messages:
+            content = msg["content"]
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if part.get("type") == "image_frame":
+                        data_url = self._encode_cached(part["frame"])
+                        parts.append({"type": "image_url", "image_url": {"url": data_url}})
+                    else:
+                        parts.append(part)
+                out.append({"role": msg["role"], "content": parts})
+            else:
+                out.append(msg)
+        return out
+
+    async def check(self):
+        """Verify the server is reachable, serves the configured model, and has enough context."""
+        if not self.base_url:
+            raise OpenAIError("OPENAI_BASE_URL is empty")
+        parsed = urlsplit(self.base_url)
+        if parsed.scheme == "http" and (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
+            print(
+                f"WARNING: OPENAI_BASE_URL ({self.safe_url}) uses plaintext HTTP; "
+                "screenshots and API keys are unencrypted unless routed over a trusted tunnel.",
+                file=sys.stderr,
+                flush=True,
+            )
+        try:
+            async with self.http.get(self.base_url + "/models") as response:
+                await self._raise_for_status(response)
+                try:
+                    payload = await response.json()
+                except (aiohttp.ContentTypeError, ValueError) as exc:
+                    raise OpenAIError(
+                        f"invalid JSON from {self.safe_url}/models ({type(exc).__name__})"
+                    ) from None
+        except (aiohttp.ClientError, TimeoutError) as error:
+            raise OpenAIError(f"no OpenAI server at {self.safe_url} ({type(error).__name__})") from None
+
+        data = payload.get("data") or []
+        models_map = {item["id"]: item for item in data if isinstance(item, dict) and "id" in item}
+        if not self.model:
+            if len(models_map) == 1:
+                self.model = next(iter(models_map))
+            else:
+                raise OpenAIError(
+                    f"OPENAI_MODEL is required ({self.safe_url} serves {', '.join(models_map) or 'no models'})"
+                )
+        elif models_map and self.model not in models_map:
+            raise OpenAIError(f"{self.safe_url} serves {', '.join(models_map)}, not {self.model}")
+
+        info = models_map.get(self.model, {})
+        max_len = info.get("max_model_len") or info.get("context_length")
+        if isinstance(max_len, int) and max_len > 0:
+            self.context = max_len
+        if self.context < MIN_CONTEXT:
+            raise OpenAIError(
+                f"{self.safe_url} context {self.context} is below the minimum {MIN_CONTEXT}"
+            )
+
+    async def generate(self, messages: list[dict], max_tokens: int, sampling: dict, *, thinking: bool, effort: str):
+        """Stream deltas from POST /chat/completions. Never sends chat_template_kwargs."""
+        materialized = await asyncio.to_thread(self.materialize_messages, messages)
+        body: dict = {
+            "model": self.model,
+            "messages": materialized,
+            "max_tokens": int(max_tokens),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            **sampling,
+        }
+        # Never inject chat_template_kwargs (vLLM --tokenizer-mode mistral rejects it with HTTP 400).
+        body.pop("chat_template_kwargs", None)
+        eff = self.reasoning_effort if self.reasoning_effort is not None else effort
+        eff_str = str(eff).strip() if eff is not None else ""
+        if eff_str:
+            if eff_str.lower() == "off":
+                # Mistral-5-Nano defaults to long reasoning when reasoning_effort is omitted;
+                # send "none" so server reasoning_effort_map keeps latency bounded.
+                if self.profile == "mistral":
+                    body["reasoning_effort"] = "none"
+            else:
+                body["reasoning_effort"] = eff_str
+
+        trace = self.last_request = {"begin": now()}
+        self.last_usage = {}
+        response = await self.http.post(self.base_url + "/chat/completions", json=body)
+        try:
+            await self._raise_for_status(response)
+        except Exception:
+            response.close()
+            raise
+        trace["headers"] = now()
+
+        answer = Answer(thinking=thinking)
+        history = [answer]
+        events = self._events(response)
+        pending_finish = False
+        try:
+            async for event in events:
+                trace.setdefault("stream", now())
+                text = answer.add(event)
+                if answer.finished and not pending_finish:
+                    pending_finish = True
+                    if text:
+                        trace.setdefault("first", now())
+                        trace["last"] = now()
+                        yield Delta(
+                            text=text,
+                            token_ids=history,
+                            finished=False,
+                            num_cached_tokens=answer.cached_tokens,
+                            prompt_tokens=answer.prompt_tokens,
+                            answer_tokens=answer.answer_tokens,
+                        )
+                        history = []
+                    if answer.prompt_tokens is not None or answer.answer_tokens is not None:
+                        yield Delta(
+                            text="",
+                            token_ids=history,
+                            finished=True,
+                            finish_reason=answer.finish_reason,
+                            num_cached_tokens=answer.cached_tokens,
+                            prompt_tokens=answer.prompt_tokens,
+                            answer_tokens=answer.answer_tokens,
+                        )
+                        return
+                    continue
+
+                if pending_finish:
+                    yield Delta(
+                        text=text,
+                        token_ids=history,
+                        finished=True,
+                        finish_reason=answer.finish_reason,
+                        num_cached_tokens=answer.cached_tokens,
+                        prompt_tokens=answer.prompt_tokens,
+                        answer_tokens=answer.answer_tokens,
+                    )
+                    return
+
+                if not text:
+                    continue
+                trace.setdefault("first", now())
+                trace["last"] = now()
+                yield Delta(
+                    text=text,
+                    token_ids=history,
+                    finished=False,
+                    num_cached_tokens=answer.cached_tokens,
+                    prompt_tokens=answer.prompt_tokens,
+                    answer_tokens=answer.answer_tokens,
+                )
+                history = []
+
+            if pending_finish or answer.finished:
+                yield Delta(
+                    text="",
+                    token_ids=history,
+                    finished=True,
+                    finish_reason=answer.finish_reason,
+                    num_cached_tokens=answer.cached_tokens,
+                    prompt_tokens=answer.prompt_tokens,
+                    answer_tokens=answer.answer_tokens,
+                )
+                return
+            raise OpenAIError("the answer broke off before completion")
+        finally:
+            try:
+                # Drain the trailing usage/[DONE] chunk briefly after a complete RIL program
+                # so HTTP keep-alive stays reusable and final KV cache usage is recorded.
+                # Abort immediately if the model starts emitting trailing non-whitespace text.
+                program_complete = not answer.thinking and answer.text.rstrip().endswith("»")
+                if (answer.finished or program_complete) and answer.prompt_tokens is None:
+                    with contextlib.suppress(TimeoutError, aiohttp.ClientError, OpenAIError, ValueError):
+                        async with asyncio.timeout(DRAIN_TIMEOUT_S):
+                            async for event in events:
+                                extra = answer.add(event)
+                                if extra.strip():
+                                    break
+            finally:
+                self.last_usage = {
+                    "cached": answer.cached_tokens,
+                    "prompt": answer.prompt_tokens,
+                    "tokens": answer.answer_tokens,
+                }
+                response.close()
+                trace["closed"] = now()
+
+    @staticmethod
+    async def _raise_for_status(response):
+        if response.status != 200:
+            said = await response.text()
+            raise OpenAIError(f"OpenAI server answered {response.status}: {said[:300]}", response.status)
+
+    @staticmethod
+    async def _events(response):
+        """Yield decoded JSON objects from an SSE stream (supporting multi-line data: events)."""
+        data_lines: list[str] = []
+
+        def decode_event(lines: list[str]):
+            payload = "\n".join(lines).strip()
+            if not payload or payload == "[DONE]":
+                return None if payload == "[DONE]" else False
+            try:
+                event = json.loads(payload)
+            except ValueError as exc:
+                raise OpenAIError(f"malformed SSE JSON: {exc}") from None
+            if not isinstance(event, dict):
+                raise OpenAIError("SSE event must be a JSON object")
+            if "error" in event:
+                err = event["error"]
+                msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                raise OpenAIError(f"OpenAI server error: {msg}")
+            return event
+
+        async for raw_line in response.content:
+            line = raw_line.rstrip(b"\r\n")
+            if not line:
+                if data_lines:
+                    event = decode_event(data_lines)
+                    data_lines.clear()
+                    if event is None:
+                        return
+                    if event is not False:
+                        yield event
+                continue
+            if line.startswith(b"data:"):
+                part = line[5:]
+                if part.startswith(b" "):
+                    part = part[1:]
+                data_lines.append(part.decode("utf-8", errors="replace"))
+
+        if data_lines:
+            event = decode_event(data_lines)
+            if event is not None and event is not False:
+                yield event
+
+
+def _parse_env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise OpenAIError(f"{name} must be an integer, got {raw!r}") from None
+    if value < minimum:
+        raise OpenAIError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+@contextlib.asynccontextmanager
+async def client(argv=()):
+    """Connect to and validate the OpenAI-compatible server configured in the environment."""
+    if sys.platform != "win32":
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    base_url = os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+    model = os.environ.get("OPENAI_MODEL", "Mistral-5-Nano")
+    api_key = os.environ.get("OPENAI_API_KEY", "")
+    effort = os.environ.get("OPENAI_REASONING_EFFORT")
+    img_fmt = os.environ.get("OPENAI_IMAGE_FORMAT", DEFAULT_IMAGE_FORMAT)
+    profile = os.environ.get("OPENAI_PROFILE", "mistral")
+    try:
+        max_edge = _parse_env_int("OPENAI_MAX_IMAGE_EDGE", DEFAULT_MAX_IMAGE_EDGE, minimum=0)
+        img_quality = _parse_env_int("OPENAI_IMAGE_QUALITY", DEFAULT_IMAGE_QUALITY, minimum=1)
+        async with Engine(
+            base_url,
+            model,
+            api_key,
+            reasoning_effort=effort,
+            max_image_edge=max_edge,
+            image_format=img_fmt,
+            image_quality=img_quality,
+            profile=profile,
+        ) as engine:
+            await engine.check()
+            yield engine
+    except OpenAIError as error:
+        sys.exit(str(error))
+    except asyncio.CancelledError:
+        sys.exit()
+
+
+# ---- Live session binding
+
+
+class Frames(RGBFrames):
+    tokenizer = PieceTokenizer()
+
+    def __init__(self, engine, model: str = "mistral"):
+        super().__init__(engine)
+        self.model = _validate_profile(model)
+
+    def tokens(self, w, h):
+        return ()
+
+
+def bind(engine, options, previous=None):
+    profile = _validate_profile(options.get("profile") or getattr(engine, "profile", "mistral"))
+    return Session, Frames(engine, model=profile)
+
+
+class Session(session.Session):
+    optional_audio = True
+    timestamp_logs = True
+    context_type = Context
+
+    def __init__(self, engine, link, frames, o):
+        opts = {**DEFAULTS, **o}
+        if "effort" not in opts and getattr(engine, "reasoning_effort", None) is not None:
+            opts["effort"] = engine.reasoning_effort
+        self._preencode_task: asyncio.Task | None = None
+        self._pending_preencode: session.Frame | None = None
+        super().__init__(engine, link, frames, opts)
+
+    @classmethod
+    async def warm(cls, engine, frames, sizes, options, quiet, *, match_options=False):
+        # The external OpenAI-compatible server is already warm and validated by Engine.check().
+        if options.get("warmup", False):
+            await super().warm(engine, frames, sizes, options, quiet, match_options=match_options)
+            return
+        print(f"openai backend ready ({engine.model} @ {engine.safe_url})", flush=True)
+
+    def _settings(self):
+        super()._settings()
+        self.link.send(wire.LOG, wire.ctrl(units=self.units, after_input_ms=self.settle))
+        self.history_room = max(2048, self.engine.context - int(self.o.get("max_tokens", 512)) - 2500)
+        self.full = min(self.full, self.history_room)
+
+    def _control(self, t, m, **options):
+        super()._control(t, m, **options)
+        if "did" in m:
+            self.need_at = now()
+
+    def fresh(self, f):
+        if not super().fresh(f):
+            return False
+        done = self.done_at.get(self.need)
+        return not self.after or done is None or f.t >= done + self.settle - 1
+
+    def _frame(self, f, raw):
+        last = self.latest
+        if last is not None and last.view == f.view:
+            f.ident, f.sent = last.ident, last.sent
+        super()._frame(f, raw)
+
+    def _see(self):
+        """Pre-encode the newest waiting frame off the critical path during idle/settle gaps."""
+        if self.held is None:
+            return
+        f, _raw = self.held
+        self.held = None
+        if f.raw is None or self.engine._has_cached_or_inflight(f):
+            return
+        if self._preencode_task is not None and not self._preencode_task.done():
+            self._pending_preencode = f
+            return
+        self._start_preencode(f)
+
+    def _start_preencode(self, f: session.Frame):
+        task = self.loop.create_task(self.engine.preencode_async(f))
+        self._preencode_task = task
+
+        def _done(_t):
+            if not _t.cancelled():
+                _t.exception()
+            if self._preencode_task is task:
+                self._preencode_task = None
+            nxt = self._pending_preencode
+            self._pending_preencode = None
+            if nxt is not None and not self.closed and nxt.raw is not None:
+                if not self.engine._has_cached_or_inflight(nxt):
+                    self._start_preencode(nxt)
+
+        task.add_done_callback(_done)
+
+    def _request(self, ids, at, max_tokens):
+        return self.engine.generate(
+            self.ctx._last_messages,
+            max_tokens,
+            self.sample,
+            thinking=self.ctx.effort != "off",
+            effort=self.ctx.effort,
+        )
+
+    async def ahead(self):
+        # Chat Completions endpoints reject assistant-ended messages for KV prefill.
+        pass
+
+    async def _prefetch(self):
+        pass
+
+    async def turn(self, f):
+        await super().turn(f)
+        if self.log and self.engine.last_usage:
+            rec = self.log[-1]
+            for key in ("cached", "prompt", "tokens"):
+                val = self.engine.last_usage.get(key)
+                if val is not None:
+                    rec[key] = val
+        self._drop_pixels()
+
+    def _drop_pixels(self):
+        c = self.ctx
+        for i, turn in enumerate(c.turns):
+            collapsed = i < c.cut
+            became_small = turn.small is not None and i < c.full_from
+            if turn.frame is not None and (collapsed or became_small):
+                turn.frame.raw = None
+            if turn.small is not None and collapsed:
+                turn.small.raw = None

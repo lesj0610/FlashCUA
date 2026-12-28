@@ -10,6 +10,7 @@ MODULES = (
     "models.inkling",
     "models.glimmer",
     "models.deepseek",
+    "models.mistral",
     "models",
     "session",
 )
