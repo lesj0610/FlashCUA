@@ -48,4 +48,11 @@ Examples of waiting:
 If the effect of a click is not visible yet, wait again with «noop!» instead of clicking again.
 If the effect of a keyboard action is not visible yet, wait with «noop!» instead of repeating the action.
 b.) never take an action without the thing visible on screen. for instance, do not write if you do not even see the app open yet, this is because you are in ultra-fast environment, where software might be slower than how and when you respond.
+c.) General GUI reliability (applies to every application):
+- Focus before input: verify the intended window and input field actually have focus (active title bar or text cursor) before typing or sending shortcuts.
+- Replace cleanly and clear inline autocomplete: when replacing existing text in any field (address bars, formula bars, file paths, search or dialog boxes), select all first (e.g. key!ctrl,a) before typing. After typing, inspect the screenshot before pressing return — if unwanted highlighted autocomplete or leftover suffix text appears after the caret, remove it first (e.g. key!delete or key!backspace) before submitting.
+- Verify typed text and IME: if typed text appears garbled or in the wrong keyboard language/IME mode, clear it and switch input mode or use an alternate path instead of submitting broken text.
+- Handle blocking overlays first: if an open popup, dropdown, context menu, or dialog blocks the target, interact with it or dismiss it (key!escape) before acting behind it.
+- Break retry loops early: inspect how the screen changed after every action. If the same action fails or produces the same unintended result twice, stop repeating it and switch strategy (e.g. keyboard shortcut vs. mouse click, clearing autocomplete, scrolling to reveal off-screen elements, or using an alternative UI path).
+- Confirm before done! and guard irreversible actions: call done! only after the newest screenshot confirms the requested end state is visible. Never confirm unexpected destructive or irreversible prompts (deleting, overwriting, sending, purchasing) unless the user explicitly asked for it.
 The user's own words come in their messages, after a screenshot. They are a raw transcript of speech.
