@@ -25,10 +25,11 @@ ENDPOINT="$LIVE_BIND:$LIVE_PORT"
 
 usage() {
   cat <<'EOF'
-Usage: live/openai.sh [setup | serve | help]
+Usage: live/openai.sh [cli | setup | serve | help]
 
+  cli     Launch the interactive CLI to configure URL/model/API key/IP and control the relay.
   setup   Install the lightweight client packages into .venv and build the Rust link. Needed once.
-  serve   Serve until Ctrl-C. This is the default.
+  serve   Serve until Ctrl-C using environment variables. This is the default.
 
 Environment variables:
   OPENAI_BASE_URL          OpenAI-compatible server base URL. Default: http://127.0.0.1:8000/v1
@@ -117,7 +118,16 @@ remove_endpoint() {
   fi
 }
 
+run_cli() {
+  local py="$PYTHON"
+  if [[ ! -x "$py" ]]; then
+    py="$(command -v python3 || command -v python)"
+  fi
+  exec "$py" "$LIVE/openai_cli.py" "$@"
+}
+
 case "${1:-serve}" in
+  cli) shift; run_cli "$@" ;;
   setup) setup ;;
   serve) serve ;;
   help | -h | --help) usage ;;

@@ -112,7 +112,21 @@ The [ninfer backend](backends/ninfer.py) uses the same [Qwen chat template](mode
 
 ## Run with an OpenAI-compatible server (Mistral-5-Nano)
 
-Use `LIVE_ENGINE=openai` (or [live/openai.sh](openai.sh)) to connect FlashCUA Live to an existing OpenAI-compatible multimodal Chat Completions endpoint—such as an unmodified vLLM server serving `Mistral-5-Nano` (`--tokenizer-mode mistral`)—without PyTorch, Modal, or vLLM source patches.
+Use `LIVE_ENGINE=openai` (or [live/openai.sh](openai.sh) / [live/openai_cli.py](openai_cli.py)) to connect FlashCUA Live to an existing OpenAI-compatible multimodal Chat Completions endpoint—such as an unmodified vLLM server serving `Mistral-5-Nano` (`--tokenizer-mode mistral`)—without PyTorch, Modal, or vLLM source patches.
+
+### Interactive CLI (recommended)
+
+Launch the stdlib-only interactive control shell to edit the URL, pick a model from `/v1/models`, set an API key via a hidden prompt, choose the bind IP/port and image edge cap (`0` = original resolution), test connectivity, and start/stop/restart the relay:
+
+```bash
+live/openai.sh cli
+# or directly on Linux, macOS, or Windows (no extra packages required):
+python3 live/openai_cli.py
+```
+
+Settings are saved with `0600` permissions on POSIX in `~/.config/flashcua/openai.json` (`%APPDATA%\flashcua\openai.json` on Windows; override with `FLASHCUA_OPENAI_CONFIG`). Inside the prompt, run `/help`, `/url`, `/model`, `/key`, `/bind`, `/port`, `/edge`, `/effort`, `/test`, `/setup`, `/start`, `/stop`, `/restart`, `/logs`, or `/client`.
+
+### Environment-variable launcher
 
 ```bash
 live/openai.sh setup
