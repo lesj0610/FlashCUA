@@ -88,11 +88,11 @@ try {
     $targetExe = Join-Path $InstallDir "FlashCUA.exe"
     Copy-Item -Path $stageExe -Destination $targetExe -Force
 
-    # Record installed exe path so same-PC Hermes can auto-launch FlashCUA.exe when needed.
+    # Record installed exe path as UTF-8 (no BOM) so same-PC Hermes can auto-launch FlashCUA.exe.
     $cfgDir = Join-Path $env:APPDATA "FlashCUA"
     New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
-    @{ exe = $targetExe; installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") } |
-        ConvertTo-Json | Set-Content -Encoding utf8 -Path (Join-Path $cfgDir "install.json")
+    $installJson = @{ exe = $targetExe; installed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") } | ConvertTo-Json
+    [System.IO.File]::WriteAllText((Join-Path $cfgDir "install.json"), $installJson, (New-Object System.Text.UTF8Encoding($false)))
 
     $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
     New-ShortcutFile -ShortcutPath (Join-Path $startMenuDir "FlashCUA.lnk") -TargetPath $targetExe -WorkingDir $InstallDir
@@ -105,11 +105,19 @@ try {
     if (-not $SkipHermesPlugin) {
         $hermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $HOME ".hermes" }
         if (Test-Path $hermesHome) {
-            $out = & $targetExe --install-hermes-plugin --if-exists 2>&1
-            if ($LASTEXITCODE -eq 0) {
-                Write-Host "  Installed/updated native Hermes plugin: $out" -ForegroundColor Green
+            # FlashCUA.exe is a windowed GUI subsystem binary, so use Start-Process -Wait -PassThru
+            # and a dedicated result JSON file rather than relying on console stdout piping.
+            $resultFile = Join-Path $stageDir "hermes_install_result.json"
+            $proc = Start-Process -FilePath $targetExe -ArgumentList @("--install-hermes-plugin", "--if-exists", "--result-file", $resultFile) -WorkingDirectory $InstallDir -Wait -PassThru
+            $resObj = $null
+            if (Test-Path $resultFile) {
+                try { $resObj = Get-Content -Raw -Path $resultFile | ConvertFrom-Json } catch { $resObj = $null }
+            }
+            if ($proc.ExitCode -eq 0 -and $resObj -and $resObj.ok) {
+                Write-Host "  Installed/updated native Hermes plugin at: $($resObj.target)" -ForegroundColor Green
             } else {
-                Write-Warning "  Hermes plugin setup returned exit $LASTEXITCODE: $out"
+                $detail = if ($resObj -and $resObj.error) { $resObj.error } else { "exit code $($proc.ExitCode)" }
+                Write-Warning "  Hermes plugin setup did not complete (${detail}). You can install anytime from Settings -> Agent integration."
             }
         } else {
             Write-Host "  Hermes home not found at $hermesHome (skipped; install anytime from Settings -> Agent integration)." -ForegroundColor DarkGray

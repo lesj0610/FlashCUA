@@ -498,33 +498,33 @@ class Client:
         }
 
     def _api_run(self, body):
-        timeout = 300.0
-        if body.get("timeout") is not None:
-            try:
-                timeout = max(15.0, min(3600.0, float(body["timeout"])))
-            except (TypeError, ValueError):
-                timeout = 300.0
-        # Optional short long-poll window (default: full wait for backward compat; plugin uses 25s chunks).
-        wait_s = None
-        if body.get("wait_s") is not None:
-            try:
-                wait_s = max(0.0, min(30.0, float(body["wait_s"])))
-            except (TypeError, ValueError):
-                wait_s = 25.0
+        try:
+            clean = control_api.validate_run_payload(body)
+        except ValueError as exc:
+            return 400, {"ok": False, "status": "error", "error": str(exc)}
+        timeout = clean["timeout"]
+        wait_s = clean["wait_s"]
         job_id = f"job-{time.time_ns()}"
         holder = {
             "job_id": job_id,
             "accepted": threading.Event(),
             "done": threading.Event(),
+            "cancelled": False,
             "code": 500,
             "payload": {"ok": False, "job_id": job_id, "status": "error", "text": "Control request not processed"},
             "serial": 0,
             "started": time.monotonic(),
             "deadline": time.monotonic() + timeout,
         }
-        self.events.put(("api_run", (body, holder, timeout)))
+        self.events.put(("api_run", (clean, holder, timeout)))
         if not holder["accepted"].wait(timeout=5.0):
-            return 503, {"ok": False, "status": "error", "error": "FlashCUA UI loop did not respond"}
+            with self._api_lock:
+                if not holder["accepted"].is_set():
+                    holder["cancelled"] = True
+                    holder["code"] = 503
+                    holder["payload"] = {"ok": False, "job_id": job_id, "status": "error", "error": "FlashCUA UI loop did not respond"}
+                    holder["done"].set()
+                    return 503, holder["payload"]
         if holder["code"] != 200:
             return holder["code"], holder["payload"]
         if wait_s is not None:
@@ -533,9 +533,12 @@ class Client:
             elapsed = round(max(0.0, time.monotonic() - holder["started"]), 2)
             return 202, {"ok": True, "job_id": job_id, "status": "running", "elapsed_s": elapsed}
         if not holder["done"].wait(timeout=timeout + 10.0):
-            self.events.put(("api_stop", {"serial": holder["serial"]}))
-            self._finish_external("timeout", f"Task timed out after {timeout:.0f}s", False, serial=holder["serial"])
-            return 504, holder["payload"]
+            timeout_msg = f"Task timed out after {timeout:.0f}s"
+            self.events.put(("api_stop", {"job_id": job_id, "reason": "timeout", "text": timeout_msg}))
+            if holder["done"].wait(timeout=3.0):
+                return 504, holder["payload"]
+            elapsed = round(max(0.0, time.monotonic() - holder["started"]), 2)
+            return 504, {"ok": False, "job_id": job_id, "status": "timeout", "text": timeout_msg, "elapsed_s": elapsed}
         return 200, holder["payload"]
 
     def _api_job(self, job_id, wait_s=0.0):
@@ -549,15 +552,19 @@ class Client:
         if holder["done"].is_set():
             return 200, holder["payload"]
         if time.monotonic() > holder["deadline"] + 5.0:
-            self.events.put(("api_stop", {"serial": holder["serial"]}))
-            self._finish_external("timeout", "Task timed out", False, serial=holder["serial"])
-            return 504, holder["payload"]
+            timeout_msg = "Task timed out"
+            self.events.put(("api_stop", {"job_id": job_id, "reason": "timeout", "text": timeout_msg}))
+            if holder["done"].wait(timeout=3.0):
+                return 504, holder["payload"]
+            elapsed = round(max(0.0, time.monotonic() - holder["started"]), 2)
+            return 504, {"ok": False, "job_id": job_id, "status": "timeout", "text": timeout_msg, "elapsed_s": elapsed}
         elapsed = round(max(0.0, time.monotonic() - holder["started"]), 2)
         return 202, {"ok": True, "job_id": job_id, "status": "running", "elapsed_s": elapsed}
 
-    def _api_stop(self):
-        self.events.put(("api_stop", {}))
-        return {"status": "stopping"}
+    def _api_stop(self, job_id=None):
+        payload = {"job_id": job_id} if job_id else {}
+        self.events.put(("api_stop", payload))
+        return {"status": "stopping", **({"job_id": job_id} if job_id else {})}
 
     def apply_saved_connection(self, override_relay=False, explicit_relay=None):
         saved = load_saved_connection()
@@ -774,6 +781,8 @@ class Client:
         elif kind == "api_run":
             body, holder, timeout = data
             with self._api_lock:
+                if holder.get("cancelled"):
+                    return
                 if self.failure:
                     holder["code"] = 503
                     holder["payload"] = {"ok": False, "status": "error", "error": self.failure}
@@ -794,10 +803,11 @@ class Client:
                         del self.jobs[oldest]
                 holder["code"] = 200
                 holder["accepted"].set()
-            task = str(body.get("task") or "").strip()
-            display = body.get("display")
+            task = body["task"]
+            display = body["display"]
             auto_screen = display is None
-            screen_num = int(display) if display is not None else self.last_selected_screen
+            screen_num = display if display is not None else self.last_selected_screen
+            typing_ms = body["typing_ms"] if body["typing_ms"] is not None else self.args.typing_ms
             self.emit("external_task", text=task, serial=self.serial)
             self.say({
                 "text": task,
@@ -807,14 +817,31 @@ class Client:
                 "target_hwnd": 0,
                 "save": False,
                 "timeout": timeout,
-                "action_delay_ms": body.get("action_delay_ms", 0),
-                "typing_ms": body.get("typing_ms", self.args.typing_ms),
+                "action_delay_ms": body["action_delay_ms"],
+                "typing_ms": typing_ms,
             })
         elif kind == "api_stop":
+            req_job_id = data.get("job_id") if isinstance(data, dict) else None
             req_serial = data.get("serial") if isinstance(data, dict) else None
-            if req_serial is None or req_serial == self.serial:
+            reason = str(data.get("reason") or "interrupted") if isinstance(data, dict) else "interrupted"
+            stop_text = str(data.get("text") or "Stopped via control API") if isinstance(data, dict) else "Stopped via control API"
+            should_stop = False
+            stop_serial = None
+            with self._api_lock:
+                if req_job_id:
+                    active = self.active_external
+                    if active is not None and active["job_id"] == req_job_id:
+                        should_stop = True
+                        stop_serial = active["serial"]
+                elif req_serial is not None:
+                    if req_serial == self.serial:
+                        should_stop = True
+                        stop_serial = req_serial
+                else:
+                    should_stop = True
+            if should_stop:
                 self.finish(interrupted=True)
-                self._finish_external("interrupted", "Stopped via control API", False)
+                self._finish_external(reason, stop_text, False, serial=stop_serial)
                 self.emit("stopped", serial=self.serial)
         elif kind in ("stop", "pause"):
             self.serial = data["serial"]
@@ -927,7 +954,7 @@ def main(argv, launch=None):
                     client.finish()
                     client._finish_external("error", str(error), False, action_required="configure_relay")
                     emit("error", text=str(error), code="no_relay")
-                except (OSError, RuntimeError, ValueError, SystemExit) as error:
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError, SystemExit) as error:
                     client.finish()
                     client._finish_external("error", str(error), False)
                     emit("error", text=str(error))

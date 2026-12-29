@@ -574,6 +574,27 @@ namespace FlashCUA {
             return saved;
         }
 
+        static bool IsAllowedPlaintextBind(IPAddress ip) {
+            if (ip == null) return false;
+            if (IPAddress.IsLoopback(ip)) return true;
+            if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any)) return false;
+            byte[] b = ip.GetAddressBytes();
+            if (ip.AddressFamily == AddressFamily.InterNetwork && b.Length == 4) {
+                if (b[0] == 10) return true;                                  // 10.0.0.0/8 (RFC1918)
+                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;     // 172.16.0.0/12 (RFC1918)
+                if (b[0] == 192 && b[1] == 168) return true;                  // 192.168.0.0/16 (RFC1918)
+                if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return true;    // 100.64.0.0/10 (CGNAT/Tailscale/VPN)
+                if (b[0] == 169 && b[1] == 254) return true;                  // 169.254.0.0/16 (link-local)
+                return false;
+            }
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6 && b.Length == 16) {
+                if (ip.IsIPv6LinkLocal) return true;                          // fe80::/10
+                if ((b[0] & 0xfe) == 0xfc) return true;                       // fc00::/7 (ULA private)
+                return false;
+            }
+            return false;
+        }
+
         static List<string> EnumerateBindCandidates() {
             var list = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -584,6 +605,7 @@ namespace FlashCUA {
                     if (ni.OperationalStatus != OperationalStatus.Up) continue;
                     foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses) {
                         if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        if (!IsAllowedPlaintextBind(ua.Address)) continue;
                         string ip = ua.Address.ToString();
                         if (seen.Contains(ip)) continue;
                         seen.Add(ip);
@@ -591,7 +613,6 @@ namespace FlashCUA {
                     }
                 }
             } catch { }
-            list.Add("0.0.0.0 (all interfaces)");
             return list;
         }
 
@@ -618,8 +639,8 @@ namespace FlashCUA {
 
             root.Children.Add(new TextBlock {
                 Text = L10n.T(ko,
-                    "같은 PC의 헤르메스 에이전트는 127.0.0.1로 자동 연결됨. 다른 PC(LAN·WireGuard·Tailscale·VPN·공인IP)에서 연결할 때만 바인드 IP를 선택하고 Bearer 토큰을 사용함.",
-                    "Same-PC Hermes connects automatically on 127.0.0.1. For remote hosts (LAN, WireGuard, Tailscale, VPN, public IP), pick a bind IP and share the Bearer token."),
+                    "같은 PC의 헤르메스는 127.0.0.1로 자동 연결됨. 다른 PC는 사설 LAN·WireGuard·Tailscale·VPN IP를 선택하고, 공인 인터넷 노출은 127.0.0.1 바인드 후 HTTPS 리버스 프록시(TLS)를 경유함.",
+                    "Same-PC Hermes connects automatically on 127.0.0.1. For remote hosts, pick a private LAN/WireGuard/Tailscale/VPN IP; for public internet access, bind 127.0.0.1 behind an HTTPS/TLS reverse proxy."),
                 TextWrapping = TextWrapping.Wrap,
                 Foreground = new SolidColorBrush(Color.FromRgb(168, 176, 192)),
                 FontSize = 12,
@@ -700,8 +721,17 @@ namespace FlashCUA {
             copyCmdBtn.Click += delegate {
                 try {
                     string b = ExtractBindIp(bindCombo.Text);
+                    IPAddress parsedCopy;
+                    if (!IPAddress.TryParse(b, out parsedCopy) || !IsAllowedPlaintextBind(parsedCopy)) {
+                        infoText.Foreground = Brushes.PeachPuff;
+                        infoText.Text = L10n.T(ko,
+                            "공인 IP·와일드카드 평문 HTTP는 금지됨. 127.0.0.1 + HTTPS 프록시(https://<도메인>) 또는 사설 LAN/VPN IP를 선택함.",
+                            "Plaintext HTTP on public/wildcard IP is blocked. Use a private LAN/VPN IP or bind 127.0.0.1 behind an https:// TLS proxy.");
+                        infoText.Visibility = Visibility.Visible;
+                        return;
+                    }
                     string p = portBox.Text.Trim();
-                    string host = (b == "0.0.0.0" || b == "::") ? "<THIS_PC_IP>" : b;
+                    string host = parsedCopy.ToString();
                     string cliUrl = host.Contains(":") ? ("http://[" + host + "]:" + p) : ("http://" + host + ":" + p);
                     Clipboard.SetText("hermes flashcua connect " + cliUrl + " --token " + (token ?? ""));
                     infoText.Foreground = Brushes.LightGreen;
@@ -725,9 +755,28 @@ namespace FlashCUA {
                 IPAddress parsedIp;
                 if (!IPAddress.TryParse(chosenIp, out parsedIp)) {
                     infoText.Foreground = Brushes.PeachPuff;
-                    infoText.Text = L10n.T(ko, "올바른 IP 주소를 입력해야 함 (예: 127.0.0.1, LAN/VPN IP, 0.0.0.0).", "Enter a valid IP address (e.g. 127.0.0.1, LAN/VPN IP, 0.0.0.0).");
+                    infoText.Text = L10n.T(ko, "올바른 IP 주소를 입력해야 함 (예: 127.0.0.1, 사설 LAN/VPN IP).", "Enter a valid IP address (e.g. 127.0.0.1 or a private LAN/VPN IP).");
                     infoText.Visibility = Visibility.Visible;
                     return;
+                }
+                if (!IsAllowedPlaintextBind(parsedIp)) {
+                    infoText.Foreground = Brushes.PeachPuff;
+                    infoText.Text = L10n.T(ko,
+                        "공인 IP 또는 0.0.0.0 평문 HTTP 바인드는 보안상 허용되지 않음. 사설 LAN/WireGuard/Tailscale IP를 쓰거나 127.0.0.1 바인드 + HTTPS 리버스 프록시를 사용함.",
+                        "Plaintext HTTP bind on public IP or 0.0.0.0 is blocked. Use a private LAN/VPN IP, or bind 127.0.0.1 behind an HTTPS reverse proxy.");
+                    infoText.Visibility = Visibility.Visible;
+                    return;
+                }
+                if (enableChk.IsChecked == true && !IPAddress.IsLoopback(parsedIp)) {
+                    var confirm = MessageBox.Show(
+                        dlg,
+                        L10n.T(ko,
+                            "비루프백 주소(" + parsedIp.ToString() + ")로 평문 HTTP 제어 API를 바인드하려 함.\n\nBearer 토큰을 가진 원격 클라이언트가 데스크톱 전체를 제어할 수 있으므로 WireGuard·Tailscale 같은 암호화 VPN 또는 신뢰된 사설 LAN에서만 사용해야 함.\n\n계속 적용하시겠습니까?",
+                            "You are binding the plaintext HTTP Control API to a non-loopback address (" + parsedIp.ToString() + ").\n\nAnyone holding the Bearer token on this network can control your desktop. Use only over an encrypted VPN (WireGuard/Tailscale) or trusted private LAN.\n\nContinue?"),
+                        L10n.T(ko, "원격 제어 API 바인드 확인", "Confirm Remote Control API Bind"),
+                        MessageBoxButton.OKCancel,
+                        MessageBoxImage.Warning);
+                    if (confirm != MessageBoxResult.OK) return;
                 }
                 int parsedPort;
                 if (!int.TryParse(portBox.Text.Trim(), out parsedPort) || parsedPort < 1 || parsedPort > 65535) {

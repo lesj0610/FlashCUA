@@ -362,7 +362,41 @@ def session(command, args):
             time.sleep(.5)
 
 
+def _run_install_hermes_plugin(argv):
+    import hermes_install
+    home_arg = None
+    result_file = None
+    for i, a in enumerate(argv):
+        if a == "--hermes-home" and i + 1 < len(argv):
+            home_arg = argv[i + 1]
+        elif a.startswith("--hermes-home="):
+            home_arg = a.split("=", 1)[1]
+        elif a == "--result-file" and i + 1 < len(argv):
+            result_file = argv[i + 1]
+        elif a.startswith("--result-file="):
+            result_file = a.split("=", 1)[1]
+    res = hermes_install.install_hermes_plugin(
+        home_arg, require_existing_home="--if-exists" in argv
+    )
+    payload = json.dumps(res, ensure_ascii=False)
+    if result_file:
+        try:
+            rf = Path(result_file)
+            rf.parent.mkdir(parents=True, exist_ok=True)
+            rf.write_text(payload, encoding="utf-8")
+        except OSError:
+            pass
+    if sys.stdout is not None:
+        try:
+            print(payload)
+        except OSError:
+            pass
+    return 0 if res.get("ok") else 1
+
+
 def main():
+    if "--install-hermes-plugin" in sys.argv[1:]:
+        return _run_install_hermes_plugin(sys.argv[1:])
     if FROZEN:
         if sys.argv[1:2] == ["--live-server"]:
             import asyncio
@@ -377,20 +411,6 @@ def main():
                     import traceback
                     traceback.print_exc()
                     return 1
-        if "--install-hermes-plugin" in sys.argv[1:]:
-            import hermes_install
-            rest = sys.argv[1:]
-            home_arg = None
-            for i, a in enumerate(rest):
-                if a == "--hermes-home" and i + 1 < len(rest):
-                    home_arg = rest[i + 1]
-                elif a.startswith("--hermes-home="):
-                    home_arg = a.split("=", 1)[1]
-            res = hermes_install.install_hermes_plugin(
-                home_arg, require_existing_home="--if-exists" in rest
-            )
-            print(json.dumps(res, ensure_ascii=False))
-            return 0 if res.get("ok") else 1
         if any(a == "--relay" or a.startswith("--relay=") for a in sys.argv[1:]):
             import panel
             return panel.main(sys.argv[1:])
@@ -402,19 +422,6 @@ def main():
             return panel.main(sys.argv[1:])
         return session("app", sys.argv[1:])
     command, *args = sys.argv[1:] or ["app"]
-    if command == "--install-hermes-plugin":
-        import hermes_install
-        home_arg = None
-        for i, a in enumerate(args):
-            if a == "--hermes-home" and i + 1 < len(args):
-                home_arg = args[i + 1]
-            elif a.startswith("--hermes-home="):
-                home_arg = a.split("=", 1)[1]
-        res = hermes_install.install_hermes_plugin(
-            home_arg, require_existing_home="--if-exists" in args
-        )
-        print(json.dumps(res, ensure_ascii=False))
-        return 0 if res.get("ok") else 1
     if command in ("-h", "--help", "help"):
         print(__doc__)
         return 0

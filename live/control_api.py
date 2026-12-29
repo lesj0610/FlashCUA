@@ -7,8 +7,9 @@ spawning duplicate processes or losing visual feedback / physical-input safety.
 Network-agnostic by design: defaults to 127.0.0.1 loopback with an automatic
 256-bit Bearer token written to %APPDATA%\\FlashCUA\\control.json (or
 ~/.config/flashcua/control.json) for zero-config same-PC discovery, and can
-optionally bind to any interface IP (LAN, WireGuard, Tailscale, VPN, public,
-or 0.0.0.0) and port configured by the user.
+optionally bind to any private LAN/VPN interface IP (RFC1918, WireGuard,
+Tailscale/CGNAT, link-local, or loopback). Public internet exposure requires
+binding to 127.0.0.1 behind an HTTPS/TLS reverse proxy.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -31,6 +33,17 @@ import time
 DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = 9010
 MAX_BODY_BYTES = 65536
+_ALLOWED_PLAINTEXT_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
 
 
 def config_dir() -> Path:
@@ -154,22 +167,112 @@ def _dpapi_unprotect(b64_text: str) -> str:
             kernel32.LocalFree(out_blob.pbData)
 
 
-def validate_bind_host(bind: str) -> str:
-    """Validate an IPv4/IPv6 address or 'localhost'; fall back to 127.0.0.1."""
+def is_allowed_plaintext_bind(ip_str: str) -> bool:
+    """Return True only for loopback, RFC1918/ULA private, link-local, or CGNAT (Tailscale/VPN) IPs.
+
+    Rejects wildcard binds (0.0.0.0 / ::) and globally routable public IPs so reusable
+    Bearer tokens and task instructions are never exposed over plaintext HTTP on the internet.
+    """
+    try:
+        ip = ipaddress.ip_address(str(ip_str or "").strip())
+    except ValueError:
+        return False
+    return any(ip in net for net in _ALLOWED_PLAINTEXT_NETS if ip.version == net.version)
+
+
+def validate_bind_host(bind: str, *, strict: bool = False) -> str:
+    """Validate an IPv4/IPv6 bind address; allow only loopback or private/VPN interfaces."""
     raw = str(bind or "").strip()
     if not raw or raw.lower() == "localhost":
         return DEFAULT_BIND
     try:
-        ipaddress.ip_address(raw)
-        return raw
+        ip = ipaddress.ip_address(raw)
     except ValueError:
+        if strict:
+            raise ValueError(f"Invalid bind IP address: {raw!r}")
         return DEFAULT_BIND
+    normalized = str(ip)
+    if not is_allowed_plaintext_bind(normalized):
+        if strict:
+            raise ValueError(
+                f"Plaintext HTTP control API cannot bind to public or wildcard IP {normalized!r}. "
+                "Bind to 127.0.0.1 (behind an HTTPS/TLS reverse proxy) or a private LAN/VPN/WireGuard/Tailscale IP."
+            )
+        return DEFAULT_BIND
+    return normalized
 
 
-def validate_port(port, default: int = DEFAULT_PORT) -> int:
+def validate_run_payload(body: dict) -> dict:
+    """Strictly validate /v1/run payload at the HTTP boundary before queueing to the UI loop."""
+    if not isinstance(body, dict):
+        raise ValueError("JSON object required")
+    raw_task = body.get("task")
+    if not isinstance(raw_task, str) or not raw_task.strip():
+        raise ValueError("task must be a non-empty string")
+    task = raw_task.strip()
+    if len(task) > 8192:
+        raise ValueError("task exceeds maximum length (8192)")
+
+    display = body.get("display")
+    if display is not None:
+        if isinstance(display, bool) or not isinstance(display, int):
+            raise ValueError("display must be an integer between 1 and 32")
+        if not 1 <= display <= 32:
+            raise ValueError("display must be between 1 and 32")
+
+    timeout = 300.0
+    raw_timeout = body.get("timeout")
+    if raw_timeout is not None:
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            raise ValueError("timeout must be a number between 15 and 3600")
+        t_val = float(raw_timeout)
+        if not math.isfinite(t_val) or not 15.0 <= t_val <= 3600.0:
+            raise ValueError("timeout must be between 15 and 3600 seconds")
+        timeout = t_val
+
+    wait_s = None
+    raw_wait = body.get("wait_s")
+    if raw_wait is not None:
+        if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)):
+            raise ValueError("wait_s must be a number between 0 and 30")
+        w_val = float(raw_wait)
+        if not math.isfinite(w_val) or not 0.0 <= w_val <= 30.0:
+            raise ValueError("wait_s must be between 0 and 30 seconds")
+        wait_s = w_val
+
+    action_delay_ms = 0
+    raw_delay = body.get("action_delay_ms")
+    if raw_delay is not None:
+        if isinstance(raw_delay, bool) or not isinstance(raw_delay, int):
+            raise ValueError("action_delay_ms must be an integer between 0 and 2000")
+        if not 0 <= raw_delay <= 2000:
+            raise ValueError("action_delay_ms must be between 0 and 2000")
+        action_delay_ms = raw_delay
+
+    typing_ms = None
+    raw_typing = body.get("typing_ms")
+    if raw_typing is not None:
+        if isinstance(raw_typing, bool) or not isinstance(raw_typing, (int, float)):
+            raise ValueError("typing_ms must be a number between 0.5 and 200")
+        tp_val = float(raw_typing)
+        if not math.isfinite(tp_val) or not 0.5 <= tp_val <= 200.0:
+            raise ValueError("typing_ms must be between 0.5 and 200")
+        typing_ms = tp_val
+
+    return {
+        "task": task,
+        "display": display,
+        "timeout": timeout,
+        "wait_s": wait_s,
+        "action_delay_ms": action_delay_ms,
+        "typing_ms": typing_ms,
+    }
+
+
+def validate_port(port, default: int = DEFAULT_PORT, *, allow_zero: bool = False) -> int:
     try:
         p = int(port)
-        if 1 <= p <= 65535:
+        if (allow_zero and p == 0) or (1 <= p <= 65535):
             return p
     except (TypeError, ValueError):
         pass
@@ -182,7 +285,7 @@ def load_or_create_control_config(*, rotate_token: bool = False) -> dict:
     data = {}
     if path.is_file():
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
+            loaded = json.loads(path.read_text(encoding="utf-8-sig"))
             if isinstance(loaded, dict):
                 data = loaded
         except Exception:
@@ -210,7 +313,7 @@ def load_or_create_control_config(*, rotate_token: bool = False) -> dict:
 
 
 def save_control_config(*, enabled: bool, bind: str, port: int, token: str) -> dict:
-    bind = validate_bind_host(bind)
+    bind = validate_bind_host(bind, strict=True)
     port = validate_port(port)
     token = str(token or "").strip() or secrets.token_hex(32)
     stored: dict = {"enabled": bool(enabled), "bind": bind, "port": port}
@@ -267,15 +370,22 @@ class ControlServer:
         with self._lock:
             self._stop_locked()
             self.enabled = bool(enabled)
-            self.bind = validate_bind_host(bind)
             self.token = str(token or "").strip() or secrets.token_hex(32)
             self.last_error = ""
+            try:
+                self.bind = validate_bind_host(bind, strict=True)
+            except ValueError as exc:
+                self.bind = DEFAULT_BIND
+                self.port = 0
+                self.url = ""
+                self.last_error = str(exc)
+                return False
             if not self.enabled:
                 self.port = 0
                 self.url = ""
                 return True
 
-            req_port = validate_port(port)
+            req_port = validate_port(port, allow_zero=True)
             handler_cls = self._make_handler()
             family = socket.AF_INET6 if ":" in self.bind else socket.AF_INET
 
@@ -351,7 +461,7 @@ class ControlServer:
     def _remove_discovery_locked(self) -> None:
         try:
             if self._discovery_path.is_file():
-                data = json.loads(self._discovery_path.read_text(encoding="utf-8"))
+                data = json.loads(self._discovery_path.read_text(encoding="utf-8-sig"))
                 if isinstance(data, dict) and data.get("pid") == os.getpid():
                     self._discovery_path.unlink(missing_ok=True)
         except Exception:
@@ -362,6 +472,7 @@ class ControlServer:
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 15.0
 
             def log_message(self, format, *args):  # noqa: A002
                 return
@@ -382,7 +493,7 @@ class ControlServer:
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return False
                 got = header[7:].strip()
-                if not got or not hmac.compare_digest(got, server_ref.token):
+                if not got or not hmac.compare_digest(got.encode("utf-8"), server_ref.token.encode("utf-8")):
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return False
                 return True
@@ -445,19 +556,28 @@ class ControlServer:
                 if body is None:
                     return
                 if path == "/v1/stop":
+                    raw_jid = body.get("job_id")
+                    if raw_jid is not None and not isinstance(raw_jid, str):
+                        self._send_json(400, {"ok": False, "error": "job_id must be a string"})
+                        return
+                    job_id = raw_jid.strip() if isinstance(raw_jid, str) and raw_jid.strip() else None
                     try:
-                        res = server_ref._on_stop()
+                        try:
+                            res = server_ref._on_stop(job_id=job_id)
+                        except TypeError:
+                            res = server_ref._on_stop()
                         self._send_json(200, {"ok": True, **(res or {})})
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": str(exc)})
                     return
                 if path == "/v1/run":
-                    task = str(body.get("task") or "").strip()
-                    if not task:
-                        self._send_json(400, {"ok": False, "error": "task is required"})
+                    try:
+                        clean = validate_run_payload(body)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
                         return
                     try:
-                        code, payload = server_ref._on_run(body)
+                        code, payload = server_ref._on_run(clean)
                         self._send_json(code, payload)
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": str(exc)})

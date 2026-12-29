@@ -9,6 +9,7 @@ LAN, WireGuard, Tailscale, SSH tunnels, or HTTPS reverse proxies).
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -16,11 +17,23 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
 _MAX_RESPONSE_BYTES = 262144
 _LONG_POLL_SEC = 25
+_ALLOWED_PLAINTEXT_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -51,7 +64,7 @@ def _try_auto_launch_local(ctx, ctrl_path: Path) -> tuple[str, str]:
     try:
         if not inst_path.is_file():
             return "", ""
-        data = json.loads(inst_path.read_text(encoding="utf-8"))
+        data = json.loads(inst_path.read_text(encoding="utf-8-sig"))
         exe = Path(str((data or {}).get("exe") or "").strip())
         if not exe.is_file():
             return "", ""
@@ -74,7 +87,7 @@ def _read_control_file(path: Path) -> tuple[str, str]:
     try:
         if not path.is_file():
             return "", ""
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
             return "", ""
         return str(data.get("url") or "").strip().rstrip("/"), str(data.get("token") or "").strip()
@@ -116,11 +129,35 @@ def _default_timeout(ctx) -> int:
         return 300
 
 
+def _is_private_or_local_host(host: str) -> bool:
+    """Allow plaintext HTTP only to 'localhost' or explicit numeric loopback/private/VPN IPs.
+
+    DNS names over plaintext HTTP are rejected to prevent split-DNS / misconfigured DNS
+    from routing Bearer tokens to a public IP; use https:// for hostnames.
+    """
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return any(ip in net for net in _ALLOWED_PLAINTEXT_NETS if ip.version == net.version)
+
+
 def _validate_url(url: str) -> str:
-    lower = url.lower()
-    if not (lower.startswith("http://") or lower.startswith("https://")):
+    parsed = urllib.parse.urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"FlashCUA control URL must start with http:// or https:// (got {url!r})")
-    return url.rstrip("/")
+    if scheme == "http" and not _is_private_or_local_host(parsed.hostname):
+        raise ValueError(
+            f"Refusing plaintext HTTP to non-private host {parsed.hostname!r}. "
+            "Use https:// (TLS reverse proxy) for hostnames/public IPs, or a numeric private LAN/VPN/WireGuard/Tailscale IP."
+        )
+    return url.strip().rstrip("/")
 
 
 def _api_request(base_url: str, token: str, method: str, path: str,
@@ -136,13 +173,17 @@ def _api_request(base_url: str, token: str, method: str, path: str,
         headers["Content-Type"] = "application/json; charset=utf-8"
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    # Bypass HTTP_PROXY/system proxy so local/VPN Bearer tokens are never sent to an ambient proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     try:
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read(_MAX_RESPONSE_BYTES + 1)
             if len(raw) > _MAX_RESPONSE_BYTES:
                 return {"ok": False, "error": "FlashCUA response exceeded size limit"}
-            return json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                return {"ok": False, "error": "Unexpected non-object JSON response from FlashCUA"}
+            return parsed
     except urllib.error.HTTPError as exc:
         raw = b""
         try:
@@ -265,7 +306,7 @@ def register(ctx) -> None:
         while res.get("status") == "running" and res.get("job_id"):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _api_request(url, token, "POST", "/v1/stop", payload={}, timeout=5.0)
+                _api_request(url, token, "POST", "/v1/stop", payload={"job_id": res.get("job_id")}, timeout=5.0)
                 return json.dumps({
                     "ok": False,
                     "job_id": res.get("job_id"),
@@ -334,14 +375,18 @@ def register(ctx) -> None:
     def _handle_cli(parsed) -> int:
         cmd = getattr(parsed, "flashcua_cmd", None) or "status"
         if cmd == "connect":
-            clean_url = _validate_url(parsed.url.strip())
+            try:
+                clean_url = _validate_url(parsed.url.strip())
+            except ValueError as exc:
+                print(f"Error: {exc}")
+                return 1
             tok = parsed.token.strip()
             if not tok:
                 print("Error: --token must not be empty")
                 return 1
+            res = _api_request(clean_url, tok, "GET", "/v1/status", timeout=5.0)
             ctx.set_config("url", clean_url)
             ctx.set_config("token", tok)
-            res = _api_request(clean_url, tok, "GET", "/v1/status", timeout=5.0)
             if res.get("ok"):
                 print(f"Connected to FlashCUA at {clean_url} (busy={res.get('busy')}, screens={len(res.get('screens') or [])})")
                 return 0

@@ -44,6 +44,7 @@ jobs:
           cargo --version
           where.exe cl.exe
           where.exe fxc.exe
+          powershell.exe -NoProfile -Command '$e=$null; $t=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "install.ps1").Path, [ref]$t, [ref]$e); if ($e -and $e.Count -gt 0) { $e | ForEach-Object { Write-Error $_.Message }; exit 1 }; Write-Host "install.ps1 PowerShell 5.1 parse OK"'
 
       - name: Setup Windows client DLLs and package FlashCUA.exe
         shell: pwsh
