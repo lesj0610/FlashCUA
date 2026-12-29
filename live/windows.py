@@ -30,7 +30,10 @@ import urllib.request
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-VENV = ROOT / ".venv"
+_VENV_ENV = os.getenv("FLASHCUA_VENV", "").strip()
+VENV = Path(_VENV_ENV).expanduser() if _VENV_ENV else ROOT / ".venv"
+if not VENV.is_absolute():
+    VENV = (ROOT / VENV).resolve()
 PYTHON = VENV / "Scripts/python.exe"
 TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))

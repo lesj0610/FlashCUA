@@ -350,6 +350,14 @@ def venv_python_path(venv_dir: Path) -> Path:
     return venv_dir / ("Scripts/python.exe" if WINDOWS else "bin/python")
 
 
+def resolve_venv_path(raw: str, base: Path) -> Path:
+    """Resolve a user- or env-supplied virtualenv path to a single absolute path."""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = base / path
+    return path.resolve()
+
+
 def detect_venv_candidates(root: Path = ROOT) -> list[tuple[str, str]]:
     """Return candidate virtualenv paths (central env dir, active env, repo-local)."""
     seen: set[str] = set()
@@ -501,12 +509,12 @@ class ServerManager:
     def resolved_venv_dir(self, cfg: dict[str, Any] | None = None) -> Path:
         raw = str((cfg or {}).get("venv_dir") or "").strip()
         if raw:
-            return Path(raw).expanduser()
+            return resolve_venv_path(raw, self.root)
         for env_name in ("FLASHCUA_VENV", "VIRTUAL_ENV"):
             val = os.environ.get(env_name, "").strip()
             if val:
-                return Path(val).expanduser()
-        return self.root / ".venv"
+                return resolve_venv_path(val, Path.cwd())
+        return (self.root / ".venv").resolve()
 
     def python_bin(self, cfg: dict[str, Any] | None = None) -> Path:
         venv_py = venv_python_path(self.resolved_venv_dir(cfg))
@@ -873,9 +881,9 @@ class InteractiveCLI:
             self.out(f"  {idx}) {vp} ({label})")
         venv_in = self._ask("Virtualenv path or number", default_venv)
         if venv_in.isdigit() and 1 <= int(venv_in) <= len(venv_candidates):
-            draft["venv_dir"] = venv_candidates[int(venv_in) - 1][0]
+            draft["venv_dir"] = str(resolve_venv_path(venv_candidates[int(venv_in) - 1][0], Path.cwd()))
         else:
-            draft["venv_dir"] = str(Path(venv_in).expanduser())
+            draft["venv_dir"] = str(resolve_venv_path(venv_in, Path.cwd()))
 
         try:
             self.cfg = validate_config(draft)
@@ -1009,7 +1017,7 @@ class InteractiveCLI:
 
     def _cmd_venv(self, args: list[str]) -> None:
         if args:
-            self.cfg["venv_dir"] = str(Path(args[0]).expanduser())
+            self.cfg["venv_dir"] = str(resolve_venv_path(args[0], Path.cwd()))
             self._save()
             return
         candidates = detect_venv_candidates(self.manager.root)
@@ -1022,14 +1030,14 @@ class InteractiveCLI:
             self.out("Virtualenv path unchanged.")
             return
         if raw.isdigit() and 1 <= int(raw) <= len(candidates):
-            self.cfg["venv_dir"] = candidates[int(raw) - 1][0]
+            self.cfg["venv_dir"] = str(resolve_venv_path(candidates[int(raw) - 1][0], Path.cwd()))
         else:
-            self.cfg["venv_dir"] = str(Path(raw).expanduser())
+            self.cfg["venv_dir"] = str(resolve_venv_path(raw, Path.cwd()))
         self._save()
 
     def _cmd_setup(self, args: list[str]) -> None:
         if args:
-            self.cfg["venv_dir"] = str(Path(args[0]).expanduser())
+            self.cfg["venv_dir"] = str(resolve_venv_path(args[0], Path.cwd()))
             self._save()
         elif not self.cfg.get("venv_dir"):
             candidates = detect_venv_candidates(self.manager.root)
@@ -1039,15 +1047,15 @@ class InteractiveCLI:
                 self.out(f"  {idx}) {vp} ({label})")
             choice = self._ask("Virtualenv path or number", default_venv)
             if choice.isdigit() and 1 <= int(choice) <= len(candidates):
-                self.cfg["venv_dir"] = candidates[int(choice) - 1][0]
+                self.cfg["venv_dir"] = str(resolve_venv_path(candidates[int(choice) - 1][0], Path.cwd()))
             else:
-                self.cfg["venv_dir"] = str(Path(choice).expanduser())
+                self.cfg["venv_dir"] = str(resolve_venv_path(choice, Path.cwd()))
             self._save()
         else:
             current = str(self.manager.resolved_venv_dir(self.cfg))
             ans = self.input_fn(f"Install into virtualenv [{current}] (Enter to confirm, or type another path): ").strip()
             if ans:
-                self.cfg["venv_dir"] = str(Path(ans).expanduser())
+                self.cfg["venv_dir"] = str(resolve_venv_path(ans, Path.cwd()))
                 self._save()
         ok, msg = self.manager.run_setup(self.cfg)
         self.out(f"{'OK' if ok else 'FAIL'}: {msg}")

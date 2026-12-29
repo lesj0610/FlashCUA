@@ -434,6 +434,61 @@ class OpenAICLIUnitTests(unittest.TestCase):
         self.assertEqual(pyproject["project"]["scripts"]["flashcua"], "flashcua_cli:main")
         self.assertEqual(cli.resolve_root(), ROOT)
 
+    def test_relative_venv_path_resolves_consistently_and_windows_honors_flashcua_venv(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            other_dir = Path(td) / "other"
+            (repo_dir / "live").mkdir(parents=True)
+            other_dir.mkdir(parents=True)
+            cfg_path = Path(td) / "cfg.json"
+            mgr = cli.ServerManager(root=repo_dir)
+            app = cli.InteractiveCLI(cfg_path, manager=mgr, output_fn=lambda _s: None)
+
+            captured_env = {}
+
+            def fake_run(cmd, cwd=None, env=None, **kwargs):
+                captured_env.update(env or {})
+                return subprocess.CompletedProcess(cmd, 0)
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(other_dir)
+                with patch.object(cli.subprocess, "run", side_effect=fake_run):
+                    self.assertTrue(app.handle_line("/setup rel_env"))
+                expected = (other_dir / "rel_env").resolve()
+                self.assertEqual(Path(app.cfg["venv_dir"]), expected)
+                self.assertEqual(Path(captured_env["FLASHCUA_VENV"]), expected)
+                self.assertEqual(mgr.resolved_venv_dir(app.cfg), expected)
+
+                # Relative venv_dir written manually into config resolves against repo_dir consistently
+                app.cfg["venv_dir"] = "manual_rel"
+                self.assertEqual(mgr.resolved_venv_dir(app.cfg), (repo_dir / "manual_rel").resolve())
+            finally:
+                os.chdir(old_cwd)
+
+            # live/windows.py honors FLASHCUA_VENV and defaults to ROOT/.venv when unset
+            win_src = (ROOT / "live" / "windows.py").read_text(encoding="utf-8")
+            self.assertIn('os.getenv("FLASHCUA_VENV"', win_src)
+            custom_win_venv = str(Path(td) / "win_venv")
+            code = (
+                f"import importlib.util, sys; from pathlib import Path; "
+                f"spec = importlib.util.spec_from_file_location('w_test', {str(ROOT / 'live' / 'windows.py')!r}); "
+                f"m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                f"print(m.VENV); print(m.PYTHON)"
+            )
+            env_set = {**os.environ, "FLASHCUA_VENV": custom_win_venv}
+            p1 = subprocess.run([sys.executable, "-B", "-c", code], env=env_set, capture_output=True, text=True, check=True)
+            lines1 = p1.stdout.strip().splitlines()
+            self.assertEqual(Path(lines1[0]), Path(custom_win_venv).resolve())
+            self.assertEqual(Path(lines1[1]), Path(custom_win_venv).resolve() / "Scripts" / "python.exe")
+
+            env_unset = {k: v for k, v in os.environ.items() if k != "FLASHCUA_VENV"}
+            p2 = subprocess.run([sys.executable, "-B", "-c", code], env=env_unset, capture_output=True, text=True, check=True)
+            lines2 = p2.stdout.strip().splitlines()
+            self.assertEqual(Path(lines2[0]), (ROOT / ".venv").resolve())
+
     @unittest.skipIf(sys.platform == "win32", "POSIX SIGTERM subprocess test")
     def test_interactive_loop_sigterm_stops_relay_during_and_after_ready(self):
         import signal
