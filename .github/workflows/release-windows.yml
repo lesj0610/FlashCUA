@@ -54,6 +54,30 @@ jobs:
           if (!(Test-Path ".build/FlashCUA.exe")) {
             throw "Expected .build/FlashCUA.exe was not created"
           }
+          # Verify windowed FlashCUA.exe --install-hermes-plugin under Windows PowerShell 5.1 with spaces in paths.
+          powershell.exe -NoProfile -Command '
+            $ErrorActionPreference = "Stop"
+            $tmp = Join-Path $env:TEMP ("flashcua space test " + [guid]::NewGuid().ToString("N"))
+            $homeDir = Join-Path $tmp "hermes home"
+            $resFile = Join-Path $tmp "result file.json"
+            New-Item -ItemType Directory -Force -Path $homeDir | Out-Null
+            try {
+              $exe = (Resolve-Path ".build/FlashCUA.exe").Path
+              $q = [char]34
+              $qHome = "$q$homeDir$q"
+              $qRes = "$q$resFile$q"
+              $argLine = "--install-hermes-plugin --if-exists --hermes-home $qHome --result-file $qRes"
+              $p = Start-Process -FilePath $exe -ArgumentList $argLine -Wait -PassThru
+              if ($p.ExitCode -ne 0) { throw "FlashCUA.exe exited $($p.ExitCode)" }
+              if (!(Test-Path $resFile)) { throw "Missing result JSON at $resFile" }
+              $obj = Get-Content -Raw -Path $resFile | ConvertFrom-Json
+              if (-not $obj.ok) { throw "Install failed: $($obj.error)" }
+              if (!(Test-Path (Join-Path $obj.target "plugin.yaml"))) { throw "Missing plugin.yaml in $($obj.target)" }
+              Write-Host "PS 5.1 space-path --install-hermes-plugin smoke OK: $($obj.target)"
+            } finally {
+              if (Test-Path $tmp) { Remove-Item -Recurse -Force -Path $tmp -ErrorAction SilentlyContinue }
+            }
+          '
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item ".build/FlashCUA.exe" "dist/FlashCUA.exe"
           $hash = (Get-FileHash "dist/FlashCUA.exe" -Algorithm SHA256).Hash.ToLower()

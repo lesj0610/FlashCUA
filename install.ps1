@@ -107,8 +107,11 @@ try {
         if (Test-Path $hermesHome) {
             # FlashCUA.exe is a windowed GUI subsystem binary, so use Start-Process -Wait -PassThru
             # and a dedicated result JSON file rather than relying on console stdout piping.
+            # Explicitly quote $resultFile so paths with spaces in $env:TEMP stay a single argv token in PS 5.1.
             $resultFile = Join-Path $stageDir "hermes_install_result.json"
-            $proc = Start-Process -FilePath $targetExe -ArgumentList @("--install-hermes-plugin", "--if-exists", "--result-file", $resultFile) -WorkingDirectory $InstallDir -Wait -PassThru
+            $quotedResult = '"' + ($resultFile -replace '"', '\"') + '"'
+            $argLine = "--install-hermes-plugin --if-exists --result-file $quotedResult"
+            $proc = Start-Process -FilePath $targetExe -ArgumentList $argLine -WorkingDirectory $InstallDir -Wait -PassThru
             $resObj = $null
             if (Test-Path $resultFile) {
                 try { $resObj = Get-Content -Raw -Path $resultFile | ConvertFrom-Json } catch { $resObj = $null }

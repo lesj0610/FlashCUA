@@ -161,7 +161,7 @@ def test_install_ps1_quoting_and_no_bom_writer(tmp_path):
     ps1 = (ROOT / "install.ps1").read_text(encoding="utf-8")
     # Ensure no PowerShell 5.1 scope-colon bug like "$LASTEXITCODE:" inside interpolated strings.
     assert not re.search(r'"[^"\n]*\$[A-Za-z_][A-Za-z0-9_]*:[^"\n]*"', ps1)
-    assert "Start-Process" in ps1 and "-Wait -PassThru" in ps1 and "--result-file" in ps1
+    assert "Start-Process" in ps1 and "-Wait -PassThru" in ps1 and "--result-file $quotedResult" in ps1
     assert "UTF8Encoding($false)" in ps1
 
     # Verify --install-hermes-plugin --result-file works cleanly even when sys.stdout is None (--windowed).
