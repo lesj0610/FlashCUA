@@ -125,6 +125,9 @@ def test_transparency_floor_and_autohide_invariants():
     assert "allUnprepared && closeErr == MmsysErrNoError" in speech_cs
     # Ensure partial LL hook registration cleans up cleanly instead of blocking retries.
     assert "if (mouseHook == IntPtr.Zero || keyHook == IntPtr.Zero)" in live_cs
+    # Ensure Remember() never saves same-process popups/dialogs and GiveBack() has Z-order + desktop fallbacks.
+    assert "pid != 0 && pid != selfPid" in live_cs
+    assert "GetShellWindow()" in live_cs
 
 
 def test_windows_build_panel_references_and_python_syntax():

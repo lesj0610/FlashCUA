@@ -125,7 +125,9 @@ def resolve_monitor_for_hwnd(target_hwnd, screens=None):
             rect = win.W.RECT()
             if get_window_rect(win.W.HWND(int(target_hwnd)), C.byref(rect)):
                 w, h = rect.right - rect.left, rect.bottom - rect.top
-                if w > 0 and h > 0:
+                # Ignore virtual-desktop spanning windows (e.g. Progman) so cursor picks the active monitor.
+                fits_single = any(w <= m["width"] + 32 and h <= m["height"] + 32 for m in screens)
+                if w > 0 and h > 0 and fits_single:
                     cx = (rect.left + rect.right) // 2
                     cy = (rect.top + rect.bottom) // 2
         except Exception:

@@ -65,7 +65,12 @@ namespace FlashCUA {
 
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")] static extern bool IsWindow(IntPtr window);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+        [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
         [DllImport("user32.dll")] static extern IntPtr FindWindow(string cls, string name);
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int key);
@@ -95,10 +100,11 @@ namespace FlashCUA {
         const int WmKeyDown = 0x0100, WmSysKeyDown = 0x0104;
         const int WmMouseMove = 0x0200, WmLButtonDown = 0x0201, WmRButtonDown = 0x0204, WmMButtonDown = 0x0207;
         const uint ModAlt = 0x0001, ModControl = 0x0002, ModShift = 0x0004, ModNoRepeat = 0x4000, VkSpace = 0x20;
-        const uint MonitorDefaultToPrimary = 1, MonitorDefaultToNearest = 2;
+        const uint MonitorDefaultToPrimary = 1, MonitorDefaultToNearest = 2, GwHwndNext = 2;
         const double StandardWidth = 284, EditingWidth = 456, CompactWidth = 80, AutoHideLipWidth = 96;
         const int MaxHistory = 10;
 
+        readonly uint selfPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
         readonly Window window;
         readonly FrameworkElement contentArea, pill, pillInner, inputHost, chip;
@@ -185,7 +191,7 @@ namespace FlashCUA {
         }
 
         Live() {
-            previous = GetForegroundWindow();
+            Remember(GetForegroundWindow());
             prefs = ConfigStore.LoadPanel();
             connCfg = ConfigStore.LoadConnection();
             mouseHookProc = MouseHookCallback;
@@ -1155,6 +1161,7 @@ namespace FlashCUA {
                 handled = true;
             }
             if (msg == WmHotkey && w.ToInt32() == HotkeyId) {
+                Remember(GetForegroundWindow());
                 if (inTray || !window.IsVisible || autoHidden || !window.IsActive || !input.IsKeyboardFocused)
                     RestoreAndFocus();
                 else
@@ -1180,14 +1187,44 @@ namespace FlashCUA {
                 restoreClicks.Start();
             }
         }
+        bool IsExternalWindow(IntPtr w) {
+            if (w == IntPtr.Zero || w == hwnd || !IsWindow(w) || !IsWindowVisible(w)) return false;
+            uint pid;
+            GetWindowThreadProcessId(w, out pid);
+            return pid != 0 && pid != selfPid;
+        }
         void Remember(IntPtr w) {
-            if (w != IntPtr.Zero && w != hwnd && IsWindowVisible(w)) previous = w;
+            if (IsExternalWindow(w)) previous = w;
         }
         bool GiveBack() {
             focusHoldUntil = DateTime.MinValue;
             if (GetForegroundWindow() != hwnd) return true;
             Keyboard.ClearFocus();
-            if (previous != IntPtr.Zero && IsWindowVisible(previous)) SetForegroundWindow(previous);
+            if (IsExternalWindow(previous) && !IsIconic(previous))
+                SetForegroundWindow(previous);
+            if (GetForegroundWindow() == hwnd) {
+                int hops = 0;
+                for (IntPtr w = GetWindow(hwnd, GwHwndNext); w != IntPtr.Zero && hops < 512; w = GetWindow(w, GwHwndNext), hops++) {
+                    if (!IsExternalWindow(w) || IsIconic(w)) continue;
+                    int ex = GetWindowLong(w, -20);
+                    if ((ex & 0x08000080) != 0) continue; // skip WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+                    RECT r;
+                    if (!GetWindowRect(w, out r) || (r.Right - r.Left) <= 0 || (r.Bottom - r.Top) <= 0) continue;
+                    SetForegroundWindow(w);
+                    if (GetForegroundWindow() != hwnd) {
+                        previous = w;
+                        break;
+                    }
+                }
+            }
+            if (GetForegroundWindow() == hwnd) {
+                IntPtr shell = GetShellWindow();
+                if (shell != IntPtr.Zero && shell != hwnd) SetForegroundWindow(shell);
+            }
+            if (GetForegroundWindow() == hwnd) {
+                IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                if (tray != IntPtr.Zero && tray != hwnd) SetForegroundWindow(tray);
+            }
             UpdateVisualState();
             return GetForegroundWindow() != hwnd;
         }
