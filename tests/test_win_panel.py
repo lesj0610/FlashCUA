@@ -190,3 +190,134 @@ def test_edge_anchored_docking_never_clips_work_area():
                 assert left + w == 1912
             elif dock == "bottom_center":
                 assert top + h == 1080
+
+
+def test_panel_saved_key_bound_to_matching_relay(monkeypatch, tmp_path):
+    """Saved DPAPI and local run-dir keys must only load when relay matches target."""
+    import importlib
+    import os
+    import queue
+    import sys
+    import types
+
+    fake_win = types.ModuleType("win32desk")
+    fake_win.Hands = type("Hands", (), {"__init__": lambda self, *a, **kw: None})
+    fake_win.monitors = lambda: [{"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True}]
+    fake_cli = types.ModuleType("cli")
+    fake_cli.HERE = tmp_path
+    fake_cli.Run = type("Run", (), {})
+    fake_cli.endpoint = lambda a: a.relay
+    fake_cli.load_key = lambda: (_ for _ in ()).throw(AssertionError("unscoped cli.load_key must not be called"))
+
+    monkeypatch.syspath_prepend(str(ROOT / "live"))
+    monkeypatch.setitem(sys.modules, "win32desk", fake_win)
+    monkeypatch.setitem(sys.modules, "cli", fake_cli)
+    monkeypatch.delitem(sys.modules, "panel", raising=False)
+    monkeypatch.delenv("LIVE_KEY", raising=False)
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "key").write_text("LOCAL_FILE_SECRET", encoding="utf-8")
+    (run_dir / "endpoint").write_text("127.0.0.1:9000\n", encoding="utf-8")
+    monkeypatch.setenv("LIVE_RUN", str(run_dir))
+
+    panel = importlib.import_module("panel")
+    saved_state = {"relay": "saved.example:9000", "key": "SECRET_FOR_SAVED"}
+    monkeypatch.setattr(panel, "load_saved_connection", lambda: dict(saved_state))
+
+    # 1. Explicit --relay A must NOT load saved key belonging to relay B.
+    args = types.SimpleNamespace(relay="explicit.invalid:5555", display=None, typing_ms=1.0, timeout=300, frames="none", machine="win", cmd="ctrl")
+    emitted = []
+    client = panel.Client(args, lambda kind, **kw: emitted.append((kind, kw)), queue.SimpleQueue(), loading=False)
+    assert client.args.relay == "explicit.invalid:5555"
+    assert client.saved_key_loaded is False
+    assert "LIVE_KEY" not in os.environ
+
+    # 2. Implicit launch (no --relay) uses saved relay B and its matching key.
+    args2 = types.SimpleNamespace(relay=None, display=None, typing_ms=1.0, timeout=300, frames="none", machine="win", cmd="ctrl")
+    client2 = panel.Client(args2, lambda kind, **kw: None, queue.SimpleQueue(), loading=False)
+    assert client2.args.relay == "saved.example:9000"
+    assert client2.saved_key_loaded is True
+    assert os.environ.get("LIVE_KEY") == "SECRET_FOR_SAVED"
+
+    # 3. Reconnect to a different relay C clears B's key AND first submit does NOT load mismatched LIVE_RUN/key.
+    client2.event("reconnect", {"relay": "other.invalid:9001"})
+    assert client2.args.relay == "other.invalid:9001"
+    assert client2.saved_key_loaded is False
+    assert "LIVE_KEY" not in os.environ
+
+    captured_key = {}
+    def fake_capture(_args):
+        captured_key["live_key"] = os.environ.get("LIVE_KEY")
+        raise RuntimeError("stop-before-network")
+    fake_cli.capture = fake_capture
+
+    client2.cancelled = types.SimpleNamespace(is_set=lambda: False)
+    client2.queued.append({"text": "ping", "save": False, "screen": 1})
+    try:
+        client2.submit()
+    except RuntimeError as exc:
+        assert str(exc) == "stop-before-network"
+    assert captured_key["live_key"] is None
+    assert "LIVE_KEY" not in os.environ
+
+    # 4. Targeting the matching local endpoint 127.0.0.1:9000 DOES load LIVE_RUN/key.
+    client2.event("reconnect", {"relay": "127.0.0.1:9000"})
+    client2.queued = [{"text": "ping", "save": False, "screen": 1}]
+    try:
+        client2.submit()
+    except RuntimeError as exc:
+        assert str(exc) == "stop-before-network"
+    assert captured_key["live_key"] == "LOCAL_FILE_SECRET"
+    assert client2.saved_key_loaded is True
+
+    # 5. Reconnecting away from 127.0.0.1:9000 clears the loaded local file key too.
+    client2.event("reconnect", {"relay": "other.invalid:9002"})
+    assert "LIVE_KEY" not in os.environ
+    assert client2.saved_key_loaded is False
+
+    # 6. Reconnect while an earlier worker is still in-flight must NOT mutate LIVE_KEY
+    # until the in-flight worker completes and emits 'closed'.
+    import threading
+    inflight_read = {}
+    ready_to_connect = threading.Event()
+    allow_key_read = threading.Event()
+    worker_done = threading.Event()
+
+    def inflight_worker():
+        ready_to_connect.set()
+        allow_key_read.wait(timeout=5)
+        inflight_read["key"] = os.environ.get("LIVE_KEY")
+        worker_done.set()
+
+    fake_run = types.SimpleNamespace(
+        out=tmp_path / "inflight_out",
+        last=None,
+        active=threading.Event(),
+        over=threading.Event(),
+        finish=lambda *a: None,
+    )
+    t = threading.Thread(target=inflight_worker, daemon=True)
+    client2.run = fake_run
+    client2.worker = t
+    t.start()
+    assert ready_to_connect.wait(timeout=5)
+
+    # Trigger GUI reconnect to saved.example:9000 while worker for other.invalid:9002 is in-flight.
+    client2.event("reconnect", {"relay": "saved.example:9000"})
+    assert "LIVE_KEY" not in os.environ
+    assert client2.args.relay == "other.invalid:9002"
+    assert client2.pending_reconnect == ("saved.example:9000",)
+
+    # Release worker to read LIVE_KEY — must NOT see saved.example:9000's secret.
+    allow_key_read.set()
+    assert worker_done.wait(timeout=5)
+    t.join(timeout=5)
+    assert inflight_read["key"] is None
+
+    # Once 'closed' arrives, pending reconnect applies saved.example:9000 and its key.
+    client2.event("closed", (fake_run, {"status": "interrupted"}))
+    assert client2.pending_reconnect is None
+    assert client2.args.relay == "saved.example:9000"
+    assert os.environ.get("LIVE_KEY") == "SECRET_FOR_SAVED"
+    assert client2.saved_key_loaded is True

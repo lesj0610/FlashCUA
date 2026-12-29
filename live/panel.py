@@ -3,7 +3,6 @@ import argparse
 import base64
 import contextlib
 import ctypes as C
-from ctypes import wintypes as W
 import json
 import os
 from pathlib import Path
@@ -19,8 +18,14 @@ import cli
 import win32desk as win
 
 
-class _DataBlob(C.Structure):
-    _fields_ = [("cbData", W.DWORD), ("pbData", C.POINTER(C.c_byte))]
+def _norm_relay(addr):
+    if not addr:
+        return ""
+    text = str(addr).strip()
+    for prefix in ("http://", "https://"):
+        if text.lower().startswith(prefix):
+            text = text[len(prefix):]
+    return text.rstrip("/").lower()
 
 
 def connection_config_path():
@@ -40,13 +45,17 @@ def dpapi_unprotect(b64_text):
         return ""
     if not raw:
         return ""
+
+    class _DataBlob(C.Structure):
+        _fields_ = [("cbData", win.W.DWORD), ("pbData", C.POINTER(C.c_byte))]
+
     crypt32 = C.WinDLL("crypt32", use_last_error=True)
     kernel32 = C.WinDLL("kernel32", use_last_error=True)
     crypt32.CryptUnprotectData.argtypes = [
         C.POINTER(_DataBlob), C.c_void_p, C.c_void_p,
-        C.c_void_p, C.c_void_p, W.DWORD, C.POINTER(_DataBlob),
+        C.c_void_p, C.c_void_p, win.W.DWORD, C.POINTER(_DataBlob),
     ]
-    crypt32.CryptUnprotectData.restype = W.BOOL
+    crypt32.CryptUnprotectData.restype = win.W.BOOL
     kernel32.LocalFree.argtypes = [C.c_void_p]
     kernel32.LocalFree.restype = C.c_void_p
     buf = (C.c_byte * len(raw)).from_buffer_copy(raw)
@@ -61,6 +70,31 @@ def dpapi_unprotect(b64_text):
     finally:
         if out_blob.pbData:
             kernel32.LocalFree(out_blob.pbData)
+
+
+def load_matching_run_key(relay):
+    """Load a local run key file only when its sibling endpoint file matches relay."""
+    if os.environ.get("LIVE_KEY"):
+        return False
+    target = _norm_relay(relay)
+    if not target:
+        return False
+    candidates = [Path(os.getenv("LIVE_RUN", cli.HERE / ".run")), cli.HERE / ".run"]
+    for run_dir in candidates:
+        key_file = run_dir / "key"
+        ep_file = run_dir / "endpoint"
+        if not key_file.is_file() or not ep_file.is_file():
+            continue
+        try:
+            ep = _norm_relay(ep_file.read_text(encoding="utf-8"))
+            if ep == target:
+                key = key_file.read_text(encoding="utf-8").strip()
+                if key:
+                    os.environ["LIVE_KEY"] = key
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def load_saved_connection():
@@ -87,9 +121,9 @@ def resolve_monitor_for_hwnd(target_hwnd, screens=None):
     cx = cy = None
     if target_hwnd and sys.platform == "win32":
         try:
-            get_window_rect = win.api("GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
-            rect = W.RECT()
-            if get_window_rect(W.HWND(int(target_hwnd)), C.byref(rect)):
+            get_window_rect = win.api("GetWindowRect", win.W.BOOL, win.W.HWND, C.POINTER(win.W.RECT))
+            rect = win.W.RECT()
+            if get_window_rect(win.W.HWND(int(target_hwnd)), C.byref(rect)):
                 w, h = rect.right - rect.left, rect.bottom - rect.top
                 if w > 0 and h > 0:
                     cx = (rect.left + rect.right) // 2
@@ -98,7 +132,7 @@ def resolve_monitor_for_hwnd(target_hwnd, screens=None):
             pass
     if cx is None and sys.platform == "win32":
         try:
-            pt = W.POINT()
+            pt = win.W.POINT()
             if win.cursor_pos(C.byref(pt)):
                 cx, cy = pt.x, pt.y
         except Exception:
@@ -356,22 +390,34 @@ class Client:
         self.cancelled = None
         self.failure = None
         self.external_key = bool(os.environ.get("LIVE_KEY"))
+        self.initial_relay = _norm_relay(args.relay)
         self.saved_key_loaded = False
+        self.pending_reconnect = None
         self.apply_saved_connection(override_relay=False)
 
-    def apply_saved_connection(self, override_relay=False):
+    def apply_saved_connection(self, override_relay=False, explicit_relay=None):
         saved = load_saved_connection()
-        if (override_relay or not self.args.relay) and saved.get("relay"):
+        saved_relay = _norm_relay(saved.get("relay"))
+        if explicit_relay is not None:
+            self.args.relay = str(explicit_relay).strip() or None
+        elif override_relay:
+            self.args.relay = saved.get("relay") or None
+        elif not self.args.relay and saved.get("relay"):
             self.args.relay = saved["relay"]
-        elif override_relay and not saved.get("relay"):
-            self.args.relay = None
-        if override_relay or not self.external_key:
-            if saved.get("key"):
-                os.environ["LIVE_KEY"] = saved["key"]
-                self.saved_key_loaded = True
-            elif self.saved_key_loaded:
+
+        active_relay = _norm_relay(self.args.relay)
+        relay_matches = bool(active_relay and saved_relay and active_relay == saved_relay)
+        if relay_matches and saved.get("key") and (override_relay or not self.external_key):
+            os.environ["LIVE_KEY"] = saved["key"]
+            self.saved_key_loaded = True
+            self.external_key = False
+        else:
+            if self.saved_key_loaded:
                 os.environ.pop("LIVE_KEY", None)
                 self.saved_key_loaded = False
+            elif override_relay and self.external_key and active_relay != self.initial_relay:
+                os.environ.pop("LIVE_KEY", None)
+                self.external_key = False
 
     def emit_init(self):
         launcher = sys.executable if getattr(sys, "frozen", False) else ""
@@ -467,7 +513,8 @@ class Client:
             self.apply_saved_connection(override_relay=False)
             if not args.relay:
                 raise RuntimeError("No relay server configured. Open Settings (⚙) -> Connection.")
-            cli.load_key()
+            if load_matching_run_key(args.relay):
+                self.saved_key_loaded = True
         relay = self.local or cli.endpoint(args)
         args.frames, args.display = recording, display
         options = {"dump": False, "machine": args.machine}
@@ -532,6 +579,11 @@ class Client:
             self.worker = None
             if (run.out / "index.html").is_file():
                 self.report = run.out / "index.html"
+            if self.pending_reconnect is not None:
+                (explicit,) = self.pending_reconnect
+                self.pending_reconnect = None
+                self.apply_saved_connection(override_relay=True, explicit_relay=explicit)
+                self.emit_init()
             if run is self.run:
                 self.run = None
                 if not self.queued:
@@ -554,9 +606,13 @@ class Client:
             self.screens()
         elif kind == "reconnect":
             self.finish()
-            self.apply_saved_connection(override_relay=True)
-            if isinstance(data, dict) and data.get("relay"):
-                self.args.relay = str(data["relay"]).strip()
+            explicit = data.get("relay") if isinstance(data, dict) and "relay" in data else None
+            if self.worker is not None:
+                # Never mutate LIVE_KEY while a previous worker may still be reading it.
+                self.pending_reconnect = (explicit,)
+                return
+            self.pending_reconnect = None
+            self.apply_saved_connection(override_relay=True, explicit_relay=explicit)
             self.emit_init()
         elif kind == "report":
             if self.run and self.run.last and not self.run.active.is_set() and not self.run.over.is_set():
