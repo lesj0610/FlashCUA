@@ -2,10 +2,16 @@
 
 from pathlib import Path
 
-from . import deepseek, glimmer, inkling, qwen
+from . import deepseek, glimmer, inkling, mistral, qwen
 from .common import GRID, PIXELS, PLAIN, TIME, TIME_PATIENT, UNTIMED, WORDS
 
-PROFILES = {"qwen4": qwen, "glimmer": glimmer, "inkling": inkling, "deepseek": deepseek}
+PROFILES = {
+    "qwen4": qwen,
+    "glimmer": glimmer,
+    "inkling": inkling,
+    "deepseek": deepseek,
+    "mistral": mistral,
+}
 
 
 def detect(vocab):
@@ -21,13 +27,13 @@ def detect(vocab):
 def coordinates(model, options):
     """Return the dimensions used in the prompt and the client's coordinate limits."""
     size = (1280, 720)
-    if model in ("glimmer", "deepseek"):
+    if model in ("glimmer", "deepseek", "mistral"):
         size = (1000, 1000)
     elif model == "inkling":
         size = options["sizes"][0] if options.get("sizes") else (1280, 736)
     w, h = options.get("units", size)
     # Qwen names a 720p screen in the prompt and uses the full 736-row capture.
-    last_y = 735 if h == 720 and model not in ("inkling", "deepseek") else h - 1
+    last_y = 735 if h == 720 and model not in ("inkling", "deepseek", "mistral") else h - 1
     return (w, h), (w - 1, last_y)
 
 
