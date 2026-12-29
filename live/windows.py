@@ -76,7 +76,13 @@ def build_panel(directory, icon=None):
     directory.mkdir(parents=True, exist_ok=True)
     exe = directory / "LivePanel.exe"
     refs = [wpf / (name + ".dll") for name in ("WindowsBase", "PresentationCore", "PresentationFramework")]
-    refs.extend([speech, framework / "System.Xaml.dll", framework / "System.Web.Extensions.dll"])
+    refs.extend([
+        speech,
+        framework / "System.Xaml.dll",
+        framework / "System.Web.Extensions.dll",
+        framework / "System.Windows.Forms.dll",
+        framework / "System.Drawing.dll",
+    ])
     subprocess.run([framework / "csc.exe", "/nologo", "/platform:x64", "/optimize+", "/codepage:65001",
                     "/target:exe", f"/out:{exe}", f"/resource:{source / 'Pill.xaml'},Pill.xaml",
                     *([f"/win32icon:{icon}"] if icon else []), *(f"/reference:{r}" for r in refs),
@@ -373,6 +379,12 @@ def main():
                     return 1
         if any(a == "--relay" or a.startswith("--relay=") for a in sys.argv[1:]):
             import panel
+            return panel.main(sys.argv[1:])
+        import panel
+        saved_relay = panel.load_saved_connection().get("relay", "")
+        if saved_relay:
+            return panel.main(["--relay", saved_relay, *sys.argv[1:]])
+        if not compiler.EXE.is_file():
             return panel.main(sys.argv[1:])
         return session("app", sys.argv[1:])
     command, *args = sys.argv[1:] or ["app"]

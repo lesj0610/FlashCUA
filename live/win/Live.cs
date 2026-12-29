@@ -4,6 +4,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Media;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -12,16 +13,56 @@ using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using Drawing = System.Drawing;
+using Drawing2D = System.Drawing.Drawing2D;
+using Forms = System.Windows.Forms;
+using MediaBrushes = System.Windows.Media.Brushes;
 using ShapePath = System.Windows.Shapes.Path;
+using WpfPoint = System.Windows.Point;
 
 namespace FlashCUA {
     internal sealed class Live {
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT { public int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MONITORINFO {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MSLLHOOKSTRUCT {
+            public POINT pt;
+            public uint mouseData;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct KBDLLHOOKSTRUCT {
+            public uint vkCode;
+            public uint scanCode;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
+
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
@@ -29,28 +70,99 @@ namespace FlashCUA {
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int key);
         [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int key, int value);
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT pt);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+        [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+        [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint vk);
+        [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr hIcon);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern IntPtr SetWindowsHookEx(int idHook, LowLevelProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll")]
+        static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        enum AnchorH { Center, Left, Right }
+        enum AnchorV { Top, Bottom }
+
         const int FocusMessage = 0x8001, PassClickMessage = 0x8002;
+        const int WmHotkey = 0x0312, HotkeyId = 0x4643;
+        const int WhKeyboardLl = 13, WhMouseLl = 14;
+        const int WmKeyDown = 0x0100, WmSysKeyDown = 0x0104;
+        const int WmMouseMove = 0x0200, WmLButtonDown = 0x0201, WmRButtonDown = 0x0204, WmMButtonDown = 0x0207;
+        const uint ModAlt = 0x0001, ModControl = 0x0002, ModShift = 0x0004, ModNoRepeat = 0x4000, VkSpace = 0x20;
+        const uint MonitorDefaultToPrimary = 1, MonitorDefaultToNearest = 2;
+        const double StandardWidth = 284, EditingWidth = 456, CompactWidth = 80, AutoHideLipWidth = 96;
+        const int MaxHistory = 10;
+
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
         readonly Window window;
-        readonly FrameworkElement pill, ring, chip, hint;
-        readonly Button stop, close, mic, dismiss;
+        readonly FrameworkElement contentArea, pill, pillInner, inputHost, chip;
+        readonly TextBlock hint;
+        readonly Border surface, ring;
+        readonly Button stop, close, mic, settingsBtn, dismiss;
         readonly ShapePath resultIcon, microphone;
         readonly TextBox input, message;
         readonly DispatcherTimer fade = new DispatcherTimer();
         readonly DispatcherTimer restoreClicks = new DispatcherTimer();
+        readonly DispatcherTimer hoverLeaveTimer = new DispatcherTimer();
+        readonly DispatcherTimer edgePoll = new DispatcherTimer();
         readonly Speech speech;
         readonly Marks marks = new Marks();
-        readonly MenuItem pause = new MenuItem { Header = "Pause" };
-        readonly MenuItem report = new MenuItem { Header = "View report", IsEnabled = false };
-        readonly MenuItem save = new MenuItem { Header = "Save screenshots", IsCheckable = true };
-        readonly MenuItem screens = new MenuItem { Header = "Screen" };
-        readonly MenuItem clear = new MenuItem { Header = "Clear marks" };
-        IntPtr hwnd, previous;
+        readonly PanelSettings prefs;
+        readonly ConnectionConfig connCfg;
+        readonly ContextMenu menu = new ContextMenu();
+        readonly LowLevelProc mouseHookProc;
+        readonly LowLevelProc keyHookProc;
+
+        readonly List<string> screenNames = new List<string>();
+        readonly List<string> commandHistory = new List<string>();
+
+        MenuItem pauseItem, reportItem, saveItem, screensMenu, clearItem, recentMenu;
+        MenuItem relayStatusItem, hotkeySubmenu, startupItem;
+        readonly Dictionary<string, MenuItem> modeItems = new Dictionary<string, MenuItem>();
+        readonly Dictionary<int, MenuItem> opacityItems = new Dictionary<int, MenuItem>();
+        readonly Dictionary<string, MenuItem> dockItems = new Dictionary<string, MenuItem>();
+        readonly Dictionary<int, MenuItem> toastItems = new Dictionary<int, MenuItem>();
+        readonly Dictionary<int, MenuItem> speedItems = new Dictionary<int, MenuItem>();
+        readonly Dictionary<int, MenuItem> typingItems = new Dictionary<int, MenuItem>();
+        readonly Dictionary<int, MenuItem> timeoutItems = new Dictionary<int, MenuItem>();
+        readonly Dictionary<string, MenuItem> hotkeyItems = new Dictionary<string, MenuItem>();
+        readonly Dictionary<string, MenuItem> voiceEngineItems = new Dictionary<string, MenuItem>();
+        readonly Dictionary<string, MenuItem> langItems = new Dictionary<string, MenuItem>();
+
+        MenuItem showTrayItem, closeToTrayItem, showTaskbarItem, topmostItem, startMinItem;
+        MenuItem autoPauseItem, showMarksItem, soundDoneItem, trayNotifItem, autoMonitorItem, voiceAutoSendItem;
+
+        Forms.NotifyIcon trayIcon;
+        Drawing.Icon trayDrawingIcon;
+        Forms.ToolStripMenuItem trayVoiceItem, trayPauseItem;
+
+        IntPtr hwnd, previous, mouseHook, keyHook;
+        bool mouseStartRecorded;
+        int mouseStartX, mouseStartY, manualPauseFired;
+        AnchorH anchorH = AnchorH.Center;
+        AnchorV anchorV = AnchorV.Top;
         double anchorX, anchorY;
-        bool working, paused = true, loading, failed, listening;
+        Rect anchorArea = SystemParameters.WorkArea;
+        bool working, paused = true, loading, failed, listening, saveScreenshots, reportReady;
+        bool hovering, menuOpen, autoHidden, inTray, hotkeyRegistered, compactCollapsed;
+        bool envHasKey, localMode;
+        string activeRelay = "", launcherPath = "";
+        int historyIndex = -1;
+        DateTime autoHideLeaveAt = DateTime.MinValue;
+        DateTime focusHoldUntil = DateTime.MinValue;
+        DateTime inputMonitorArmAt = DateTime.MinValue;
         int screen = 1, serial;
-        string startup = "";
+        string startup = "", pauseReason = null;
+
         T Part<T>(string id) { return (T)window.FindName(id); }
+        bool Ko { get { return prefs.IsKorean(); } }
+        string T(string ko, string en) { return L10n.T(Ko, ko, en); }
 
         [STAThread]
         static void Main() {
@@ -74,60 +186,941 @@ namespace FlashCUA {
 
         Live() {
             previous = GetForegroundWindow();
+            prefs = ConfigStore.LoadPanel();
+            connCfg = ConfigStore.LoadConnection();
+            mouseHookProc = MouseHookCallback;
+            keyHookProc = KeyHookCallback;
+
             using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("Pill.xaml"))
                 window = (Window)XamlReader.Load(s);
+            contentArea = Part<FrameworkElement>("ContentArea");
             pill = Part<FrameworkElement>("Pill");
-            ring = Part<FrameworkElement>("FocusRing");
+            surface = Part<Border>("Surface");
+            pillInner = Part<FrameworkElement>("PillInner");
+            inputHost = Part<FrameworkElement>("InputHost");
+            ring = Part<Border>("FocusRing");
             chip = Part<FrameworkElement>("Chip");
-            hint = Part<FrameworkElement>("Hint");
+            hint = Part<TextBlock>("Hint");
             input = Part<TextBox>("Instruction");
             message = Part<TextBox>("Message");
             close = Part<Button>("Close");
             stop = Part<Button>("Stop");
             mic = Part<Button>("Mic");
+            settingsBtn = Part<Button>("Settings");
             dismiss = Part<Button>("Dismiss");
             microphone = Part<ShapePath>("Microphone");
             resultIcon = Part<ShapePath>("ResultIcon");
-            speech = new Speech(window.Dispatcher, Say, VoiceState, level => {
+
+            speech = new Speech(window.Dispatcher, OnVoiceText, VoiceState, level => {
                 var dot = Part<FrameworkElement>("Level");
                 dot.Height = dot.Width = Math.Min(26, 14 + level * 0.25);
             });
+
+            menu.Opened += delegate {
+                menuOpen = true;
+                if (clearItem != null) clearItem.IsEnabled = marks.Visible;
+                RebuildRecentMenu();
+                SyncMenuChecks();
+                UpdateVisualState();
+            };
+            menu.Closed += delegate {
+                menuOpen = false;
+                menu.PlacementTarget = null;
+                menu.Placement = PlacementMode.MousePoint;
+                autoHideLeaveAt = DateTime.UtcNow;
+                UpdateVisualState();
+            };
+
             window.SourceInitialized += delegate {
                 hwnd = new WindowInteropHelper(window).Handle;
                 HwndSource.FromHwnd(hwnd).AddHook(Hook);
                 marks.Prepare();
-                Home();
+                SetupTray();
+                ApplySettings(reposition: true);
+                if (prefs.startMinimizedToTray) HideToTray();
                 Send(new { kind = "open", hwnd = hwnd.ToInt64() });
                 new Thread(Read) { IsBackground = true, Name = "Live events" }.Start();
             };
-            window.Closed += delegate { speech.Off(); marks.Close(); };
+            window.Closed += delegate {
+                SetInputMonitor(false);
+                speech.Off();
+                marks.Close();
+                edgePoll.Stop();
+                hoverLeaveTimer.Stop();
+                SetHotkey("off");
+                DisposeTray();
+            };
             window.SizeChanged += delegate { Place(); };
             window.PreviewKeyDown += KeyDown;
             window.Deactivated += delegate {
+                focusHoldUntil = DateTime.MinValue;
                 FocusManager.SetFocusedElement(window, null);
-                Resize();
+                UpdateVisualState();
             };
-            window.Activated += delegate { Resize(); };
-            window.MouseEnter += delegate { Hover(true); };
-            window.MouseLeave += delegate { Hover(false); };
+            window.Activated += delegate { UpdateVisualState(); };
+            window.MouseEnter += delegate {
+                hoverLeaveTimer.Stop();
+                hovering = true;
+                if (autoHidden) SetAutoHidden(false);
+                Hover(true);
+                UpdateVisualState();
+            };
+            window.MouseLeave += delegate {
+                hoverLeaveTimer.Stop();
+                hoverLeaveTimer.Interval = TimeSpan.FromMilliseconds(320);
+                hoverLeaveTimer.Start();
+            };
+            hoverLeaveTimer.Tick += delegate {
+                hoverLeaveTimer.Stop();
+                if (window.IsMouseOver || menuOpen) return;
+                hovering = false;
+                autoHideLeaveAt = DateTime.UtcNow;
+                Hover(false);
+                UpdateVisualState();
+            };
+            edgePoll.Interval = TimeSpan.FromMilliseconds(80);
+            edgePoll.Tick += EdgePollTick;
+
             input.TextChanged += delegate {
                 hint.Visibility = input.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-                Resize();
+                UpdateVisualState();
             };
-            input.IsKeyboardFocusedChanged += delegate { Resize(); };
+            input.IsKeyboardFocusedChanged += delegate { UpdateVisualState(); };
             pill.MouseLeftButtonDown += Drag;
             stop.Click += delegate { Stop(); };
-            close.Click += delegate { if (paused) window.Close(); else Pause(); };
-            mic.Click += delegate {
-                GiveBack();
-                if (listening) speech.Off();
-                else { paused = false; State(); speech.On(); }
+            close.Click += delegate {
+                if (!paused) { Pause(); return; }
+                if (prefs.minimizeToTrayOnClose) HideToTray();
+                else window.Close();
+            };
+            mic.Click += delegate { ToggleVoice(); };
+            settingsBtn.Click += delegate {
+                menu.PlacementTarget = settingsBtn;
+                menu.Placement = PlacementMode.Bottom;
+                menu.IsOpen = true;
             };
             fade.Tick += delegate { Chip(""); };
             restoreClicks.Tick += delegate { PassClick(false); };
             dismiss.Click += delegate { Chip(""); GiveBack(); };
-            Context();
+
+            ApplyLocalizedStaticText();
+            RebuildMenu();
         }
+
+        void ApplyLocalizedStaticText() {
+            hint.Text = T("컴퓨터에게 지시하기", "Control computer");
+            AutomationProperties.SetName(input, hint.Text);
+            settingsBtn.ToolTip = T("설정", "Settings");
+            AutomationProperties.SetName(settingsBtn, (string)settingsBtn.ToolTip);
+            stop.ToolTip = T("중지 (Esc)", "Stop (Esc)");
+            AutomationProperties.SetName(stop, (string)stop.ToolTip);
+            dismiss.ToolTip = T("닫기", "Dismiss");
+            AutomationProperties.SetName(dismiss, (string)dismiss.ToolTip);
+            mic.ToolTip = listening ? T("음성 중지", "Stop listening") : T("음성 입력", "Talk");
+            AutomationProperties.SetName(mic, (string)mic.ToolTip);
+        }
+
+        // ---- Voice / Remote STT
+
+        void ToggleVoice() {
+            if (listening) {
+                if (speech.IsRemoteActive) speech.FinishRemote();
+                else speech.Off();
+                return;
+            }
+            GiveBack();
+            paused = false;
+            State();
+            if (prefs.voiceEngine == "remote") {
+                string key = Dpapi.Unprotect(connCfg.stt_key_dpapi);
+                speech.OnRemote(connCfg.stt_url, connCfg.stt_model, connCfg.stt_lang, key,
+                    msg => Chip(msg, "", 0));
+            } else {
+                speech.On();
+            }
+        }
+
+        void OnVoiceText(string text) {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            if (prefs.voiceAutoSend) {
+                Say(text);
+            } else {
+                RestoreFromTray(focus: true);
+                input.Text = text.Trim();
+                input.CaretIndex = input.Text.Length;
+                Chip(T("음성 인식 완료 — 확인 후 Enter로 실행", "Transcribed — press Enter to run"), "", 4);
+            }
+        }
+
+        // ---- Physical input auto-pause (active ONLY while working && prefs.autoPauseOnInput)
+
+        void SetInputMonitor(bool enable) {
+            bool want = enable && working && prefs.autoPauseOnInput;
+            if (!want) {
+                if (mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(mouseHook); mouseHook = IntPtr.Zero; }
+                if (keyHook != IntPtr.Zero) { UnhookWindowsHookEx(keyHook); keyHook = IntPtr.Zero; }
+                mouseStartRecorded = false;
+                return;
+            }
+            if (mouseHook != IntPtr.Zero && keyHook != IntPtr.Zero) return;
+            manualPauseFired = 0;
+            mouseStartRecorded = false;
+            inputMonitorArmAt = DateTime.UtcNow.AddMilliseconds(500);
+            IntPtr hMod = GetModuleHandle(null);
+            if (mouseHook == IntPtr.Zero) mouseHook = SetWindowsHookEx(WhMouseLl, mouseHookProc, hMod, 0);
+            if (keyHook == IntPtr.Zero) keyHook = SetWindowsHookEx(WhKeyboardLl, keyHookProc, hMod, 0);
+            if (mouseHook == IntPtr.Zero || keyHook == IntPtr.Zero) {
+                if (mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(mouseHook); mouseHook = IntPtr.Zero; }
+                if (keyHook != IntPtr.Zero) { UnhookWindowsHookEx(keyHook); keyHook = IntPtr.Zero; }
+                Chip(T("물리 입력 자동 일시정지 훅 등록 실패 (Esc로 중지 가능)", "Manual-input auto-pause hook failed (use Esc to stop)"), "error", 5);
+            }
+        }
+
+        bool PointInBar(POINT pt) {
+            RECT r;
+            if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out r)) return false;
+            return pt.X >= r.Left && pt.X <= r.Right && pt.Y >= r.Top && pt.Y <= r.Bottom;
+        }
+
+        void TriggerManualPause() {
+            if (Interlocked.Exchange(ref manualPauseFired, 1) != 0) return;
+            window.Dispatcher.BeginInvoke(new Action(() => {
+                if (working) Pause(T("물리 입력 감지 — 일시정지됨", "Paused (manual input)"));
+            }));
+        }
+
+        IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam) {
+            if (nCode >= 0 && working && prefs.autoPauseOnInput && DateTime.UtcNow >= inputMonitorArmAt) {
+                int msg = wParam.ToInt32();
+                var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                bool injected = (info.flags & 0x03) != 0;
+                ulong extra = unchecked((ulong)info.dwExtraInfo.ToInt64());
+                bool penTouch = (extra & 0xFFFFFF00UL) == 0xFF515700UL;
+                if (!injected && !penTouch) {
+                    if (msg == WmLButtonDown || msg == WmRButtonDown || msg == WmMButtonDown) {
+                        if (!PointInBar(info.pt)) TriggerManualPause();
+                    } else if (msg == WmMouseMove) {
+                        if (!mouseStartRecorded) {
+                            mouseStartX = info.pt.X;
+                            mouseStartY = info.pt.Y;
+                            mouseStartRecorded = true;
+                        } else {
+                            long dx = info.pt.X - mouseStartX;
+                            long dy = info.pt.Y - mouseStartY;
+                            if (dx * dx + dy * dy >= 28 * 28 && !PointInBar(info.pt))
+                                TriggerManualPause();
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(mouseHook, nCode, wParam, lParam);
+        }
+
+        IntPtr KeyHookCallback(int nCode, IntPtr wParam, IntPtr lParam) {
+            if (nCode >= 0 && working && prefs.autoPauseOnInput && DateTime.UtcNow >= inputMonitorArmAt) {
+                int msg = wParam.ToInt32();
+                if (msg == WmKeyDown || msg == WmSysKeyDown) {
+                    var info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
+                    bool injected = (info.flags & 0x10) != 0;
+                    if (!injected && info.vkCode != 0x1B) // Esc handled by native stop_key
+                        TriggerManualPause();
+                }
+            }
+            return CallNextHookEx(keyHook, nCode, wParam, lParam);
+        }
+
+        // ---- System tray icon
+
+        static Drawing.Icon CreateTrayIcon() {
+            try {
+                string loc = Assembly.GetExecutingAssembly().Location;
+                if (!string.IsNullOrEmpty(loc) && File.Exists(loc)) {
+                    var extracted = Drawing.Icon.ExtractAssociatedIcon(loc);
+                    if (extracted != null) return extracted;
+                }
+            } catch { }
+            using (var bmp = new Drawing.Bitmap(32, 32))
+            using (var g = Drawing.Graphics.FromImage(bmp)) {
+                g.SmoothingMode = Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(Drawing.Color.Transparent);
+                using (var bg = new Drawing.SolidBrush(Drawing.Color.FromArgb(0, 105, 95)))
+                    g.FillEllipse(bg, 1, 1, 30, 30);
+                var bolt = new[] {
+                    new Drawing.PointF(21, 4), new Drawing.PointF(9, 18), new Drawing.PointF(16, 18),
+                    new Drawing.PointF(13, 28), new Drawing.PointF(24, 14), new Drawing.PointF(17, 14)
+                };
+                g.FillPolygon(Drawing.Brushes.White, bolt);
+                IntPtr hIcon = bmp.GetHicon();
+                try {
+                    using (var temp = Drawing.Icon.FromHandle(hIcon))
+                        return (Drawing.Icon)temp.Clone();
+                } finally {
+                    DestroyIcon(hIcon);
+                }
+            }
+        }
+
+        void SetupTray() {
+            trayDrawingIcon = CreateTrayIcon();
+            trayIcon = new Forms.NotifyIcon {
+                Icon = trayDrawingIcon,
+                Text = "FlashCUA Live",
+                Visible = prefs.showTrayIcon
+            };
+            RebuildTrayMenu();
+            trayIcon.MouseClick += (s, e) => {
+                if (e.Button == Forms.MouseButtons.Left)
+                    window.Dispatcher.BeginInvoke(new Action(ToggleFromTray));
+            };
+            trayIcon.MouseDoubleClick += (s, e) => {
+                if (e.Button == Forms.MouseButtons.Left)
+                    window.Dispatcher.BeginInvoke(new Action(RestoreAndFocus));
+            };
+        }
+
+        void RebuildTrayMenu() {
+            if (trayIcon == null) return;
+            var old = trayIcon.ContextMenuStrip;
+            var trayMenu = new Forms.ContextMenuStrip();
+            var openItem = new Forms.ToolStripMenuItem(T("바 열기 및 입력", "Open & focus bar"));
+            openItem.Click += delegate { window.Dispatcher.BeginInvoke(new Action(RestoreAndFocus)); };
+            trayVoiceItem = new Forms.ToolStripMenuItem(listening ? T("음성 중지", "Stop voice") : T("음성 입력 시작", "Start voice"));
+            trayVoiceItem.Click += delegate {
+                window.Dispatcher.BeginInvoke(new Action(() => {
+                    if (!listening) RestoreFromTray(focus: false);
+                    ToggleVoice();
+                }));
+            };
+            trayPauseItem = new Forms.ToolStripMenuItem(T("일시정지", "Pause"));
+            trayPauseItem.Enabled = !paused;
+            trayPauseItem.Click += delegate { window.Dispatcher.BeginInvoke(new Action(() => Pause())); };
+
+            var trayModes = new Forms.ToolStripMenuItem(T("표시 방식", "Display mode"));
+            foreach (var pair in new[] {
+                Tuple.Create(T("기본 바", "Standard bar"), "standard"),
+                Tuple.Create(T("작은 아이콘 (유휴 시)", "Compact mic icon (idle)"), "compact"),
+                Tuple.Create(T("상단 자동 숨김", "Auto-hide at top"), "autohide")
+            }) {
+                string m = pair.Item2;
+                var sub = new Forms.ToolStripMenuItem(pair.Item1);
+                sub.Click += delegate {
+                    window.Dispatcher.BeginInvoke(new Action(() => {
+                        prefs.displayMode = m;
+                        if (m == "autohide" && prefs.dockPosition == "bottom_center")
+                            prefs.dockPosition = "top_center";
+                        ConfigStore.SavePanel(prefs);
+                        RestoreFromTray(focus: false);
+                        ApplySettings(reposition: m == "autohide");
+                    }));
+                };
+                trayModes.DropDownItems.Add(sub);
+            }
+
+            var trayOpacity = new Forms.ToolStripMenuItem(T("투명도 (유휴)", "Transparency (idle)"));
+            foreach (int pct in new[] { 0, 20, 40, 60, 80 }) {
+                int chosen = pct;
+                string label = pct == 0 ? T("0% (불투명)", "0% (Solid)") : pct + "%";
+                var sub = new Forms.ToolStripMenuItem(label);
+                sub.Click += delegate {
+                    window.Dispatcher.BeginInvoke(new Action(() => {
+                        prefs.transparencyPercent = chosen;
+                        ConfigStore.SavePanel(prefs);
+                        ApplySettings(reposition: false);
+                    }));
+                };
+                trayOpacity.DropDownItems.Add(sub);
+            }
+
+            var connItem = new Forms.ToolStripMenuItem(T("릴레이 연결 설정…", "Relay connection…"));
+            connItem.Click += delegate { window.Dispatcher.BeginInvoke(new Action(OpenRelayDialog)); };
+
+            var quitItem = new Forms.ToolStripMenuItem(T("종료", "Quit Live"));
+            quitItem.Click += delegate { window.Dispatcher.BeginInvoke(new Action(window.Close)); };
+
+            trayMenu.Items.AddRange(new Forms.ToolStripItem[] {
+                openItem, trayVoiceItem, trayPauseItem,
+                new Forms.ToolStripSeparator(), trayModes, trayOpacity, connItem,
+                new Forms.ToolStripSeparator(), quitItem
+            });
+            trayIcon.ContextMenuStrip = trayMenu;
+            if (old != null) old.Dispose();
+        }
+
+        void DisposeTray() {
+            if (trayIcon != null) {
+                trayIcon.Visible = false;
+                if (trayIcon.ContextMenuStrip != null) trayIcon.ContextMenuStrip.Dispose();
+                trayIcon.Dispose();
+                trayIcon = null;
+            }
+            if (trayDrawingIcon != null) {
+                trayDrawingIcon.Dispose();
+                trayDrawingIcon = null;
+            }
+        }
+
+        void HideToTray() {
+            if (!prefs.showTrayIcon) {
+                prefs.showTrayIcon = true;
+                ConfigStore.SavePanel(prefs);
+            }
+            if (trayIcon != null) trayIcon.Visible = true;
+            edgePoll.Stop();
+            focusHoldUntil = DateTime.MinValue;
+            if (autoHidden) SetAutoHidden(false);
+            inTray = true;
+            GiveBack();
+            window.Hide();
+            SyncMenuChecks();
+        }
+
+        void RestoreFromTray(bool focus) {
+            if (inTray) {
+                inTray = false;
+                window.Show();
+                window.WindowState = WindowState.Normal;
+            }
+            if (autoHidden) SetAutoHidden(false);
+            if (focus) {
+                focusHoldUntil = DateTime.UtcNow.AddMilliseconds(400);
+                SetCompactCollapsed(false);
+                inputHost.UpdateLayout();
+            }
+            Place();
+            if (prefs.displayMode == "autohide") {
+                autoHideLeaveAt = DateTime.UtcNow;
+                if (!edgePoll.IsEnabled) edgePoll.Start();
+            }
+            if (focus) {
+                if (hwnd != IntPtr.Zero) SetForegroundWindow(hwnd);
+                window.Activate();
+                input.Focus();
+                Keyboard.Focus(input);
+                if (!window.IsActive || !input.IsKeyboardFocused) {
+                    hoverLeaveTimer.Stop();
+                    hoverLeaveTimer.Interval = TimeSpan.FromMilliseconds(450);
+                    hoverLeaveTimer.Start();
+                }
+            }
+            SyncMenuChecks();
+            UpdateVisualState();
+        }
+
+        void RestoreAndFocus() { RestoreFromTray(focus: true); }
+
+        void ToggleFromTray() {
+            if (inTray || !window.IsVisible) RestoreAndFocus();
+            else if (window.IsActive && input.IsKeyboardFocused) HideToTray();
+            else RestoreAndFocus();
+        }
+
+        // ---- Global hotkey presets
+
+        void SetHotkey(string preset) {
+            if (hwnd == IntPtr.Zero) return;
+            if (hotkeyRegistered) {
+                UnregisterHotKey(hwnd, HotkeyId);
+                hotkeyRegistered = false;
+            }
+            uint mods = 0;
+            if (preset == "ctrl_shift_space") mods = ModControl | ModShift | ModNoRepeat;
+            else if (preset == "alt_shift_space") mods = ModAlt | ModShift | ModNoRepeat;
+            else if (preset == "ctrl_alt_space") mods = ModControl | ModAlt | ModNoRepeat;
+            if (mods != 0) hotkeyRegistered = RegisterHotKey(hwnd, HotkeyId, mods, VkSpace);
+            if (hotkeySubmenu != null) {
+                hotkeySubmenu.Header = (mods != 0 && !hotkeyRegistered)
+                    ? T("전역 단축키 (충돌 — 다른 조합 선택)", "Global hotkey (conflict — pick another)")
+                    : T("전역 단축키", "Global hotkey");
+            }
+        }
+
+        void EnsureHwndHook() {
+            IntPtr cur = new WindowInteropHelper(window).Handle;
+            if (cur != IntPtr.Zero && cur != hwnd) {
+                hwnd = cur;
+                var src = HwndSource.FromHwnd(hwnd);
+                if (src != null) src.AddHook(Hook);
+                hotkeyRegistered = false;
+                SetHotkey(prefs.hotkeyPreset);
+            }
+        }
+
+        // ---- Dialog triggers
+
+        void OpenRelayDialog() {
+            RestoreFromTray(focus: false);
+            if (SettingsDialogs.ShowRelayDialog(window, Ko, connCfg, activeRelay, envHasKey)) {
+                activeRelay = connCfg.relay;
+                Send(new { kind = "reconnect", relay = connCfg.relay });
+                SyncMenuChecks();
+                Chip(string.IsNullOrWhiteSpace(connCfg.relay)
+                    ? T("릴레이 설정 초기화됨", "Relay setting cleared")
+                    : T("릴레이 적용됨: ", "Relay applied: ") + connCfg.relay, "", 4);
+            }
+        }
+
+        void OpenSttDialog() {
+            RestoreFromTray(focus: false);
+            if (SettingsDialogs.ShowSttDialog(window, Ko, connCfg)) {
+                if (!string.IsNullOrWhiteSpace(connCfg.stt_url)) {
+                    prefs.voiceEngine = "remote";
+                    ConfigStore.SavePanel(prefs);
+                }
+                SyncMenuChecks();
+                Chip(T("원격 STT 설정 저장됨", "Remote STT settings saved"), "", 4);
+            }
+        }
+
+        // ---- Multi-level settings dropdown menu
+
+        void RebuildMenu() {
+            menu.Items.Clear();
+            modeItems.Clear();
+            opacityItems.Clear();
+            dockItems.Clear();
+            toastItems.Clear();
+            speedItems.Clear();
+            typingItems.Clear();
+            timeoutItems.Clear();
+            hotkeyItems.Clear();
+            voiceEngineItems.Clear();
+            langItems.Clear();
+
+            // 1. Display mode
+            var modeMenu = new MenuItem { Header = T("표시 방식", "Display mode") };
+            foreach (var pair in new[] {
+                Tuple.Create(T("기본 바", "Standard bar"), "standard"),
+                Tuple.Create(T("작은 아이콘 (유휴 시)", "Compact mic icon (idle)"), "compact"),
+                Tuple.Create(T("상단 자동 숨김", "Auto-hide at top"), "autohide")
+            }) {
+                string key = pair.Item2;
+                var item = new MenuItem { Header = pair.Item1, IsCheckable = true };
+                item.Click += delegate {
+                    prefs.displayMode = key;
+                    if (key == "autohide" && prefs.dockPosition == "bottom_center")
+                        prefs.dockPosition = "top_center";
+                    ConfigStore.SavePanel(prefs);
+                    ApplySettings(reposition: key == "autohide");
+                };
+                modeItems[key] = item;
+                modeMenu.Items.Add(item);
+            }
+            modeMenu.Items.Add(new Separator());
+            var toTray = new MenuItem { Header = T("지금 트레이로 최소화", "Minimize to tray now") };
+            toTray.Click += delegate { HideToTray(); };
+            modeMenu.Items.Add(toTray);
+
+            // 2. Transparency (0..80% clamped, never 100%)
+            var opacityMenu = new MenuItem { Header = T("투명도 (유휴 시)", "Transparency (idle)") };
+            foreach (int pct in new[] { 0, 20, 40, 60, 80 }) {
+                int chosen = pct;
+                string label = pct == 0 ? T("0% (불투명)", "0% (Solid)")
+                    : (pct == 80 ? T("80% (최대)", "80% (Max)") : pct + "%");
+                var item = new MenuItem { Header = label, IsCheckable = true };
+                item.Click += delegate {
+                    prefs.transparencyPercent = chosen;
+                    ConfigStore.SavePanel(prefs);
+                    ApplySettings(reposition: false);
+                };
+                opacityItems[pct] = item;
+                opacityMenu.Items.Add(item);
+            }
+
+            // 3. Dock position
+            var dockMenu = new MenuItem { Header = T("도킹 위치", "Dock position") };
+            foreach (var pair in new[] {
+                Tuple.Create(T("상단 중앙", "Top center"), "top_center"),
+                Tuple.Create(T("상단 왼쪽", "Top left"), "top_left"),
+                Tuple.Create(T("상단 오른쪽", "Top right"), "top_right"),
+                Tuple.Create(T("하단 중앙", "Bottom center"), "bottom_center")
+            }) {
+                string key = pair.Item2;
+                var item = new MenuItem { Header = pair.Item1, IsCheckable = true };
+                item.Click += delegate {
+                    prefs.dockPosition = key;
+                    if (key == "bottom_center" && prefs.displayMode == "autohide")
+                        prefs.displayMode = "standard";
+                    ConfigStore.SavePanel(prefs);
+                    ApplySettings(reposition: false);
+                    Home();
+                };
+                dockItems[key] = item;
+                dockMenu.Items.Add(item);
+            }
+            dockMenu.Items.Add(new Separator());
+            var snapNow = new MenuItem { Header = T("지금 도킹 위치로 정렬", "Snap to dock now") };
+            snapNow.Click += delegate { Home(); };
+            dockMenu.Items.Add(snapNow);
+
+            // 4. Control & Safety (DeskDive-grade controls)
+            var controlMenu = new MenuItem { Header = T("제어 및 안전", "Control & safety") };
+            var speedMenu = new MenuItem { Header = T("동작 속도", "Action speed") };
+            foreach (var pair in new[] {
+                Tuple.Create(T("빠름 (기본, 0ms)", "Fast (default, 0 ms)"), 0),
+                Tuple.Create(T("보통 (120ms)", "Normal (120 ms)"), 120),
+                Tuple.Create(T("느림 (350ms)", "Slow (350 ms)"), 350)
+            }) {
+                int ms = pair.Item2;
+                var item = new MenuItem { Header = pair.Item1, IsCheckable = true };
+                item.Click += delegate { prefs.actionDelayMs = ms; ConfigStore.SavePanel(prefs); SyncMenuChecks(); };
+                speedItems[ms] = item;
+                speedMenu.Items.Add(item);
+            }
+            var typingMenu = new MenuItem { Header = T("타이핑 속도", "Typing speed") };
+            foreach (var pair in new[] {
+                Tuple.Create(T("빠름 (1ms)", "Fast (1 ms)"), 1),
+                Tuple.Create(T("보통 (15ms)", "Normal (15 ms)"), 15),
+                Tuple.Create(T("느림 (40ms)", "Slow (40 ms)"), 40)
+            }) {
+                int ms = pair.Item2;
+                var item = new MenuItem { Header = pair.Item1, IsCheckable = true };
+                item.Click += delegate { prefs.typingMs = ms; ConfigStore.SavePanel(prefs); SyncMenuChecks(); };
+                typingItems[ms] = item;
+                typingMenu.Items.Add(item);
+            }
+            var timeoutMenu = new MenuItem { Header = T("작업 시간 제한", "Task timeout") };
+            foreach (var pair in new[] {
+                Tuple.Create(T("1분", "1 minute"), 60),
+                Tuple.Create(T("3분", "3 minutes"), 180),
+                Tuple.Create(T("5분 (기본)", "5 minutes (default)"), 300),
+                Tuple.Create(T("10분", "10 minutes"), 600)
+            }) {
+                int sec = pair.Item2;
+                var item = new MenuItem { Header = pair.Item1, IsCheckable = true };
+                item.Click += delegate { prefs.timeoutSec = sec; ConfigStore.SavePanel(prefs); SyncMenuChecks(); };
+                timeoutItems[sec] = item;
+                timeoutMenu.Items.Add(item);
+            }
+            var toastMenu = new MenuItem { Header = T("결과 토스트 유지", "Result toast duration") };
+            foreach (var pair in new[] {
+                Tuple.Create(T("5초", "5 seconds"), 5),
+                Tuple.Create(T("10초", "10 seconds"), 10),
+                Tuple.Create(T("20초 (기본)", "20 seconds (default)"), 20),
+                Tuple.Create(T("닫을 때까지 유지", "Stay until dismissed"), 0)
+            }) {
+                int sec = pair.Item2;
+                var item = new MenuItem { Header = pair.Item1, IsCheckable = true };
+                item.Click += delegate { prefs.resultDurationSec = sec; ConfigStore.SavePanel(prefs); SyncMenuChecks(); };
+                toastItems[sec] = item;
+                toastMenu.Items.Add(item);
+            }
+            autoPauseItem = new MenuItem { Header = T("물리 입력 감지 시 자동 일시정지", "Auto-pause on manual mouse/keyboard"), IsCheckable = true };
+            autoPauseItem.Click += delegate {
+                prefs.autoPauseOnInput = autoPauseItem.IsChecked;
+                ConfigStore.SavePanel(prefs);
+                SetInputMonitor(working);
+                SyncMenuChecks();
+            };
+            showMarksItem = new MenuItem { Header = T("클릭·화살표 오버레이 표시", "Show click & arrow marks"), IsCheckable = true };
+            showMarksItem.Click += delegate {
+                prefs.showMarks = showMarksItem.IsChecked;
+                if (!prefs.showMarks) marks.Clear();
+                ConfigStore.SavePanel(prefs);
+                SyncMenuChecks();
+            };
+            soundDoneItem = new MenuItem { Header = T("완료·오류 알림음", "Play sound on completion"), IsCheckable = true };
+            soundDoneItem.Click += delegate { prefs.soundOnDone = soundDoneItem.IsChecked; ConfigStore.SavePanel(prefs); SyncMenuChecks(); };
+            trayNotifItem = new MenuItem { Header = T("트레이 풍선 알림 (최소화 시)", "Tray balloon notifications"), IsCheckable = true };
+            trayNotifItem.Click += delegate { prefs.trayNotifications = trayNotifItem.IsChecked; ConfigStore.SavePanel(prefs); SyncMenuChecks(); };
+
+            foreach (var entry in new object[] {
+                speedMenu, typingMenu, timeoutMenu, toastMenu, new Separator(),
+                autoPauseItem, showMarksItem, soundDoneItem, trayNotifItem
+            })
+                controlMenu.Items.Add(entry);
+
+            // 5. Screen / Multi-monitor
+            screensMenu = new MenuItem { Header = T("모니터 선택", "Screen") };
+            autoMonitorItem = new MenuItem { Header = T("활성 창 모니터 자동 추적", "Auto-follow active monitor"), IsCheckable = true };
+            autoMonitorItem.Click += delegate {
+                prefs.autoFollowMonitor = autoMonitorItem.IsChecked;
+                ConfigStore.SavePanel(prefs);
+                SyncMenuChecks();
+            };
+            PopulateScreensMenu();
+
+            // 6. Voice & STT
+            var voiceMenu = new MenuItem { Header = T("음성 / STT", "Voice & STT") };
+            foreach (var pair in new[] {
+                Tuple.Create(T("Windows 로컬 음성", "Windows local speech"), "windows"),
+                Tuple.Create(T("원격 STT (OpenAI 호환)", "Remote STT (OpenAI-compatible)"), "remote")
+            }) {
+                string eng = pair.Item2;
+                var item = new MenuItem { Header = pair.Item1, IsCheckable = true };
+                item.Click += delegate {
+                    prefs.voiceEngine = eng;
+                    ConfigStore.SavePanel(prefs);
+                    SyncMenuChecks();
+                    if (eng == "remote" && string.IsNullOrWhiteSpace(connCfg.stt_url)) OpenSttDialog();
+                };
+                voiceEngineItems[eng] = item;
+                voiceMenu.Items.Add(item);
+            }
+            voiceMenu.Items.Add(new Separator());
+            voiceAutoSendItem = new MenuItem { Header = T("음성 인식 후 바로 실행 (끄면 입력창 확인)", "Auto-send voice (off = fill input first)"), IsCheckable = true };
+            voiceAutoSendItem.Click += delegate { prefs.voiceAutoSend = voiceAutoSendItem.IsChecked; ConfigStore.SavePanel(prefs); SyncMenuChecks(); };
+            var cfgSttItem = new MenuItem { Header = T("원격 STT 서버 설정…", "Configure remote STT…") };
+            cfgSttItem.Click += delegate { OpenSttDialog(); };
+            voiceMenu.Items.Add(voiceAutoSendItem);
+            voiceMenu.Items.Add(cfgSttItem);
+
+            // 7. Connection (Relay & DPAPI Key)
+            var connMenu = new MenuItem { Header = T("연결 설정", "Connection") };
+            relayStatusItem = new MenuItem { IsEnabled = false };
+            var cfgRelayItem = new MenuItem { Header = T("릴레이 서버 / 키 설정…", "Configure relay server & key…") };
+            cfgRelayItem.Click += delegate { OpenRelayDialog(); };
+            connMenu.Items.Add(relayStatusItem);
+            connMenu.Items.Add(cfgRelayItem);
+
+            // 8. Recent commands
+            recentMenu = new MenuItem { Header = T("최근 명령", "Recent commands") };
+            RebuildRecentMenu();
+
+            // 9. Window & System
+            var windowMenu = new MenuItem { Header = T("창 및 시스템", "Window & system") };
+            showTrayItem = new MenuItem { Header = T("시스템 트레이 아이콘 표시", "Show system tray icon"), IsCheckable = true };
+            showTrayItem.Click += delegate {
+                prefs.showTrayIcon = showTrayItem.IsChecked;
+                if (!prefs.showTrayIcon && inTray) RestoreFromTray(focus: false);
+                ConfigStore.SavePanel(prefs);
+                ApplySettings(reposition: false);
+            };
+            closeToTrayItem = new MenuItem { Header = T("일시정지 시 ×로 트레이 최소화", "Minimize to tray on × (when paused)"), IsCheckable = true };
+            closeToTrayItem.Click += delegate {
+                prefs.minimizeToTrayOnClose = closeToTrayItem.IsChecked;
+                if (prefs.minimizeToTrayOnClose) prefs.showTrayIcon = true;
+                ConfigStore.SavePanel(prefs);
+                ApplySettings(reposition: false);
+            };
+            showTaskbarItem = new MenuItem { Header = T("작업 표시줄에 표시", "Show in taskbar"), IsCheckable = true };
+            showTaskbarItem.Click += delegate {
+                prefs.showInTaskbar = showTaskbarItem.IsChecked;
+                if (!prefs.showInTaskbar) prefs.showTrayIcon = true;
+                ConfigStore.SavePanel(prefs);
+                ApplySettings(reposition: false);
+            };
+            topmostItem = new MenuItem { Header = T("항상 위에 표시", "Always on top"), IsCheckable = true };
+            topmostItem.Click += delegate {
+                prefs.alwaysOnTop = topmostItem.IsChecked;
+                ConfigStore.SavePanel(prefs);
+                ApplySettings(reposition: false);
+            };
+            hotkeySubmenu = new MenuItem { Header = T("전역 단축키", "Global hotkey") };
+            foreach (var pair in new[] {
+                Tuple.Create("Ctrl+Shift+Space", "ctrl_shift_space"),
+                Tuple.Create("Alt+Shift+Space", "alt_shift_space"),
+                Tuple.Create("Ctrl+Alt+Space", "ctrl_alt_space"),
+                Tuple.Create(T("사용 안 함", "Off"), "off")
+            }) {
+                string preset = pair.Item2;
+                var item = new MenuItem { Header = pair.Item1, IsCheckable = true };
+                item.Click += delegate {
+                    prefs.hotkeyPreset = preset;
+                    prefs.globalHotkey = preset != "off";
+                    ConfigStore.SavePanel(prefs);
+                    ApplySettings(reposition: false);
+                };
+                hotkeyItems[preset] = item;
+                hotkeySubmenu.Items.Add(item);
+            }
+            startupItem = new MenuItem { Header = T("Windows 시작 시 자동 실행", "Start with Windows"), IsCheckable = true };
+            startupItem.Click += delegate {
+                bool want = startupItem.IsChecked;
+                if (!StartupReg.SetEnabled(want, launcherPath)) {
+                    startupItem.IsChecked = StartupReg.IsEnabled();
+                    Chip(T("자동 실행은 FlashCUA.exe 실행 환경에서만 등록 가능함", "Startup registration requires FlashCUA.exe"), "error", 5);
+                }
+            };
+            startMinItem = new MenuItem { Header = T("실행 시 트레이로 조용히 시작", "Start minimized to tray"), IsCheckable = true };
+            startMinItem.Click += delegate {
+                prefs.startMinimizedToTray = startMinItem.IsChecked;
+                if (prefs.startMinimizedToTray) prefs.showTrayIcon = true;
+                ConfigStore.SavePanel(prefs);
+                ApplySettings(reposition: false);
+            };
+            var langMenu = new MenuItem { Header = T("언어 / Language", "Language / 언어") };
+            foreach (var pair in new[] {
+                Tuple.Create("자동 (Auto)", "auto"),
+                Tuple.Create("한국어", "ko"),
+                Tuple.Create("English", "en")
+            }) {
+                string code = pair.Item2;
+                var item = new MenuItem { Header = pair.Item1, IsCheckable = true };
+                item.Click += delegate {
+                    prefs.language = code;
+                    ConfigStore.SavePanel(prefs);
+                    ApplyLocalizedStaticText();
+                    RebuildMenu();
+                    RebuildTrayMenu();
+                    SyncMenuChecks();
+                };
+                langItems[code] = item;
+                langMenu.Items.Add(item);
+            }
+            foreach (var entry in new object[] {
+                showTrayItem, closeToTrayItem, showTaskbarItem, topmostItem, new Separator(),
+                hotkeySubmenu, startupItem, startMinItem, new Separator(), langMenu
+            })
+                windowMenu.Items.Add(entry);
+
+            // 10. Session
+            var sessionMenu = new MenuItem { Header = T("세션", "Session") };
+            saveItem = new MenuItem { Header = T("스크린샷 저장", "Save screenshots"), IsCheckable = true, IsChecked = saveScreenshots };
+            saveItem.Click += delegate { saveScreenshots = saveItem.IsChecked; };
+            clearItem = new MenuItem { Header = T("오버레이 마크 지우기", "Clear marks") };
+            clearItem.Click += delegate { marks.Clear(); };
+            reportItem = new MenuItem { Header = T("실행 리포트 보기", "View report"), IsEnabled = reportReady };
+            reportItem.Click += delegate { Send(new { kind = "report" }); };
+            pauseItem = new MenuItem { Header = T("일시정지", "Pause"), IsEnabled = !paused };
+            pauseItem.Click += delegate { Pause(); };
+            foreach (var entry in new object[] { saveItem, clearItem, reportItem, pauseItem })
+                sessionMenu.Items.Add(entry);
+
+            var quit = new MenuItem { Header = T("종료", "Quit Live") };
+            quit.Click += delegate { window.Close(); };
+
+            foreach (var entry in new object[] {
+                modeMenu, opacityMenu, dockMenu, new Separator(),
+                controlMenu, screensMenu, voiceMenu, connMenu, recentMenu, new Separator(),
+                windowMenu, sessionMenu, new Separator(), quit
+            })
+                menu.Items.Add(entry);
+
+            window.ContextMenu = menu;
+            input.ContextMenu = menu;
+            SyncMenuChecks();
+        }
+
+        void PopulateScreensMenu() {
+            if (screensMenu == null) return;
+            screensMenu.Items.Clear();
+            screensMenu.Items.Add(autoMonitorItem);
+            if (screenNames.Count > 0) screensMenu.Items.Add(new Separator());
+            for (int i = 0; i < screenNames.Count; i++) {
+                int choice = i + 1;
+                var item = new MenuItem { Header = screenNames[i], IsCheckable = true, IsChecked = choice == screen };
+                item.Click += delegate {
+                    if (working) return;
+                    prefs.autoFollowMonitor = false;
+                    ConfigStore.SavePanel(prefs);
+                    if (choice != screen) {
+                        Pause();
+                        screen = choice;
+                    }
+                    SyncMenuChecks();
+                };
+                screensMenu.Items.Add(item);
+            }
+            screensMenu.Visibility = screenNames.Count < 2 ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        void RebuildRecentMenu() {
+            if (recentMenu == null) return;
+            recentMenu.Items.Clear();
+            if (commandHistory.Count == 0) {
+                recentMenu.Items.Add(new MenuItem { Header = T("(기록 없음)", "(Empty)"), IsEnabled = false });
+                return;
+            }
+            for (int i = commandHistory.Count - 1; i >= 0; i--) {
+                string cmd = commandHistory[i];
+                string label = cmd.Length > 42 ? cmd.Substring(0, 42) + "…" : cmd;
+                var item = new MenuItem { Header = label };
+                item.Click += delegate {
+                    RestoreFromTray(focus: true);
+                    input.Text = cmd;
+                    input.CaretIndex = input.Text.Length;
+                };
+                recentMenu.Items.Add(item);
+            }
+            recentMenu.Items.Add(new Separator());
+            var clearHist = new MenuItem { Header = T("기록 비우기", "Clear history") };
+            clearHist.Click += delegate { commandHistory.Clear(); historyIndex = -1; RebuildRecentMenu(); };
+            recentMenu.Items.Add(clearHist);
+        }
+
+        void SyncMenuChecks() {
+            foreach (var kv in modeItems) kv.Value.IsChecked = kv.Key == prefs.displayMode;
+            foreach (var kv in opacityItems) kv.Value.IsChecked = kv.Key == prefs.transparencyPercent;
+            foreach (var kv in dockItems) kv.Value.IsChecked = kv.Key == prefs.dockPosition;
+            foreach (var kv in toastItems) kv.Value.IsChecked = kv.Key == prefs.resultDurationSec;
+            foreach (var kv in speedItems) kv.Value.IsChecked = kv.Key == prefs.actionDelayMs;
+            foreach (var kv in typingItems) kv.Value.IsChecked = kv.Key == prefs.typingMs;
+            foreach (var kv in timeoutItems) kv.Value.IsChecked = kv.Key == prefs.timeoutSec;
+            foreach (var kv in hotkeyItems) kv.Value.IsChecked = kv.Key == prefs.hotkeyPreset;
+            foreach (var kv in voiceEngineItems) kv.Value.IsChecked = kv.Key == prefs.voiceEngine;
+            foreach (var kv in langItems) kv.Value.IsChecked = kv.Key == prefs.language;
+
+            if (showTrayItem != null) showTrayItem.IsChecked = prefs.showTrayIcon;
+            if (closeToTrayItem != null) closeToTrayItem.IsChecked = prefs.minimizeToTrayOnClose;
+            if (showTaskbarItem != null) showTaskbarItem.IsChecked = prefs.showInTaskbar;
+            if (topmostItem != null) topmostItem.IsChecked = prefs.alwaysOnTop;
+            if (startMinItem != null) startMinItem.IsChecked = prefs.startMinimizedToTray;
+            if (startupItem != null) {
+                startupItem.IsEnabled = !string.IsNullOrWhiteSpace(launcherPath);
+                startupItem.IsChecked = StartupReg.IsEnabled();
+            }
+            if (autoPauseItem != null) autoPauseItem.IsChecked = prefs.autoPauseOnInput;
+            if (showMarksItem != null) showMarksItem.IsChecked = prefs.showMarks;
+            if (soundDoneItem != null) soundDoneItem.IsChecked = prefs.soundOnDone;
+            if (trayNotifItem != null) trayNotifItem.IsChecked = prefs.trayNotifications;
+            if (autoMonitorItem != null) autoMonitorItem.IsChecked = prefs.autoFollowMonitor;
+            if (voiceAutoSendItem != null) voiceAutoSendItem.IsChecked = prefs.voiceAutoSend;
+            if (saveItem != null) { saveItem.IsChecked = saveScreenshots; saveItem.IsEnabled = !working; }
+            if (screensMenu != null) {
+                screensMenu.IsEnabled = !working;
+                int idx = 0;
+                foreach (object obj in screensMenu.Items) {
+                    var mi = obj as MenuItem;
+                    if (mi != null && mi != autoMonitorItem) {
+                        idx++;
+                        mi.IsChecked = idx == screen;
+                    }
+                }
+            }
+            if (pauseItem != null) pauseItem.IsEnabled = !paused;
+            if (reportItem != null) reportItem.IsEnabled = reportReady;
+            if (relayStatusItem != null) {
+                string shown = !string.IsNullOrWhiteSpace(activeRelay) ? activeRelay : connCfg.relay;
+                if (localMode) relayStatusItem.Header = T("모드: 로컬 서버", "Mode: Local server");
+                else if (!string.IsNullOrWhiteSpace(shown)) relayStatusItem.Header = T("릴레이: ", "Relay: ") + shown;
+                else relayStatusItem.Header = T("릴레이: 미설정", "Relay: Not configured");
+            }
+
+            string closeAction = !paused
+                ? T("일시정지", "Pause")
+                : (prefs.minimizeToTrayOnClose ? T("트레이로 최소화", "Minimize to tray") : T("종료", "Quit Live"));
+            close.ToolTip = closeAction;
+            AutomationProperties.SetName(close, closeAction);
+            if (trayVoiceItem != null) trayVoiceItem.Text = listening ? T("음성 중지", "Stop voice") : T("음성 입력 시작", "Start voice");
+            if (trayPauseItem != null) trayPauseItem.Enabled = !paused;
+        }
+
+        void ApplySettings(bool reposition) {
+            string prevDock = prefs.dockPosition;
+            prefs.Clamp();
+            if (prefs.dockPosition != prevDock) ConfigStore.SavePanel(prefs);
+            if (window.Topmost != prefs.alwaysOnTop) window.Topmost = prefs.alwaysOnTop;
+            if (window.ShowInTaskbar != prefs.showInTaskbar) {
+                window.ShowInTaskbar = prefs.showInTaskbar;
+                EnsureHwndHook();
+            }
+            if (trayIcon != null) trayIcon.Visible = prefs.showTrayIcon || inTray;
+            SetHotkey(prefs.hotkeyPreset);
+            SetInputMonitor(working);
+            if (prefs.displayMode == "autohide") {
+                if (reposition) Home();
+                autoHideLeaveAt = DateTime.UtcNow;
+                if (!inTray) edgePoll.Start();
+            } else {
+                edgePoll.Stop();
+                if (autoHidden) SetAutoHidden(false);
+                if (reposition) Home();
+            }
+            SyncMenuChecks();
+            UpdateVisualState();
+        }
+
+        // ---- IPC and window hook
 
         void Send(object data) {
             try { Console.WriteLine(json.Serialize(data)); }
@@ -135,8 +1128,6 @@ namespace FlashCUA {
         }
 
         void Read() {
-            // The two anonymous pipes have one owner each. Never parse stdout
-            // from a server or evaluate peer-supplied code in the UI.
             try {
                 string line;
                 var decoder = new JavaScriptSerializer();
@@ -159,8 +1150,16 @@ namespace FlashCUA {
                 }));
             }
             if (msg == FocusMessage) {
-                window.WindowState = WindowState.Normal;
-                Home(); window.Activate(); input.Focus(); handled = true;
+                RestoreAndFocus();
+                Home();
+                handled = true;
+            }
+            if (msg == WmHotkey && w.ToInt32() == HotkeyId) {
+                if (inTray || !window.IsVisible || autoHidden || !window.IsActive || !input.IsKeyboardFocused)
+                    RestoreAndFocus();
+                else
+                    GiveBack();
+                handled = true;
             }
             if (msg == PassClickMessage) {
                 PassClick(working && w != IntPtr.Zero, w.ToInt64() == 2);
@@ -169,8 +1168,7 @@ namespace FlashCUA {
             }
             return IntPtr.Zero;
         }
-        // WPF's transparent window is layered. Change hit testing for a model
-        // click under it, without moving it or affecting what the user sees.
+
         void PassClick(bool pass, bool pen = false) {
             const int ExStyle = -20, Transparent = 0x20;
             restoreClicks.Stop();
@@ -178,8 +1176,6 @@ namespace FlashCUA {
             int next = pass ? style | Transparent : style & ~Transparent;
             if (next != style) SetWindowLong(hwnd, ExStyle, next);
             if (pass) {
-                // A pen tap is delivered after the injecting call returns.
-                // Mouse input resets on button-up, with a safety timeout.
                 restoreClicks.Interval = TimeSpan.FromMilliseconds(pen ? 80 : 250);
                 restoreClicks.Start();
             }
@@ -188,46 +1184,215 @@ namespace FlashCUA {
             if (w != IntPtr.Zero && w != hwnd && IsWindowVisible(w)) previous = w;
         }
         bool GiveBack() {
+            focusHoldUntil = DateTime.MinValue;
             if (GetForegroundWindow() != hwnd) return true;
             Keyboard.ClearFocus();
             if (previous != IntPtr.Zero && IsWindowVisible(previous)) SetForegroundWindow(previous);
-            Resize();
+            UpdateVisualState();
             return GetForegroundWindow() != hwnd;
         }
+
+        // ---- Positioning, edge-anchored docking, DPI-aware monitor bounds, and top-edge auto-hide
+
+        Matrix GetFromDeviceMatrix() {
+            var src = PresentationSource.FromVisual(window);
+            if (src != null && src.CompositionTarget != null)
+                return src.CompositionTarget.TransformFromDevice;
+            return Matrix.Identity;
+        }
+
+        Rect CurrentMonitorWorkAreaDip() {
+            var pt = new POINT { X = 0, Y = 0 };
+            bool hasPos = window.IsLoaded && window.ActualWidth > 0 && window.ActualHeight > 0;
+            if (hasPos) {
+                var src = PresentationSource.FromVisual(window);
+                if (src != null && src.CompositionTarget != null) {
+                    var toDev = src.CompositionTarget.TransformToDevice;
+                    double cx = window.Left + window.ActualWidth / 2;
+                    double cy = window.Top + Math.Min(window.ActualHeight / 2, 24);
+                    var devPt = toDev.Transform(new WpfPoint(cx, cy));
+                    pt.X = (int)Math.Round(devPt.X);
+                    pt.Y = (int)Math.Round(devPt.Y);
+                }
+            }
+            IntPtr mon = MonitorFromPoint(pt, hasPos ? MonitorDefaultToNearest : MonitorDefaultToPrimary);
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            if (mon != IntPtr.Zero && GetMonitorInfo(mon, ref mi)) {
+                var m = GetFromDeviceMatrix();
+                var tl = m.Transform(new WpfPoint(mi.rcWork.Left, mi.rcWork.Top));
+                var br = m.Transform(new WpfPoint(mi.rcWork.Right, mi.rcWork.Bottom));
+                return new Rect(tl, br);
+            }
+            return SystemParameters.WorkArea;
+        }
+
         void Home() {
-            Rect area = SystemParameters.WorkArea;
-            anchorX = area.Left + area.Width / 2;
-            anchorY = area.Top;
+            Rect area = CurrentMonitorWorkAreaDip();
+            anchorArea = area;
+            switch (prefs.dockPosition) {
+                case "top_left":
+                    anchorH = AnchorH.Left;
+                    anchorV = AnchorV.Top;
+                    anchorX = area.Left + 8;
+                    anchorY = area.Top;
+                    break;
+                case "top_right":
+                    anchorH = AnchorH.Right;
+                    anchorV = AnchorV.Top;
+                    anchorX = area.Right - 8;
+                    anchorY = area.Top;
+                    break;
+                case "bottom_center":
+                    anchorH = AnchorH.Center;
+                    anchorV = AnchorV.Bottom;
+                    anchorX = area.Left + area.Width / 2;
+                    anchorY = area.Bottom;
+                    break;
+                default:
+                    anchorH = AnchorH.Center;
+                    anchorV = AnchorV.Top;
+                    anchorX = area.Left + area.Width / 2;
+                    anchorY = area.Top;
+                    break;
+            }
             Place();
         }
+
         void Place() {
-            window.Left = Math.Round(anchorX - window.ActualWidth / 2);
-            window.Top = Math.Round(anchorY);
+            if (inTray) return;
+            double w = window.ActualWidth;
+            double h = window.ActualHeight;
+            double left;
+            if (anchorH == AnchorH.Left) left = anchorX;
+            else if (anchorH == AnchorH.Right) left = anchorX - w;
+            else left = anchorX - w / 2;
+
+            double top = anchorV == AnchorV.Bottom ? anchorY - h : anchorY;
+
+            if (anchorArea.Width > 0 && anchorArea.Height > 0 && w > 0 && h > 0) {
+                if (left + w > anchorArea.Right) left = anchorArea.Right - w;
+                if (left < anchorArea.Left) left = anchorArea.Left;
+                if (top + h > anchorArea.Bottom) top = anchorArea.Bottom - h;
+                if (top < anchorArea.Top) top = anchorArea.Top;
+            }
+            window.Left = Math.Round(left);
+            window.Top = Math.Round(top);
         }
+
+        bool IsBusyOrInteracting() {
+            bool editing = window.IsActive && input.IsKeyboardFocused;
+            bool focusPending = DateTime.UtcNow < focusHoldUntil;
+            return working || listening || editing || focusPending || hovering || menuOpen ||
+                   input.Text.Length > 0 || chip.Visibility == Visibility.Visible;
+        }
+
+        void SetAutoHidden(bool hide) {
+            if (autoHidden == hide) return;
+            autoHidden = hide;
+            contentArea.Margin = hide ? new Thickness(12, 0, 12, 0) : new Thickness(12, 10, 12, 14);
+            pillInner.Visibility = hide ? Visibility.Collapsed : Visibility.Visible;
+            pill.MinHeight = hide ? 6 : 40;
+            pill.Height = hide ? 6 : Double.NaN;
+            surface.CornerRadius = hide ? new CornerRadius(0, 0, 6, 6) : new CornerRadius(20);
+            ring.CornerRadius = hide ? new CornerRadius(0, 0, 6, 6) : new CornerRadius(20);
+            close.Visibility = hide ? Visibility.Collapsed : Visibility.Visible;
+            Place();
+            UpdateVisualState();
+        }
+
+        void EdgePollTick(object sender, EventArgs e) {
+            if (prefs.displayMode != "autohide" || inTray) return;
+            POINT devCursor;
+            if (!GetCursorPos(out devCursor)) return;
+            var cursor = GetFromDeviceMatrix().Transform(new WpfPoint(devCursor.X, devCursor.Y));
+            double revealX = window.ActualWidth > 0 ? window.Left + window.ActualWidth / 2 : anchorX;
+            bool inTopZone = Math.Abs(cursor.X - revealX) <= 180 &&
+                             cursor.Y >= anchorArea.Top - 2 && cursor.Y <= anchorArea.Top + 10;
+
+            if (inTopZone || IsBusyOrInteracting()) {
+                if (autoHidden) SetAutoHidden(false);
+                return;
+            }
+            if (!autoHidden && (DateTime.UtcNow - autoHideLeaveAt).TotalMilliseconds >= 550) {
+                SetAutoHidden(true);
+            }
+        }
+
         void Drag(object sender, MouseButtonEventArgs e) {
             if (e.Handled || e.LeftButton != MouseButtonState.Pressed) return;
-            Point before = new Point(window.Left, window.Top);
+            if (autoHidden) SetAutoHidden(false);
+            WpfPoint before = new WpfPoint(window.Left, window.Top);
             window.DragMove();
+            if ((new WpfPoint(window.Left, window.Top) - before).Length < 3) {
+                if (compactCollapsed) {
+                    SetCompactCollapsed(false);
+                    inputHost.UpdateLayout();
+                }
+                input.Focus();
+                UpdateVisualState();
+                return;
+            }
+            anchorArea = CurrentMonitorWorkAreaDip();
+            anchorH = AnchorH.Center;
+            anchorV = AnchorV.Top;
             anchorX = window.Left + window.ActualWidth / 2;
-            anchorY = window.Top;
-            if ((new Point(window.Left, window.Top) - before).Length < 3) input.Focus();
+            anchorY = prefs.displayMode == "autohide" ? anchorArea.Top : window.Top;
+            if (prefs.displayMode == "autohide") Place();
         }
+
         static void Animate(FrameworkElement part, DependencyProperty property, double value) {
             var a = new DoubleAnimation(value, TimeSpan.FromMilliseconds(135)) {
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             };
             part.BeginAnimation(property, a);
         }
+
         void Hover(bool over) {
-            close.IsHitTestVisible = over;
-            Animate(close, UIElement.OpacityProperty, over ? 1 : 0);
+            close.IsHitTestVisible = over && !compactCollapsed && !autoHidden;
+            Animate(close, UIElement.OpacityProperty, over && !compactCollapsed && !autoHidden ? 1 : 0);
         }
-        void Resize() {
+
+        void SetCompactCollapsed(bool collapse) {
+            if (compactCollapsed == collapse) return;
+            compactCollapsed = collapse;
+            inputHost.Visibility = collapse ? Visibility.Collapsed : Visibility.Visible;
+            pillInner.Margin = collapse ? new Thickness(12, 7, 12, 7) : new Thickness(16, 7, 9, 7);
+            if (collapse) {
+                close.IsHitTestVisible = false;
+                Animate(close, UIElement.OpacityProperty, 0);
+            }
+        }
+
+        void UpdateVisualState() {
             bool editing = window.IsActive && input.IsKeyboardFocused;
-            double width = editing || input.Text.Length > 0 ? 430 : 250;
+            bool focusPending = DateTime.UtcNow < focusHoldUntil;
+            bool active = working || listening || editing || focusPending || hovering || menuOpen || input.Text.Length > 0;
+            bool wantCompact = !autoHidden && prefs.displayMode == "compact" && !active && chip.Visibility != Visibility.Visible;
+            SetCompactCollapsed(wantCompact);
+
+            double width = autoHidden
+                ? AutoHideLipWidth
+                : (wantCompact
+                    ? CompactWidth
+                    : (editing || focusPending || input.Text.Length > 0 ? EditingWidth : StandardWidth));
             Animate(pill, FrameworkElement.WidthProperty, width);
             Animate(ring, UIElement.OpacityProperty, editing ? 1 : 0);
+
+            double targetOpacity = active || chip.Visibility == Visibility.Visible
+                ? 1.0
+                : (autoHidden ? Math.Max(0.35, prefs.IdleOpacity()) : prefs.IdleOpacity());
+            // Hard lower bound 0.20 (80% max transparency) so bar is always recoverable.
+            if (targetOpacity < 0.20) targetOpacity = 0.20;
+            Animate(window, UIElement.OpacityProperty, targetOpacity);
         }
+
+        void RecordHistory(string text) {
+            commandHistory.Remove(text);
+            commandHistory.Add(text);
+            while (commandHistory.Count > MaxHistory) commandHistory.RemoveAt(0);
+            historyIndex = -1;
+        }
+
         void KeyDown(object sender, KeyEventArgs e) {
             if (e.Key == Key.Escape) {
                 e.Handled = true;
@@ -237,6 +1402,25 @@ namespace FlashCUA {
                        (Keyboard.Modifiers & ModifierKeys.Shift) == 0) {
                 e.Handled = true;
                 if (!e.IsRepeat && Say(input.Text)) input.Clear();
+            } else if ((e.Key == Key.Up || e.Key == Key.Down) && input.IsKeyboardFocused &&
+                       commandHistory.Count > 0 && !input.Text.Contains("\n")) {
+                e.Handled = true;
+                if (e.Key == Key.Up) {
+                    if (historyIndex < 0) historyIndex = commandHistory.Count - 1;
+                    else if (historyIndex > 0) historyIndex--;
+                    input.Text = commandHistory[historyIndex];
+                    input.CaretIndex = input.Text.Length;
+                } else {
+                    if (historyIndex < 0) return;
+                    if (historyIndex < commandHistory.Count - 1) {
+                        historyIndex++;
+                        input.Text = commandHistory[historyIndex];
+                        input.CaretIndex = input.Text.Length;
+                    } else {
+                        historyIndex = -1;
+                        input.Clear();
+                    }
+                }
             }
         }
 
@@ -244,54 +1428,76 @@ namespace FlashCUA {
             text = text.Trim();
             if (text.Length == 0 || failed) return false;
             if (!GiveBack()) {
-                Chip("Select the app you want to control, then try again.", "error");
+                Chip(T("제어할 앱을 먼저 선택한 뒤 다시 시도함.", "Select the app you want to control, then try again."), "error");
                 return false;
             }
+            RecordHistory(text);
             paused = false;
             working = true;
             State();
             Chip(loading ? startup + "\n" + text : text);
-            Send(new { kind = "say", text, serial = ++serial, screen, save = save.IsChecked });
+            Send(new {
+                kind = "say",
+                text,
+                serial = ++serial,
+                screen,
+                auto_screen = prefs.autoFollowMonitor,
+                target_hwnd = previous.ToInt64(),
+                save = saveScreenshots,
+                action_delay_ms = prefs.actionDelayMs,
+                typing_ms = prefs.typingMs,
+                timeout = prefs.timeoutSec
+            });
             return true;
         }
         void Stop() {
+            SetInputMonitor(false);
             speech.Off();
             Send(new { kind = "stop", serial = ++serial });
             marks.Clear();
-            Chip("Stopped", "", 3);
+            Chip(T("중지됨", "Stopped"), "", 3);
         }
-        void Pause() {
+        void Pause(string note = null) {
+            SetInputMonitor(false);
             paused = true;
+            working = false;
+            pauseReason = note;
             speech.Off();
             Send(new { kind = "pause", serial = ++serial });
             marks.Clear();
             State();
-            Chip("Paused", "", 3);
+            Chip(note ?? T("일시정지됨", "Paused"), "", 3);
             GiveBack();
         }
         void State() {
-            string action = paused ? "Quit Live" : "Pause";
-            close.ToolTip = action;
-            AutomationProperties.SetName(close, action);
-            pause.IsEnabled = !paused;
-            save.IsEnabled = screens.IsEnabled = !working;
             stop.Visibility = working ? Visibility.Visible : Visibility.Collapsed;
             if (!working) PassClick(false);
+            SetInputMonitor(working);
+            SyncMenuChecks();
+            UpdateVisualState();
         }
         void VoiceState(bool on, string problem) {
             listening = on;
-            mic.ToolTip = on ? "Stop listening" : "Talk";
+            mic.ToolTip = on ? T("음성 중지", "Stop listening") : T("음성 입력", "Talk");
             AutomationProperties.SetName(mic, (string)mic.ToolTip);
-            microphone.Fill = on ? Brushes.White : Brushes.Transparent;
+            microphone.Fill = on ? MediaBrushes.White : MediaBrushes.Transparent;
             Part<FrameworkElement>("Level").Visibility = on ? Visibility.Visible : Visibility.Collapsed;
             if (problem != null) Chip(problem, "error", 8);
-            else if (!working) Chip(on ? "Listening…" : "", "", 3);
+            else if (!working) {
+                string hintMsg = speech.IsRemoteActive
+                    ? T("녹음 중… (마이크 재클릭 시 전송)", "Recording… (click mic to send)")
+                    : T("듣는 중…", "Listening…");
+                Chip(on ? hintMsg : "", "", 3);
+            }
+            SyncMenuChecks();
+            UpdateVisualState();
         }
         void Chip(string text, string mode = "", int seconds = 0) {
             fade.Stop();
             if (String.IsNullOrWhiteSpace(text)) {
                 chip.Visibility = Visibility.Collapsed;
                 message.Clear();
+                UpdateVisualState();
                 return;
             }
             bool bad = mode == "error", result = bad || mode == "result";
@@ -299,7 +1505,7 @@ namespace FlashCUA {
             message.MaxLines = result ? 14 : 4;
             message.MaxWidth = result ? 330 : 350;
             message.FontSize = result ? 13 : 12;
-            message.Foreground = bad ? Brushes.PeachPuff : Brushes.WhiteSmoke;
+            message.Foreground = bad ? MediaBrushes.PeachPuff : MediaBrushes.WhiteSmoke;
             message.IsHitTestVisible = result;
             message.TextAlignment = result ? TextAlignment.Left : TextAlignment.Center;
             message.ScrollToHome();
@@ -308,50 +1514,41 @@ namespace FlashCUA {
                 resultIcon.Data = Geometry.Parse(bad
                     ? "F0 M8,0 A8,8 0 1 1 7.99,0 Z M7,3 L9,3 L9,9 L7,9 Z M7,11 L9,11 L9,13 L7,13 Z"
                     : "F0 M8,0 A8,8 0 1 1 7.99,0 Z M3,8 L4.4,6.6 L7,9.2 L11.7,4.5 L13,5.9 L7,12 Z");
-                resultIcon.Fill = bad ? Brushes.Orange : Brushes.LightGreen;
+                resultIcon.Fill = bad ? MediaBrushes.Orange : MediaBrushes.LightGreen;
             }
             chip.Visibility = Visibility.Visible;
             if (seconds != 0) { fade.Interval = TimeSpan.FromSeconds(seconds); fade.Start(); }
+            UpdateVisualState();
         }
 
-        void Context() {
-            var menu = new ContextMenu();
-            pause.Click += delegate { Pause(); };
-            report.Click += delegate { Send(new { kind = "report" }); };
-            clear.Click += delegate { marks.Clear(); };
-            var home = new MenuItem { Header = "Center at top" };
-            home.Click += delegate { Home(); };
-            var quit = new MenuItem { Header = "Quit Live" };
-            quit.Click += delegate { window.Close(); };
-            foreach (var entry in new object[] { pause, clear, home, screens, save, report, new Separator(), quit })
-                menu.Items.Add(entry);
-            menu.Opened += delegate { clear.IsEnabled = marks.Visible; };
-            window.ContextMenu = menu;
-            input.ContextMenu = menu;
-            pause.IsEnabled = false;
-        }
         void Screens(IList names, int selected) {
             screen = selected;
-            screens.Items.Clear();
-            for (int i = 0; i < names.Count; i++) {
-                int choice = i + 1;
-                var item = new MenuItem { Header = names[i], IsChecked = choice == selected };
-                item.Click += delegate {
-                    if (working || choice == screen) return;
-                    Pause();
-                    screen = choice;
-                    foreach (MenuItem other in screens.Items) other.IsChecked = other == item;
-                };
-                screens.Items.Add(item);
-            }
-            screens.Visibility = names.Count < 2 ? Visibility.Collapsed : Visibility.Visible;
+            screenNames.Clear();
+            for (int i = 0; i < names.Count; i++) screenNames.Add(names[i].ToString());
+            PopulateScreensMenu();
+            SyncMenuChecks();
         }
+
         void Update(Dictionary<string, object> d) {
             string kind = (string)d["kind"];
             if (d.ContainsKey("serial") && (int)d["serial"] < serial) return;
             string text = d.ContainsKey("text") ? (string)d["text"] : "";
             switch (kind) {
+                case "init":
+                    activeRelay = d.ContainsKey("relay") && d["relay"] != null ? d["relay"].ToString() : "";
+                    launcherPath = d.ContainsKey("launcher") && d["launcher"] != null ? d["launcher"].ToString() : "";
+                    envHasKey = d.ContainsKey("has_key") && d["has_key"] is bool && (bool)d["has_key"];
+                    localMode = d.ContainsKey("local_mode") && d["local_mode"] is bool && (bool)d["local_mode"];
+                    SyncMenuChecks();
+                    if (!localMode && string.IsNullOrWhiteSpace(activeRelay) && string.IsNullOrWhiteSpace(connCfg.relay)) {
+                        RestoreFromTray(focus: false);
+                        Chip(T("릴레이 미설정 — ⚙ → 연결 설정에서 서버 주소를 입력함", "Relay not set — open ⚙ → Connection"), "error", 0);
+                    }
+                    break;
                 case "screens": Screens((IList)d["screens"], (int)d["selected"]); break;
+                case "screen_selected":
+                    if (d.ContainsKey("selected")) { screen = (int)d["selected"]; SyncMenuChecks(); }
+                    break;
                 case "loading":
                     loading = true;
                     startup = text;
@@ -365,10 +1562,11 @@ namespace FlashCUA {
                     Chip(text);
                     break;
                 case "draw":
-                    marks.Draw(d);
+                    if (prefs.showMarks) marks.Draw(d);
                     break;
                 case "report":
-                    report.IsEnabled = true;
+                    reportReady = true;
+                    if (reportItem != null) reportItem.IsEnabled = true;
                     break;
                 case "failure":
                     failed = true;
@@ -381,19 +1579,29 @@ namespace FlashCUA {
                     speech.Off();
                     working = false;
                     State();
-                    Chip(text, "error", failed ? 0 : 20);
+                    Chip(text, "error", failed ? 0 : prefs.resultDurationSec);
+                    if (prefs.soundOnDone) SystemSounds.Exclamation.Play();
+                    if (inTray && prefs.trayNotifications && trayIcon != null && !string.IsNullOrWhiteSpace(text))
+                        trayIcon.ShowBalloonTip(4000, "FlashCUA Error", text, Forms.ToolTipIcon.Error);
                     break;
                 case "stopped":
                     speech.Off();
                     working = false;
                     marks.Clear();
                     State();
-                    Chip(paused ? "Paused" : "Stopped", "", 3);
+                    {
+                        string msg = paused ? (pauseReason ?? T("일시정지됨", "Paused")) : T("중지됨", "Stopped");
+                        pauseReason = null;
+                        Chip(msg, "", 3);
+                    }
                     break;
                 case "result":
                     working = false;
                     State();
-                    Chip(text, "result", 20);
+                    Chip(text, "result", prefs.resultDurationSec);
+                    if (prefs.soundOnDone) SystemSounds.Asterisk.Play();
+                    if (inTray && prefs.trayNotifications && trayIcon != null && !string.IsNullOrWhiteSpace(text))
+                        trayIcon.ShowBalloonTip(4000, "FlashCUA", text, Forms.ToolTipIcon.Info);
                     break;
             }
         }
