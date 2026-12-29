@@ -112,19 +112,22 @@ The [ninfer backend](backends/ninfer.py) uses the same [Qwen chat template](mode
 
 ## Run with an OpenAI-compatible server (Mistral-5-Nano)
 
-Use `LIVE_ENGINE=openai` (or [live/openai.sh](openai.sh) / [live/openai_cli.py](openai_cli.py)) to connect FlashCUA Live to an existing OpenAI-compatible multimodal Chat Completions endpoint—such as an unmodified vLLM server serving `Mistral-5-Nano` (`--tokenizer-mode mistral`)—without PyTorch, Modal, or vLLM source patches.
+Use `LIVE_ENGINE=openai` (or `./flashcua` / [live/flashcua_cli.py](flashcua_cli.py) / [live/openai.sh](openai.sh)) to connect FlashCUA Live to an existing OpenAI-compatible multimodal Chat Completions endpoint—such as an unmodified vLLM server serving `Mistral-5-Nano` (`--tokenizer-mode mistral`)—without PyTorch, Modal, or vLLM source patches.
 
 ### Interactive CLI (recommended)
 
-Start directly with the stdlib-only interactive control shell—even before creating a virtualenv—to pick your virtualenv path (for example `~/.uvenvs/flashcua` instead of a repo-local `.venv`), edit the URL, pick a model from `/v1/models`, set an API key via a hidden prompt, choose the bind IP/port and image edge cap (`0` = original resolution), run `/setup`, test connectivity, and start/stop/restart the relay:
+Start directly with the stdlib-only interactive launcher—even before creating a virtualenv—to pick your virtualenv path (for example `~/.uvenvs/flashcua` instead of a repo-local `.venv`), edit the URL, pick a model from `/v1/models`, set an API key via a hidden prompt, choose the bind IP/port and image edge cap (`0` = original resolution), run `/setup`, test connectivity, and start/stop/restart the relay:
 
 ```bash
-live/openai.sh cli
-# or directly on Linux, macOS, or Windows (no extra packages required):
-python3 live/openai_cli.py
+# Run directly from the repository root (Linux/macOS; on Windows: python flashcua):
+./flashcua
+
+# Or install the `flashcua` command globally in editable mode via uv:
+uv tool install -e .
+flashcua
 ```
 
-Settings are saved with `0600` permissions on POSIX in `~/.config/flashcua/openai.json` (`%APPDATA%\flashcua\openai.json` on Windows; override with `FLASHCUA_OPENAI_CONFIG`). Inside the prompt, run `/help`, `/venv`, `/setup`, `/url`, `/model`, `/key`, `/bind`, `/port`, `/edge`, `/effort`, `/test`, `/start`, `/stop`, `/restart`, `/logs`, or `/client`.
+Settings are saved with `0600` permissions on POSIX in `~/.config/flashcua/config.json` (`%APPDATA%\flashcua\config.json` on Windows; override with `FLASHCUA_CONFIG`). Inside the prompt, run `/help`, `/venv`, `/setup`, `/url`, `/model`, `/key`, `/bind`, `/port`, `/edge`, `/effort`, `/test`, `/start`, `/stop`, `/restart`, `/logs`, or `/client`.
 
 ### Environment-variable launcher
 

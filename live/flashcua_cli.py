@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Interactive CLI and configuration manager for FlashCUA's OpenAI-compatible backend.
+"""Interactive CLI and configuration manager for FlashCUA Live.
 
-Runs with the Python standard library alone so users can configure the server URL,
-model, API key, bind IP/port, and image settings, test connectivity, and start/stop
-the FlashCUA Live relay interactively before or after installing .venv dependencies.
+Runs with the Python standard library alone so users can pick a virtualenv path,
+configure the server URL, model, API key, bind IP/port, and image settings,
+test connectivity, and start/stop the FlashCUA Live relay interactively.
 """
 from __future__ import annotations
 
@@ -33,7 +33,21 @@ try:
 except ImportError:
     readline = None
 
-ROOT = Path(__file__).resolve().parents[1]
+def resolve_root() -> Path:
+    """Locate the FlashCUA checkout root (supports editable uv tool installs and FLASHCUA_ROOT)."""
+    override = os.environ.get("FLASHCUA_ROOT", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    here_root = Path(__file__).resolve().parents[1]
+    if (here_root / "live" / "server.py").is_file():
+        return here_root
+    cwd = Path.cwd()
+    if (cwd / "live" / "server.py").is_file():
+        return cwd
+    return here_root
+
+
+ROOT = resolve_root()
 LIVE = ROOT / "live"
 WINDOWS = sys.platform == "win32"
 
@@ -144,16 +158,17 @@ def mask_secret(secret: str) -> str:
 
 
 def default_config_path() -> Path:
-    override = os.environ.get("FLASHCUA_OPENAI_CONFIG", "").strip()
-    if override:
-        return Path(override).expanduser()
+    for env_name in ("FLASHCUA_CONFIG", "FLASHCUA_OPENAI_CONFIG"):
+        override = os.environ.get(env_name, "").strip()
+        if override:
+            return Path(override).expanduser()
     if WINDOWS:
         base = os.environ.get("APPDATA")
         if base:
-            return Path(base) / "flashcua" / "openai.json"
+            return Path(base) / "flashcua" / "config.json"
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     base_dir = Path(xdg).expanduser() if xdg else Path.home() / ".config"
-    return base_dir / "flashcua" / "openai.json"
+    return base_dir / "flashcua" / "config.json"
 
 
 def _mkdir_private(directory: Path) -> None:
@@ -465,9 +480,9 @@ def probe_server(cfg: dict[str, Any], timeout: float = 8.0) -> dict[str, Any]:
 class ServerManager:
     """Starts, monitors, and stops FlashCUA's live/server.py using LIVE_ENGINE=openai."""
 
-    def __init__(self, root: Path = ROOT):
-        self.root = root
-        self.live = root / "live"
+    def __init__(self, root: Path | None = None):
+        self.root = root if root is not None else resolve_root()
+        self.live = self.root / "live"
         self.proc: subprocess.Popen[bytes] | None = None
         self.run_path: Path | None = None
         self.log_path: Path | None = None
@@ -747,7 +762,7 @@ class InteractiveCLI:
             ("Options", json.dumps(self.cfg["live_options"], ensure_ascii=False)),
         ]
         self.out("=" * 64)
-        self.out("FlashCUA OpenAI Interactive Control")
+        self.out("FlashCUA Interactive Control")
         self.out("-" * 64)
         for label, value in rows:
             self.out(f"  {label:<18} {value}")
@@ -793,7 +808,7 @@ class InteractiveCLI:
         return ans if ans else default
 
     def run_wizard(self) -> None:
-        self.out("\n--- FlashCUA OpenAI Setup Wizard (press Enter to keep default) ---")
+        self.out("\n--- FlashCUA Setup Wizard (press Enter to keep default) ---")
         draft = dict(self.cfg)
         url_in = self.input_fn(f"OpenAI base URL [{safe_url(draft['base_url'])}]: ").strip()
         if url_in:
@@ -1210,7 +1225,7 @@ class InteractiveCLI:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Interactive CLI for FlashCUA OpenAI-compatible backend.")
+    ap = argparse.ArgumentParser(description="Interactive launcher and control CLI for FlashCUA Live.")
     ap.add_argument("--config", type=Path, default=None, help="Path to JSON config file.")
     ap.add_argument("--init", action="store_true", help="Run the interactive setup wizard immediately.")
     ap.add_argument("--status", action="store_true", help="Print current configuration and exit.")

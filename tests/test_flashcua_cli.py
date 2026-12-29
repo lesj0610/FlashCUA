@@ -1,4 +1,4 @@
-"""Offline CPU-only tests for live/openai_cli.py (stdlib-only interactive CLI & server manager)."""
+"""Offline CPU-only tests for live/flashcua_cli.py and root ./flashcua entrypoint."""
 import http.server
 import json
 import os
@@ -7,12 +7,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "live"))
-import openai_cli as cli
+import flashcua_cli as cli
 
 
 class _MockModelsServer:
@@ -415,18 +416,23 @@ class OpenAICLIUnitTests(unittest.TestCase):
                 if mgr.is_running():
                     mgr.stop()
 
-    def test_openai_cli_runs_with_stdlib_only_and_shell_wrapper_valid(self):
+    def test_flashcua_cli_runs_with_stdlib_only_root_launcher_and_pyproject(self):
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "cfg.json"
-            proc = subprocess.run(
-                [sys.executable, "-B", str(ROOT / "live" / "openai_cli.py"), "--config", str(cfg_path), "--status"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("FlashCUA OpenAI Interactive Control", proc.stdout)
-            self.assertIn("STOPPED", proc.stdout)
+            for script in (ROOT / "flashcua", ROOT / "live" / "flashcua_cli.py"):
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(script), "--config", str(cfg_path), "--status"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("FlashCUA Interactive Control", proc.stdout)
+                self.assertIn("STOPPED", proc.stdout)
         subprocess.run(["bash", "-n", str(ROOT / "live" / "openai.sh")], check=True)
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(pyproject["project"]["name"], "flashcua")
+        self.assertEqual(pyproject["project"]["scripts"]["flashcua"], "flashcua_cli:main")
+        self.assertEqual(cli.resolve_root(), ROOT)
 
     @unittest.skipIf(sys.platform == "win32", "POSIX SIGTERM subprocess test")
     def test_interactive_loop_sigterm_stops_relay_during_and_after_ready(self):
@@ -473,7 +479,7 @@ class OpenAICLIUnitTests(unittest.TestCase):
                 driver = (
                     f"import sys; from pathlib import Path; "
                     f"sys.path.insert(0, {str(ROOT / 'live')!r}); "
-                    f"import openai_cli as m; "
+                    f"import flashcua_cli as m; "
                     f"app = m.InteractiveCLI(Path({str(cfg_path)!r}), manager=m.ServerManager(root=Path({str(fake_root)!r}))); "
                     f"raise SystemExit(app.loop())"
                 )

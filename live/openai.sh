@@ -136,7 +136,7 @@ run_cli() {
   if [[ ! -x "$py" ]]; then
     py="$(command -v python3 || command -v python)"
   fi
-  exec "$py" "$LIVE/openai_cli.py" "$@"
+  exec "$py" "$LIVE/flashcua_cli.py" "$@"
 }
 
 case "${1:-serve}" in

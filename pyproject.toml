@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flashcua"
+version = "0.1.0"
+description = "Interactive launcher and control CLI for FlashCUA Live"
+readme = "live/README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+flashcua = "flashcua_cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "live"}
+py-modules = ["flashcua_cli"]
