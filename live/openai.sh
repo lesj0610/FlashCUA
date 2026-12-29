@@ -9,7 +9,7 @@ umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LIVE="$ROOT/live"
-VENV="$ROOT/.venv"
+VENV="${FLASHCUA_VENV:-${VIRTUAL_ENV:-$ROOT/.venv}}"
 PYTHON="$VENV/bin/python"
 KEY_FILE="$LIVE/.run/key"
 RUN_DIR="${LIVE_RUN:-$LIVE/.run}"
@@ -40,6 +40,7 @@ Environment variables:
   OPENAI_IMAGE_FORMAT      Screenshot encoding ("jpeg" or "png"). Default: jpeg
   OPENAI_IMAGE_QUALITY     JPEG quality (1-95). Default: 85
   OPENAI_PROFILE           Prompt/coordinate profile. Default: mistral
+  FLASHCUA_VENV            Virtualenv path for setup/serve (default: $VIRTUAL_ENV or .venv)
   LIVE_PORT                Port for FlashCUA clients. Default: 9000
   LIVE_BIND                Bind address for clients. Default: 127.0.0.1
   LIVE_OPTIONS             Session options as JSON, for example '{"dump":false}'
@@ -49,6 +50,18 @@ EOF
 
 setup() {
   local requirements="$ROOT/tools/requirements-ninfer.txt"
+  if [[ -z "${FLASHCUA_VENV:-}" && -z "${VIRTUAL_ENV:-}" && -t 0 ]]; then
+    local default_venv="$VENV"
+    if [[ -d "$HOME/.uvenvs" ]]; then
+      default_venv="$HOME/.uvenvs/flashcua"
+    fi
+    local chosen=""
+    read -r -p "Virtualenv install path [$default_venv]: " chosen || true
+    VENV="${chosen:-$default_venv}"
+    VENV="${VENV/#\~/$HOME}"
+    PYTHON="$VENV/bin/python"
+  fi
+  echo "Using virtualenv: $VENV"
   if command -v uv >/dev/null; then
     [[ -x "$PYTHON" ]] || uv venv --python 3.12 "$VENV"
     uv pip install --python "$PYTHON" -r "$requirements"

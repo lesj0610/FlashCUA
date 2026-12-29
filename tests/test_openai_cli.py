@@ -208,6 +208,7 @@ class OpenAICLIUnitTests(unittest.TestCase):
                         "1",  # bind #1 ("127.0.0.1")
                         "not-a-port",
                         "-5",
+                        str(Path(td) / "custom_venv"),  # virtualenv path
                     ]
                 )
                 secrets_in = iter(["tok-123456", ""])
@@ -277,11 +278,22 @@ class OpenAICLIUnitTests(unittest.TestCase):
                 app.handle_line("/client --show-key")
                 self.assertIn(live_key, "\n".join(outputs))
 
-                # /init wizard handles bad port/edge gracefully and restores model #1
+                # /init wizard handles bad port/edge gracefully and restores model #1 + saves venv_dir
                 self.assertTrue(app.handle_line("/init"))
                 self.assertEqual(app.cfg["model"], "Mistral-5-Nano")
                 self.assertEqual(app.cfg["live_port"], 9123)
                 self.assertEqual(app.cfg["max_image_edge"], 0)
+                self.assertEqual(app.cfg["venv_dir"], str(Path(td) / "custom_venv"))
+
+                # /venv updates venv_dir and ServerManager.resolved_venv_dir honors config > env > default
+                custom_venv2 = Path(td) / "central_venv"
+                self.assertTrue(app.handle_line(f"/venv {custom_venv2}"))
+                self.assertEqual(app.cfg["venv_dir"], str(custom_venv2))
+                self.assertEqual(app.manager.resolved_venv_dir(app.cfg), custom_venv2)
+                py_stub = cli.venv_python_path(custom_venv2)
+                py_stub.parent.mkdir(parents=True, exist_ok=True)
+                py_stub.write_text("#!/bin/sh\n", encoding="utf-8")
+                self.assertEqual(app.manager.python_bin(app.cfg), py_stub)
 
                 # /key clear removes secret
                 self.assertTrue(app.handle_line("/key clear"))

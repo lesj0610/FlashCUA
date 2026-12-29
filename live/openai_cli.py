@@ -54,6 +54,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "live_bind": "127.0.0.1",
     "live_port": 9000,
     "live_options": {},
+    "venv_dir": "",
     "run_dir": "",
 }
 
@@ -70,6 +71,7 @@ COMMANDS = (
     "/format",
     "/quality",
     "/options",
+    "/venv",
     "/test",
     "/setup",
     "/start",
@@ -269,6 +271,7 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(opts, dict):
         raise ValueError("live_options must be a JSON object")
     cfg["live_options"] = opts
+    cfg["venv_dir"] = str(cfg.get("venv_dir") or "").strip()
     cfg["run_dir"] = str(cfg.get("run_dir") or "").strip()
     return cfg
 
@@ -325,6 +328,33 @@ def detect_bind_candidates() -> list[tuple[str, str]]:
         except (OSError, subprocess.SubprocessError):
             pass
     add("0.0.0.0", "all interfaces")
+    return out
+
+
+def venv_python_path(venv_dir: Path) -> Path:
+    return venv_dir / ("Scripts/python.exe" if WINDOWS else "bin/python")
+
+
+def detect_venv_candidates(root: Path = ROOT) -> list[tuple[str, str]]:
+    """Return candidate virtualenv paths (central env dir, active env, repo-local)."""
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+
+    def add(path: Path, label: str) -> None:
+        raw = str(path.expanduser())
+        if not raw or raw in seen:
+            return
+        seen.add(raw)
+        out.append((raw, label))
+
+    for env_name, label in (("FLASHCUA_VENV", "FLASHCUA_VENV"), ("VIRTUAL_ENV", "active VIRTUAL_ENV")):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            add(Path(val), label)
+    central_uvenvs = Path.home() / ".uvenvs"
+    if central_uvenvs.is_dir():
+        add(central_uvenvs / "flashcua", "central ~/.uvenvs")
+    add(root / ".venv", "repo-local .venv")
     return out
 
 
@@ -453,9 +483,22 @@ class ServerManager:
             return Path(raw).expanduser()
         return self.live / ".run"
 
-    def python_bin(self) -> Path:
-        venv_py = self.root / ".venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
-        return venv_py if venv_py.is_file() else Path(sys.executable)
+    def resolved_venv_dir(self, cfg: dict[str, Any] | None = None) -> Path:
+        raw = str((cfg or {}).get("venv_dir") or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+        for env_name in ("FLASHCUA_VENV", "VIRTUAL_ENV"):
+            val = os.environ.get(env_name, "").strip()
+            if val:
+                return Path(val).expanduser()
+        return self.root / ".venv"
+
+    def python_bin(self, cfg: dict[str, Any] | None = None) -> Path:
+        venv_py = venv_python_path(self.resolved_venv_dir(cfg))
+        if venv_py.is_file():
+            return venv_py
+        fallback = venv_python_path(self.root / ".venv")
+        return fallback if fallback.is_file() else Path(sys.executable)
 
     def livenet_path(self) -> Path:
         env = os.environ.get("LIVENET") or os.environ.get("LIVENET_LIB")
@@ -509,7 +552,7 @@ class ServerManager:
         livenet = self.livenet_path()
         if not livenet.is_file():
             return False, f"missing transport library ({livenet.name}); run /setup first"
-        py = self.python_bin()
+        py = self.python_bin(cfg)
         run_root = self.run_dir(cfg)
         _mkdir_private(run_root)
         _, key = self.ensure_live_key(cfg)
@@ -625,14 +668,17 @@ class ServerManager:
         rows = raw.decode("utf-8", errors="replace").splitlines()
         return "\n".join(rows[-max(1, lines) :])
 
-    def run_setup(self) -> tuple[bool, str]:
+    def run_setup(self, cfg: dict[str, Any] | None = None) -> tuple[bool, str]:
+        venv_dir = self.resolved_venv_dir(cfg)
+        env = os.environ.copy()
+        env["FLASHCUA_VENV"] = str(venv_dir)
         if WINDOWS:
             cmd = [sys.executable, str(self.live / "windows.py"), "setup"]
         else:
             cmd = ["bash", str(self.live / "openai.sh"), "setup"]
-        proc = subprocess.run(cmd, cwd=str(self.root))
+        proc = subprocess.run(cmd, cwd=str(self.root), env=env)
         if proc.returncode == 0:
-            return True, "setup completed"
+            return True, f"setup completed (venv: {venv_dir})"
         return False, f"setup failed with exit code {proc.returncode}"
 
 
@@ -683,9 +729,12 @@ class InteractiveCLI:
             if self.cfg["max_image_edge"] == 0
             else f"{self.cfg['max_image_edge']} px"
         )
+        venv_dir = self.manager.resolved_venv_dir(self.cfg)
+        venv_state = "ready" if venv_python_path(venv_dir).is_file() else "not created (run /setup)"
         rows = [
             ("Server state", state),
             ("Config file", str(self.config_path)),
+            ("Virtualenv", f"{venv_dir} [{venv_state}]"),
             ("OpenAI URL", safe_url(self.cfg["base_url"])),
             ("Model", self.cfg["model"] or "(auto)"),
             ("API key", mask_secret(self.cfg["api_key"])),
@@ -727,8 +776,9 @@ class InteractiveCLI:
                     "  /format [jpeg|png]      Set screenshot encoding format",
                     "  /quality [1..95]        Set JPEG quality",
                     "  /options [JSON|clear]   Set extra LIVE_OPTIONS JSON object",
+                    "  /venv [PATH]            Pick or set virtualenv directory (e.g. ~/.uvenvs/flashcua)",
                     "  /test                   Test /v1/models connectivity, auth, and latency",
-                    "  /setup                  Install .venv packages and build livenet transport",
+                    "  /setup [VENV_PATH]      Create/update chosen virtualenv and build livenet transport",
                     "  /start | /stop | /restart  Control the FlashCUA Live relay server",
                     "  /logs [N]               Show last N lines of relay server log (default 25)",
                     "  /client [--show-key]    Show Windows/remote client connection details",
@@ -800,6 +850,17 @@ class InteractiveCLI:
             draft["max_image_edge"] = edge_val
         except ValueError:
             self.out(f"Invalid max_image_edge {edge_in!r}; keeping {draft['max_image_edge']}.")
+
+        venv_candidates = detect_venv_candidates(self.manager.root)
+        default_venv = draft["venv_dir"] or (venv_candidates[0][0] if venv_candidates else str(self.manager.root / ".venv"))
+        self.out("Virtualenv path candidates:")
+        for idx, (vp, label) in enumerate(venv_candidates, 1):
+            self.out(f"  {idx}) {vp} ({label})")
+        venv_in = self._ask("Virtualenv path or number", default_venv)
+        if venv_in.isdigit() and 1 <= int(venv_in) <= len(venv_candidates):
+            draft["venv_dir"] = venv_candidates[int(venv_in) - 1][0]
+        else:
+            draft["venv_dir"] = str(Path(venv_in).expanduser())
 
         try:
             self.cfg = validate_config(draft)
@@ -931,6 +992,51 @@ class InteractiveCLI:
         self.cfg["live_options"] = parsed
         self._save()
 
+    def _cmd_venv(self, args: list[str]) -> None:
+        if args:
+            self.cfg["venv_dir"] = str(Path(args[0]).expanduser())
+            self._save()
+            return
+        candidates = detect_venv_candidates(self.manager.root)
+        current = str(self.manager.resolved_venv_dir(self.cfg))
+        for idx, (vp, label) in enumerate(candidates, 1):
+            mark = " *" if vp == current else ""
+            self.out(f"  {idx}) {vp} ({label}){mark}")
+        raw = self.input_fn(f"Virtualenv path or number [{current}]: ").strip()
+        if not raw:
+            self.out("Virtualenv path unchanged.")
+            return
+        if raw.isdigit() and 1 <= int(raw) <= len(candidates):
+            self.cfg["venv_dir"] = candidates[int(raw) - 1][0]
+        else:
+            self.cfg["venv_dir"] = str(Path(raw).expanduser())
+        self._save()
+
+    def _cmd_setup(self, args: list[str]) -> None:
+        if args:
+            self.cfg["venv_dir"] = str(Path(args[0]).expanduser())
+            self._save()
+        elif not self.cfg.get("venv_dir"):
+            candidates = detect_venv_candidates(self.manager.root)
+            default_venv = candidates[0][0] if candidates else str(self.manager.root / ".venv")
+            self.out("Select virtualenv install path:")
+            for idx, (vp, label) in enumerate(candidates, 1):
+                self.out(f"  {idx}) {vp} ({label})")
+            choice = self._ask("Virtualenv path or number", default_venv)
+            if choice.isdigit() and 1 <= int(choice) <= len(candidates):
+                self.cfg["venv_dir"] = candidates[int(choice) - 1][0]
+            else:
+                self.cfg["venv_dir"] = str(Path(choice).expanduser())
+            self._save()
+        else:
+            current = str(self.manager.resolved_venv_dir(self.cfg))
+            ans = self.input_fn(f"Install into virtualenv [{current}] (Enter to confirm, or type another path): ").strip()
+            if ans:
+                self.cfg["venv_dir"] = str(Path(ans).expanduser())
+                self._save()
+        ok, msg = self.manager.run_setup(self.cfg)
+        self.out(f"{'OK' if ok else 'FAIL'}: {msg}")
+
     def _cmd_test(self) -> bool:
         res = self.probe_fn(self.cfg)
         if not res["ok"]:
@@ -1026,11 +1132,12 @@ class InteractiveCLI:
             self._cmd_int_field("image_quality", "JPEG quality (1..95)", args, 1, 95)
         elif cmd == "/options":
             self._cmd_options(args)
+        elif cmd == "/venv":
+            self._cmd_venv(args)
         elif cmd == "/test":
             self._cmd_test()
         elif cmd == "/setup":
-            ok, msg = self.manager.run_setup()
-            self.out(f"{'OK' if ok else 'FAIL'}: {msg}")
+            self._cmd_setup(args)
         elif cmd == "/start":
             ok, msg = self.manager.start(self.cfg)
             if ok:
