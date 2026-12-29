@@ -156,7 +156,7 @@ namespace FlashCUA {
         double anchorX, anchorY;
         Rect anchorArea = SystemParameters.WorkArea;
         bool working, paused = true, loading, failed, listening, saveScreenshots, reportReady;
-        bool hovering, menuOpen, autoHidden, inTray, hotkeyRegistered, compactCollapsed;
+        bool hovering, menuOpen, menuOpenedExpanded, autoHidden, inTray, hotkeyRegistered, compactCollapsed;
         bool envHasKey, localMode;
         string activeRelay = "", launcherPath = "";
         int historyIndex = -1;
@@ -223,6 +223,11 @@ namespace FlashCUA {
             });
 
             menu.Opened += delegate {
+                if (!menuOpen) {
+                    menuOpenedExpanded = pill.ActualWidth > StandardWidth + 20 ||
+                                         (window.IsActive && input.IsKeyboardFocused) ||
+                                         input.Text.Length > 0;
+                }
                 menuOpen = true;
                 if (clearItem != null) clearItem.IsEnabled = marks.Visible;
                 RebuildRecentMenu();
@@ -231,6 +236,7 @@ namespace FlashCUA {
             };
             menu.Closed += delegate {
                 menuOpen = false;
+                menuOpenedExpanded = false;
                 menu.PlacementTarget = null;
                 menu.Placement = PlacementMode.MousePoint;
                 autoHideLeaveAt = DateTime.UtcNow;
@@ -301,9 +307,18 @@ namespace FlashCUA {
             };
             mic.Click += delegate { ToggleVoice(); };
             settingsBtn.Click += delegate {
+                menuOpenedExpanded = pill.ActualWidth > StandardWidth + 20 ||
+                                     (window.IsActive && input.IsKeyboardFocused) ||
+                                     input.Text.Length > 0;
+                menuOpen = true;
                 menu.PlacementTarget = settingsBtn;
                 menu.Placement = PlacementMode.Bottom;
                 menu.IsOpen = true;
+                if (!menu.IsOpen) {
+                    menuOpen = false;
+                    menuOpenedExpanded = false;
+                    UpdateVisualState();
+                }
             };
             fade.Tick += delegate { Chip(""); };
             restoreClicks.Tick += delegate { PassClick(false); };
@@ -1411,7 +1426,7 @@ namespace FlashCUA {
                 ? AutoHideLipWidth
                 : (wantCompact
                     ? CompactWidth
-                    : (editing || focusPending || input.Text.Length > 0 ? EditingWidth : StandardWidth));
+                    : (editing || focusPending || (menuOpen && menuOpenedExpanded) || input.Text.Length > 0 ? EditingWidth : StandardWidth));
             Animate(pill, FrameworkElement.WidthProperty, width);
             Animate(ring, UIElement.OpacityProperty, editing ? 1 : 0);
 
