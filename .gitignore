@@ -28,6 +28,7 @@
 !/.github/workflows/
 /.github/workflows/*
 !/.github/workflows/check.yml
+!/.github/workflows/release-windows.yml
 !/v0/
 /v0/.*
 !/v1/
