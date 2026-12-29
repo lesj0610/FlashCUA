@@ -5,6 +5,8 @@
 !/README.md
 !/LICENSE
 !/NOTICE
+!/flashcua
+!/pyproject.toml
 !/docs/
 /docs/*
 !/docs/aim-trainer.gif

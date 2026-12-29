@@ -9,7 +9,7 @@ umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LIVE="$ROOT/live"
-VENV="$ROOT/.venv"
+VENV="${FLASHCUA_VENV:-${VIRTUAL_ENV:-$ROOT/.venv}}"
 PYTHON="$VENV/bin/python"
 KEY_FILE="$LIVE/.run/key"
 RUN_DIR="${LIVE_RUN:-$LIVE/.run}"
@@ -25,10 +25,11 @@ ENDPOINT="$LIVE_BIND:$LIVE_PORT"
 
 usage() {
   cat <<'EOF'
-Usage: live/openai.sh [setup | serve | help]
+Usage: live/openai.sh [cli | setup | serve | help]
 
+  cli     Launch the interactive CLI to configure URL/model/API key/IP and control the relay.
   setup   Install the lightweight client packages into .venv and build the Rust link. Needed once.
-  serve   Serve until Ctrl-C. This is the default.
+  serve   Serve until Ctrl-C using environment variables. This is the default.
 
 Environment variables:
   OPENAI_BASE_URL          OpenAI-compatible server base URL. Default: http://127.0.0.1:8000/v1
@@ -39,6 +40,7 @@ Environment variables:
   OPENAI_IMAGE_FORMAT      Screenshot encoding ("jpeg" or "png"). Default: jpeg
   OPENAI_IMAGE_QUALITY     JPEG quality (1-95). Default: 85
   OPENAI_PROFILE           Prompt/coordinate profile. Default: mistral
+  FLASHCUA_VENV            Virtualenv path for setup/serve (default: $VIRTUAL_ENV or .venv)
   LIVE_PORT                Port for FlashCUA clients. Default: 9000
   LIVE_BIND                Bind address for clients. Default: 127.0.0.1
   LIVE_OPTIONS             Session options as JSON, for example '{"dump":false}'
@@ -48,6 +50,18 @@ EOF
 
 setup() {
   local requirements="$ROOT/tools/requirements-ninfer.txt"
+  if [[ -z "${FLASHCUA_VENV:-}" && -z "${VIRTUAL_ENV:-}" && -t 0 ]]; then
+    local default_venv="$VENV"
+    if [[ -d "$HOME/.uvenvs" ]]; then
+      default_venv="$HOME/.uvenvs/flashcua"
+    fi
+    local chosen=""
+    read -r -p "Virtualenv install path [$default_venv]: " chosen || true
+    VENV="${chosen:-$default_venv}"
+    VENV="${VENV/#\~/$HOME}"
+    PYTHON="$VENV/bin/python"
+  fi
+  echo "Using virtualenv: $VENV"
   if command -v uv >/dev/null; then
     [[ -x "$PYTHON" ]] || uv venv --python 3.12 "$VENV"
     uv pip install --python "$PYTHON" -r "$requirements"
@@ -117,7 +131,16 @@ remove_endpoint() {
   fi
 }
 
+run_cli() {
+  local py="$PYTHON"
+  if [[ ! -x "$py" ]]; then
+    py="$(command -v python3 || command -v python)"
+  fi
+  exec "$py" "$LIVE/flashcua_cli.py" "$@"
+}
+
 case "${1:-serve}" in
+  cli) shift; run_cli "$@" ;;
   setup) setup ;;
   serve) serve ;;
   help | -h | --help) usage ;;
