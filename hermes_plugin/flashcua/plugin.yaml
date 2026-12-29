@@ -1,0 +1,40 @@
+name: flashcua
+version: "1.0.0"
+description: >-
+  Native FlashCUA desktop control tools (flashcua_run, flashcua_status, flashcua_stop).
+  Auto-discovers a local FlashCUA instance on the same machine or connects to any remote
+  FlashCUA control endpoint over HTTP/HTTPS (LAN, VPN, WireGuard, Tailscale, SSH tunnel, or public IP).
+author: lesj0610
+provides_tools:
+  - flashcua_run
+  - flashcua_status
+  - flashcua_stop
+config_schema:
+  url:
+    type: str
+    default: ""
+    description: >-
+      Optional remote FlashCUA control API base URL (e.g. http://192.168.1.50:9010 or
+      https://desktop.example.com). Leave empty for automatic same-PC discovery via control.json.
+  token:
+    type: str
+    default: ""
+    description: >-
+      Bearer token matching the target FlashCUA control API. Leave empty when using local
+      auto-discovery via control.json.
+  control_file:
+    type: str
+    default: ""
+    description: >-
+      Optional custom path to FlashCUA control.json (defaults to %APPDATA%\FlashCUA\control.json
+      on Windows or ~/.config/flashcua/control.json on POSIX).
+  default_timeout:
+    type: int
+    default: 300
+    description: Default task timeout in seconds (15..3600).
+  auto_launch:
+    type: bool
+    default: true
+    description: >-
+      When running on the same Windows PC and FlashCUA.exe is not currently running,
+      automatically launch the installed FlashCUA.exe recorded in install.json.

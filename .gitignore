@@ -7,6 +7,13 @@
 !/NOTICE
 !/flashcua
 !/pyproject.toml
+!/install.ps1
+!/hermes_plugin/
+/hermes_plugin/*
+!/hermes_plugin/flashcua/
+/hermes_plugin/flashcua/*
+!/hermes_plugin/flashcua/plugin.yaml
+!/hermes_plugin/flashcua/__init__.py
 !/docs/
 /docs/*
 !/docs/aim-trainer.gif

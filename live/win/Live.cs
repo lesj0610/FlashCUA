@@ -129,7 +129,7 @@ namespace FlashCUA {
         readonly List<string> commandHistory = new List<string>();
 
         MenuItem pauseItem, reportItem, saveItem, screensMenu, clearItem, recentMenu;
-        MenuItem relayStatusItem, hotkeySubmenu, startupItem;
+        MenuItem relayStatusItem, controlStatusItem, hermesInstallItem, hotkeySubmenu, startupItem;
         readonly Dictionary<string, MenuItem> modeItems = new Dictionary<string, MenuItem>();
         readonly Dictionary<int, MenuItem> opacityItems = new Dictionary<int, MenuItem>();
         readonly Dictionary<string, MenuItem> dockItems = new Dictionary<string, MenuItem>();
@@ -159,6 +159,9 @@ namespace FlashCUA {
         bool hovering, menuOpen, menuOpenedExpanded, autoHidden, inTray, hotkeyRegistered, compactCollapsed;
         bool envHasKey, localMode;
         string activeRelay = "", launcherPath = "";
+        bool controlEnabled = true, controlRunning, hermesInstalled;
+        string controlBind = "127.0.0.1", controlUrl = "", controlToken = "", controlError = "";
+        int controlPort = 9010;
         int historyIndex = -1;
         DateTime autoHideLeaveAt = DateTime.MinValue;
         DateTime focusHoldUntil = DateTime.MinValue;
@@ -220,7 +223,7 @@ namespace FlashCUA {
             speech = new Speech(window.Dispatcher, OnVoiceText, VoiceState, level => {
                 var dot = Part<FrameworkElement>("Level");
                 dot.Height = dot.Width = Math.Min(26, 14 + level * 0.25);
-            });
+            }, () => Ko);
 
             menu.Opened += delegate {
                 if (!menuOpen) {
@@ -692,6 +695,24 @@ namespace FlashCUA {
             }
         }
 
+        void OpenControlDialog() {
+            RestoreFromTray(focus: false);
+            var res = SettingsDialogs.ShowControlDialog(
+                window, Ko, controlEnabled, controlBind, controlPort, controlUrl, controlToken, controlError);
+            if (res.saved) {
+                Send(new {
+                    kind = "control_config",
+                    enabled = res.enabled,
+                    bind = res.bind,
+                    port = res.port,
+                    rotate_token = res.rotateToken
+                });
+                Chip(res.enabled
+                    ? T("제어 API 설정 적용됨", "Control API settings applied")
+                    : T("제어 API 비활성화됨", "Control API disabled"), "", 4);
+            }
+        }
+
         // ---- Multi-level settings dropdown menu
 
         void RebuildMenu() {
@@ -885,13 +906,24 @@ namespace FlashCUA {
             voiceMenu.Items.Add(voiceAutoSendItem);
             voiceMenu.Items.Add(cfgSttItem);
 
-            // 7. Connection (Relay & DPAPI Key)
+            // 7. Connection (Relay & DPAPI Key) + Agent Integration
             var connMenu = new MenuItem { Header = T("연결 설정", "Connection") };
             relayStatusItem = new MenuItem { IsEnabled = false };
             var cfgRelayItem = new MenuItem { Header = T("릴레이 서버 / 키 설정…", "Configure relay server & key…") };
             cfgRelayItem.Click += delegate { OpenRelayDialog(); };
             connMenu.Items.Add(relayStatusItem);
             connMenu.Items.Add(cfgRelayItem);
+
+            var agentMenu = new MenuItem { Header = T("에이전트 연동 (Hermes)", "Agent integration (Hermes)") };
+            controlStatusItem = new MenuItem { IsEnabled = false };
+            var cfgControlItem = new MenuItem { Header = T("제어 API / 원격 바인드 설정…", "Configure control API & remote bind…") };
+            cfgControlItem.Click += delegate { OpenControlDialog(); };
+            hermesInstallItem = new MenuItem { Header = T("헤르메스 플러그인 자동 설치 / 업데이트", "Install / update Hermes plugin") };
+            hermesInstallItem.Click += delegate { Send(new { kind = "install_hermes_plugin" }); };
+            agentMenu.Items.Add(controlStatusItem);
+            agentMenu.Items.Add(cfgControlItem);
+            agentMenu.Items.Add(new Separator());
+            agentMenu.Items.Add(hermesInstallItem);
 
             // 8. Recent commands
             recentMenu = new MenuItem { Header = T("최근 명령", "Recent commands") };
@@ -1002,7 +1034,7 @@ namespace FlashCUA {
 
             foreach (var entry in new object[] {
                 modeMenu, opacityMenu, dockMenu, new Separator(),
-                controlMenu, screensMenu, voiceMenu, connMenu, recentMenu, new Separator(),
+                controlMenu, screensMenu, voiceMenu, connMenu, agentMenu, recentMenu, new Separator(),
                 windowMenu, sessionMenu, new Separator(), quit
             })
                 menu.Items.Add(entry);
@@ -1105,6 +1137,19 @@ namespace FlashCUA {
                 if (localMode) relayStatusItem.Header = T("모드: 로컬 서버", "Mode: Local server");
                 else if (!string.IsNullOrWhiteSpace(shown)) relayStatusItem.Header = T("릴레이: ", "Relay: ") + shown;
                 else relayStatusItem.Header = T("릴레이: 미설정", "Relay: Not configured");
+            }
+            if (controlStatusItem != null) {
+                if (!controlEnabled) controlStatusItem.Header = T("제어 API: 꺼짐", "Control API: Off");
+                else if (controlRunning && !string.IsNullOrWhiteSpace(controlUrl))
+                    controlStatusItem.Header = "API: " + controlUrl;
+                else if (!string.IsNullOrWhiteSpace(controlError))
+                    controlStatusItem.Header = T("API 오류: ", "API error: ") + controlError;
+                else controlStatusItem.Header = T("제어 API: 시작 중…", "Control API: Starting…");
+            }
+            if (hermesInstallItem != null) {
+                hermesInstallItem.Header = hermesInstalled
+                    ? T("헤르메스 플러그인 업데이트 (설치됨)", "Update Hermes plugin (installed)")
+                    : T("헤르메스 플러그인 자동 설치", "Install Hermes plugin automatically");
             }
 
             string closeAction = !paused
@@ -1479,6 +1524,11 @@ namespace FlashCUA {
         bool Say(string text) {
             text = text.Trim();
             if (text.Length == 0 || failed) return false;
+            if (!localMode && string.IsNullOrWhiteSpace(activeRelay) && string.IsNullOrWhiteSpace(connCfg.relay)) {
+                Chip(T("릴레이 서버가 설정되지 않음 — 연결 설정 창을 엽니다.", "No relay server configured — opening Connection settings."), "error", 5);
+                OpenRelayDialog();
+                return false;
+            }
             if (!GiveBack()) {
                 Chip(T("제어할 앱을 먼저 선택한 뒤 다시 시도함.", "Select the app you want to control, then try again."), "error");
                 return false;
@@ -1610,6 +1660,34 @@ namespace FlashCUA {
                     loading = false;
                     if (!working && !listening) Chip("");
                     break;
+                case "external_task":
+                    if (d.ContainsKey("serial")) serial = Math.Max(serial, (int)d["serial"]);
+                    paused = false;
+                    working = true;
+                    State();
+                    Chip(T("에이전트 작업: ", "Agent task: ") + text);
+                    break;
+                case "control_info":
+                    controlEnabled = d.ContainsKey("enabled") && d["enabled"] is bool && (bool)d["enabled"];
+                    controlRunning = d.ContainsKey("running") && d["running"] is bool && (bool)d["running"];
+                    controlBind = d.ContainsKey("bind") && d["bind"] != null ? d["bind"].ToString() : "127.0.0.1";
+                    controlPort = d.ContainsKey("port") ? Convert.ToInt32(d["port"]) : 9010;
+                    controlUrl = d.ContainsKey("url") && d["url"] != null ? d["url"].ToString() : "";
+                    controlToken = d.ContainsKey("token") && d["token"] != null ? d["token"].ToString() : "";
+                    controlError = d.ContainsKey("error") && d["error"] != null ? d["error"].ToString() : "";
+                    hermesInstalled = d.ContainsKey("hermes_installed") && d["hermes_installed"] is bool && (bool)d["hermes_installed"];
+                    SyncMenuChecks();
+                    break;
+                case "hermes_install_result":
+                    {
+                        bool ok = d.ContainsKey("ok") && d["ok"] is bool && (bool)d["ok"];
+                        string target = d.ContainsKey("target") && d["target"] != null ? d["target"].ToString() : "";
+                        string msg = ok
+                            ? T("헤르메스 플러그인 설치 완료: ", "Hermes plugin installed: ") + target
+                            : (d.ContainsKey("message") && d["message"] != null ? d["message"].ToString() : T("헤르메스 플러그인 설치 실패", "Hermes plugin install failed"));
+                        Chip(msg, ok ? "result" : "error", 8);
+                    }
+                    break;
                 case "working":
                     Chip(text);
                     break;
@@ -1631,10 +1709,16 @@ namespace FlashCUA {
                     speech.Off();
                     working = false;
                     State();
-                    Chip(text, "error", failed ? 0 : prefs.resultDurationSec);
-                    if (prefs.soundOnDone) SystemSounds.Exclamation.Play();
-                    if (inTray && prefs.trayNotifications && trayIcon != null && !string.IsNullOrWhiteSpace(text))
-                        trayIcon.ShowBalloonTip(4000, "FlashCUA Error", text, Forms.ToolTipIcon.Error);
+                    {
+                        string errCode = d.ContainsKey("code") && d["code"] != null ? d["code"].ToString() : "";
+                        string shownErr = errCode == "no_relay"
+                            ? T("릴레이 서버가 설정되지 않음 — ⚙ → 연결 설정에서 서버 주소를 입력함.", "No relay server configured — open ⚙ → Connection.")
+                            : text;
+                        Chip(shownErr, "error", failed ? 0 : prefs.resultDurationSec);
+                        if (prefs.soundOnDone) SystemSounds.Exclamation.Play();
+                        if (inTray && prefs.trayNotifications && trayIcon != null && !string.IsNullOrWhiteSpace(shownErr))
+                            trayIcon.ShowBalloonTip(4000, "FlashCUA Error", shownErr, Forms.ToolTipIcon.Error);
+                    }
                     break;
                 case "stopped":
                     speech.Off();

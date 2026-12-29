@@ -68,15 +68,19 @@ namespace FlashCUA {
         readonly Action<string> heard;
         readonly Action<bool, string> state;
         readonly Action<int> level;
+        readonly Func<bool> isKorean;
 
         SpeechRecognitionEngine engine;
         ManualResetEventSlim stopRemote;
         bool remoteActive;
         int epoch;
 
-        public Speech(Dispatcher ui, Action<string> heard, Action<bool, string> state, Action<int> level) {
+        public Speech(Dispatcher ui, Action<string> heard, Action<bool, string> state, Action<int> level, Func<bool> isKorean = null) {
             this.ui = ui; this.heard = heard; this.state = state; this.level = level;
+            this.isKorean = isKorean ?? (() => false);
         }
+
+        string Msg(string ko, string en) { return isKorean() ? ko : en; }
 
         public bool IsRemoteActive { get { return remoteActive; } }
 
@@ -109,17 +113,17 @@ namespace FlashCUA {
                     if (epoch == id && args.Result.Confidence >= .5) heard(args.Result.Text);
                 }));
                 s.RecognizeCompleted += (sender, args) => ui.BeginInvoke(new Action(() => {
-                    if (epoch == id) Off("The microphone stopped. Click the mic to try again.");
+                    if (epoch == id) Off(Msg("마이크 인식이 중단됨. 마이크를 다시 클릭함.", "The microphone stopped. Click the mic to try again."));
                 }));
                 s.RecognizeAsync(RecognizeMode.Multiple);
             } catch (Exception e) {
-                if (epoch == id) Off("Microphone unavailable. " + e.Message + " You can still type.");
+                if (epoch == id) Off(Msg("마이크를 사용할 수 없음: " + e.Message + " (텍스트 입력 가능)", "Microphone unavailable. " + e.Message + " You can still type."));
             }
         }
 
         public void OnRemote(string baseUrl, string model, string lang, string apiKey, Action<string> statusHint) {
             if (string.IsNullOrWhiteSpace(baseUrl)) {
-                Off("Remote STT URL is not configured. Open Settings -> Voice & STT.");
+                Off(Msg("원격 STT URL이 미설정됨 — ⚙ → 음성 / STT에서 설정함.", "Remote STT URL is not configured. Open Settings -> Voice & STT."));
                 return;
             }
             int id = ++epoch;
@@ -134,7 +138,7 @@ namespace FlashCUA {
                 try {
                     pcm = RecordPcm(id, stopper);
                 } catch (Exception ex) {
-                    err = "Microphone error: " + ex.Message;
+                    err = Msg("마이크 오류: ", "Microphone error: ") + ex.Message;
                 } finally {
                     stopper.Dispose();
                 }
@@ -153,7 +157,7 @@ namespace FlashCUA {
                     if (epoch == id) {
                         remoteActive = false;
                         state(false, null);
-                        if (statusHint != null) statusHint("Transcribing…");
+                        if (statusHint != null) statusHint(Msg("음성 변환 중…", "Transcribing…"));
                     }
                 }));
 
@@ -166,7 +170,7 @@ namespace FlashCUA {
                     }));
                 } catch (Exception ex) {
                     ui.BeginInvoke(new Action(() => {
-                        if (epoch == id) Off("STT failed: " + ex.Message);
+                        if (epoch == id) Off(Msg("STT 변환 실패: ", "STT failed: ") + ex.Message);
                     }));
                 }
             });

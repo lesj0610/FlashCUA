@@ -31,6 +31,7 @@ def package():
         "--paths", LIVE, "--paths", ROOT / "ril", "--paths", ROOT / "tools", "--icon", icon,
         "--add-binary", f"{dll};.", "--add-binary", f"{capture};.", "--add-binary", f"{bar};.",
         "--add-data", f"{LIVE / 'prompt.txt'};.",
+        "--add-data", f"{ROOT / 'hermes_plugin' / 'flashcua'};hermes_plugin/flashcua",
         "--hidden-import", "mss.windows", "--hidden-import", "win32timezone",
         LIVE / "windows.py",
     ], check=True, cwd=ROOT)

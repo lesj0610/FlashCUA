@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
@@ -85,6 +87,14 @@ namespace FlashCUA {
         public string stt_model = "cohere-transcribe-2.0";
         public string stt_lang = "ko";
         public string stt_key_dpapi = "";
+    }
+
+    internal sealed class ControlDialogResult {
+        public bool saved;
+        public bool enabled;
+        public string bind;
+        public int port;
+        public bool rotateToken;
     }
 
     internal static class Dpapi {
@@ -562,6 +572,185 @@ namespace FlashCUA {
             dlg.Content = root;
             dlg.ShowDialog();
             return saved;
+        }
+
+        static List<string> EnumerateBindCandidates() {
+            var list = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            list.Add("127.0.0.1 (localhost)");
+            seen.Add("127.0.0.1");
+            try {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces()) {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses) {
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        string ip = ua.Address.ToString();
+                        if (seen.Contains(ip)) continue;
+                        seen.Add(ip);
+                        list.Add(ip + " (" + ni.Name + ")");
+                    }
+                }
+            } catch { }
+            list.Add("0.0.0.0 (all interfaces)");
+            return list;
+        }
+
+        static string ExtractBindIp(string raw) {
+            if (string.IsNullOrWhiteSpace(raw)) return "127.0.0.1";
+            string s = raw.Trim();
+            int sp = s.IndexOf(' ');
+            if (sp > 0) s = s.Substring(0, sp).Trim();
+            return s;
+        }
+
+        public static ControlDialogResult ShowControlDialog(
+            Window owner, bool ko, bool enabled, string bind, int port, string activeUrl, string token, string lastError) {
+            var res = new ControlDialogResult {
+                saved = false,
+                enabled = enabled,
+                bind = string.IsNullOrWhiteSpace(bind) ? "127.0.0.1" : bind,
+                port = port > 0 ? port : 9010,
+                rotateToken = false
+            };
+
+            var dlg = MakeDialog(owner, L10n.T(ko, "에이전트 연동 (제어 API 설정)", "Agent Integration (Control API)"), 470);
+            var root = new StackPanel { Margin = new Thickness(18) };
+
+            root.Children.Add(new TextBlock {
+                Text = L10n.T(ko,
+                    "같은 PC의 헤르메스 에이전트는 127.0.0.1로 자동 연결됨. 다른 PC(LAN·WireGuard·Tailscale·VPN·공인IP)에서 연결할 때만 바인드 IP를 선택하고 Bearer 토큰을 사용함.",
+                    "Same-PC Hermes connects automatically on 127.0.0.1. For remote hosts (LAN, WireGuard, Tailscale, VPN, public IP), pick a bind IP and share the Bearer token."),
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = new SolidColorBrush(Color.FromRgb(168, 176, 192)),
+                FontSize = 12,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+
+            var enableChk = new CheckBox {
+                Content = L10n.T(ko, "제어 API 활성화 (HTTP/JSON + Bearer 토큰)", "Enable Control API (HTTP/JSON + Bearer token)"),
+                IsChecked = enabled,
+                Foreground = Brushes.White,
+                Margin = new Thickness(0, 2, 0, 6)
+            };
+            root.Children.Add(enableChk);
+
+            root.Children.Add(Label(L10n.T(ko, "바인드 IP (목록 선택 또는 직접 입력)", "Bind IP (pick interface or type any IP)")));
+            var bindCombo = new ComboBox {
+                IsEditable = true,
+                Background = Brushes.White,
+                Foreground = Brushes.Black,
+                Padding = new Thickness(6, 5, 6, 5)
+            };
+            var candidates = EnumerateBindCandidates();
+            foreach (string c in candidates) bindCombo.Items.Add(c);
+            bindCombo.Text = res.bind;
+            root.Children.Add(bindCombo);
+
+            root.Children.Add(Label(L10n.T(ko, "포트 (1~65535, 기본 9010)", "Port (1..65535, default 9010)")));
+            var portBox = InputBox(res.port.ToString());
+            root.Children.Add(portBox);
+
+            string displayUrl = !string.IsNullOrWhiteSpace(activeUrl)
+                ? activeUrl
+                : ("http://" + res.bind + ":" + res.port);
+            root.Children.Add(Label(L10n.T(ko, "현재 엔드포인트", "Active endpoint")));
+            var urlView = InputBox(displayUrl);
+            urlView.IsReadOnly = true;
+            root.Children.Add(urlView);
+
+            var copyRow = new StackPanel {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            var copyTokBtn = ActionBtn(L10n.T(ko, "토큰 복사", "Copy token"), false);
+            copyTokBtn.Margin = new Thickness(0, 0, 8, 0);
+            var copyCmdBtn = ActionBtn(L10n.T(ko, "원격 연결 명령 복사", "Copy remote CLI cmd"), false);
+            copyCmdBtn.Margin = new Thickness(0);
+            copyTokBtn.IsEnabled = !string.IsNullOrWhiteSpace(token);
+            copyCmdBtn.IsEnabled = !string.IsNullOrWhiteSpace(token);
+            copyRow.Children.Add(copyTokBtn);
+            copyRow.Children.Add(copyCmdBtn);
+            root.Children.Add(copyRow);
+
+            var rotateChk = new CheckBox {
+                Content = L10n.T(ko, "저장 시 Bearer 토큰 새로 발급 (기존 원격 클라이언트 재연결 필요)", "Rotate Bearer token on save"),
+                Foreground = new SolidColorBrush(Color.FromRgb(210, 214, 224)),
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            root.Children.Add(rotateChk);
+
+            var infoText = new TextBlock {
+                Foreground = string.IsNullOrWhiteSpace(lastError) ? Brushes.LightGreen : Brushes.PeachPuff,
+                FontSize = 12,
+                Margin = new Thickness(0, 8, 0, 0),
+                TextWrapping = TextWrapping.Wrap,
+                Text = lastError ?? "",
+                Visibility = string.IsNullOrWhiteSpace(lastError) ? Visibility.Collapsed : Visibility.Visible
+            };
+            root.Children.Add(infoText);
+
+            copyTokBtn.Click += delegate {
+                try {
+                    Clipboard.SetText(token ?? "");
+                    infoText.Foreground = Brushes.LightGreen;
+                    infoText.Text = L10n.T(ko, "Bearer 토큰이 클립보드에 복사됨.", "Bearer token copied to clipboard.");
+                    infoText.Visibility = Visibility.Visible;
+                } catch { }
+            };
+            copyCmdBtn.Click += delegate {
+                try {
+                    string b = ExtractBindIp(bindCombo.Text);
+                    string p = portBox.Text.Trim();
+                    string host = (b == "0.0.0.0" || b == "::") ? "<THIS_PC_IP>" : b;
+                    string cliUrl = host.Contains(":") ? ("http://[" + host + "]:" + p) : ("http://" + host + ":" + p);
+                    Clipboard.SetText("hermes flashcua connect " + cliUrl + " --token " + (token ?? ""));
+                    infoText.Foreground = Brushes.LightGreen;
+                    infoText.Text = L10n.T(ko, "원격 연결 명령이 클립보드에 복사됨.", "Remote connect command copied to clipboard.");
+                    infoText.Visibility = Visibility.Visible;
+                } catch { }
+            };
+
+            var buttons = new StackPanel {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 14, 0, 0)
+            };
+            var cancelBtn = ActionBtn(L10n.T(ko, "취소", "Cancel"), false);
+            var saveBtn = ActionBtn(L10n.T(ko, "저장 후 적용", "Save & Apply"), true);
+            cancelBtn.IsCancel = true;
+            saveBtn.IsDefault = true;
+
+            saveBtn.Click += delegate {
+                string chosenIp = ExtractBindIp(bindCombo.Text);
+                IPAddress parsedIp;
+                if (!IPAddress.TryParse(chosenIp, out parsedIp)) {
+                    infoText.Foreground = Brushes.PeachPuff;
+                    infoText.Text = L10n.T(ko, "올바른 IP 주소를 입력해야 함 (예: 127.0.0.1, LAN/VPN IP, 0.0.0.0).", "Enter a valid IP address (e.g. 127.0.0.1, LAN/VPN IP, 0.0.0.0).");
+                    infoText.Visibility = Visibility.Visible;
+                    return;
+                }
+                int parsedPort;
+                if (!int.TryParse(portBox.Text.Trim(), out parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+                    infoText.Foreground = Brushes.PeachPuff;
+                    infoText.Text = L10n.T(ko, "포트는 1~65535 사이 숫자여야 함.", "Port must be between 1 and 65535.");
+                    infoText.Visibility = Visibility.Visible;
+                    return;
+                }
+                res.saved = true;
+                res.enabled = enableChk.IsChecked == true;
+                res.bind = parsedIp.ToString();
+                res.port = parsedPort;
+                res.rotateToken = rotateChk.IsChecked == true;
+                dlg.DialogResult = true;
+            };
+            cancelBtn.Click += delegate { dlg.Close(); };
+
+            buttons.Children.Add(cancelBtn);
+            buttons.Children.Add(saveBtn);
+            root.Children.Add(buttons);
+            dlg.Content = root;
+            dlg.ShowDialog();
+            return res;
         }
     }
 }

@@ -377,6 +377,20 @@ def main():
                     import traceback
                     traceback.print_exc()
                     return 1
+        if "--install-hermes-plugin" in sys.argv[1:]:
+            import hermes_install
+            rest = sys.argv[1:]
+            home_arg = None
+            for i, a in enumerate(rest):
+                if a == "--hermes-home" and i + 1 < len(rest):
+                    home_arg = rest[i + 1]
+                elif a.startswith("--hermes-home="):
+                    home_arg = a.split("=", 1)[1]
+            res = hermes_install.install_hermes_plugin(
+                home_arg, require_existing_home="--if-exists" in rest
+            )
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
         if any(a == "--relay" or a.startswith("--relay=") for a in sys.argv[1:]):
             import panel
             return panel.main(sys.argv[1:])
@@ -388,6 +402,19 @@ def main():
             return panel.main(sys.argv[1:])
         return session("app", sys.argv[1:])
     command, *args = sys.argv[1:] or ["app"]
+    if command == "--install-hermes-plugin":
+        import hermes_install
+        home_arg = None
+        for i, a in enumerate(args):
+            if a == "--hermes-home" and i + 1 < len(args):
+                home_arg = args[i + 1]
+            elif a.startswith("--hermes-home="):
+                home_arg = a.split("=", 1)[1]
+        res = hermes_install.install_hermes_plugin(
+            home_arg, require_existing_home="--if-exists" in args
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     if command in ("-h", "--help", "help"):
         print(__doc__)
         return 0

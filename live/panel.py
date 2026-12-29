@@ -15,7 +15,13 @@ import time
 from PIL import Image, ImageDraw
 
 import cli
+import control_api
+import hermes_install
 import win32desk as win
+
+
+class NoRelayError(RuntimeError):
+    """Raised when a remote relay task is submitted before any relay is configured."""
 
 
 def _norm_relay(addr):
@@ -395,7 +401,163 @@ class Client:
         self.initial_relay = _norm_relay(args.relay)
         self.saved_key_loaded = False
         self.pending_reconnect = None
+        self._api_lock = threading.Lock()
+        self.active_external = None
+        self.jobs = {}
+        self.last_screens = []
+        self.last_selected_screen = 1
+        self.control_server = None
         self.apply_saved_connection(override_relay=False)
+
+    def start_control_server(self):
+        control_api.record_installed_executable()
+        cfg = control_api.load_or_create_control_config()
+        if self.control_server is None:
+            self.control_server = control_api.ControlServer(
+                on_status=self._api_status,
+                on_run=self._api_run,
+                on_stop=self._api_stop,
+                on_job=self._api_job,
+            )
+        self.control_server.start(
+            enabled=cfg["enabled"],
+            bind=cfg["bind"],
+            port=cfg["port"],
+            token=cfg["token"],
+        )
+        self.emit_control_info()
+
+    def stop_control_server(self):
+        if self.control_server is not None:
+            self.control_server.stop()
+
+    def emit_control_info(self):
+        info = self.control_server.info() if self.control_server is not None else {
+            "enabled": False, "running": False, "bind": control_api.DEFAULT_BIND,
+            "port": control_api.DEFAULT_PORT, "url": "", "token": "", "error": "",
+        }
+        installed, target = hermes_install.is_hermes_plugin_installed()
+        self.emit(
+            "control_info",
+            enabled=info["enabled"],
+            running=info["running"],
+            bind=info["bind"],
+            port=info["port"],
+            url=info["url"],
+            token=info["token"],
+            error=info["error"],
+            hermes_installed=installed,
+            hermes_target=str(target),
+        )
+
+    def _is_busy(self):
+        return (
+            self.active_external is not None
+            or (self.run is not None and self.run.active.is_set())
+            or bool(self.queued)
+            or self.loading
+        )
+
+    def _finish_external(self, status, text, ok, *, serial=None, action_required=None):
+        with self._api_lock:
+            holder = self.active_external
+            if holder is None:
+                return
+            if serial is not None and holder["serial"] != serial:
+                return
+            self.active_external = None
+            elapsed = round(max(0.0, time.monotonic() - holder["started"]), 2)
+            payload = {
+                "ok": bool(ok),
+                "job_id": holder["job_id"],
+                "status": status,
+                "text": text,
+                "elapsed_s": elapsed,
+            }
+            if self.report:
+                payload["report_path"] = str(self.report)
+            if action_required:
+                payload["action_required"] = action_required
+            holder["payload"] = payload
+            holder["done"].set()
+
+    def _api_status(self):
+        with self._api_lock:
+            busy = self._is_busy()
+            screens = list(self.last_screens)
+            selected = self.last_selected_screen
+            relay = self.args.relay or ""
+            local_mode = bool(self.local or self.loading)
+        return {
+            "busy": busy,
+            "relay": relay,
+            "local_mode": local_mode,
+            "screens": screens,
+            "selected_screen": selected,
+            "pid": os.getpid(),
+        }
+
+    def _api_run(self, body):
+        timeout = 300.0
+        if body.get("timeout") is not None:
+            try:
+                timeout = max(15.0, min(3600.0, float(body["timeout"])))
+            except (TypeError, ValueError):
+                timeout = 300.0
+        # Optional short long-poll window (default: full wait for backward compat; plugin uses 25s chunks).
+        wait_s = None
+        if body.get("wait_s") is not None:
+            try:
+                wait_s = max(0.0, min(30.0, float(body["wait_s"])))
+            except (TypeError, ValueError):
+                wait_s = 25.0
+        job_id = f"job-{time.time_ns()}"
+        holder = {
+            "job_id": job_id,
+            "accepted": threading.Event(),
+            "done": threading.Event(),
+            "code": 500,
+            "payload": {"ok": False, "job_id": job_id, "status": "error", "text": "Control request not processed"},
+            "serial": 0,
+            "started": time.monotonic(),
+            "deadline": time.monotonic() + timeout,
+        }
+        self.events.put(("api_run", (body, holder, timeout)))
+        if not holder["accepted"].wait(timeout=5.0):
+            return 503, {"ok": False, "status": "error", "error": "FlashCUA UI loop did not respond"}
+        if holder["code"] != 200:
+            return holder["code"], holder["payload"]
+        if wait_s is not None:
+            if holder["done"].wait(timeout=wait_s):
+                return 200, holder["payload"]
+            elapsed = round(max(0.0, time.monotonic() - holder["started"]), 2)
+            return 202, {"ok": True, "job_id": job_id, "status": "running", "elapsed_s": elapsed}
+        if not holder["done"].wait(timeout=timeout + 10.0):
+            self.events.put(("api_stop", {"serial": holder["serial"]}))
+            self._finish_external("timeout", f"Task timed out after {timeout:.0f}s", False, serial=holder["serial"])
+            return 504, holder["payload"]
+        return 200, holder["payload"]
+
+    def _api_job(self, job_id, wait_s=0.0):
+        with self._api_lock:
+            holder = self.jobs.get(job_id)
+        if holder is None:
+            return 404, {"ok": False, "error": f"Unknown job_id: {job_id}"}
+        if not holder["done"].is_set() and wait_s > 0:
+            remaining = max(0.0, holder["deadline"] - time.monotonic())
+            holder["done"].wait(timeout=min(wait_s, remaining + 1.0))
+        if holder["done"].is_set():
+            return 200, holder["payload"]
+        if time.monotonic() > holder["deadline"] + 5.0:
+            self.events.put(("api_stop", {"serial": holder["serial"]}))
+            self._finish_external("timeout", "Task timed out", False, serial=holder["serial"])
+            return 504, holder["payload"]
+        elapsed = round(max(0.0, time.monotonic() - holder["started"]), 2)
+        return 202, {"ok": True, "job_id": job_id, "status": "running", "elapsed_s": elapsed}
+
+    def _api_stop(self):
+        self.events.put(("api_stop", {}))
+        return {"status": "stopping"}
 
     def apply_saved_connection(self, override_relay=False, explicit_relay=None):
         saved = load_saved_connection()
@@ -436,8 +598,11 @@ class Client:
         selected = self.args.display or next((i for i, m in enumerate(screens, 1) if m.get("is_primary")), 1)
         if not 1 <= selected <= len(screens):
             selected = 1
-        self.emit("screens", screens=[f"Screen {i}  ·  {m['width']} × {m['height']}"
-                                      for i, m in enumerate(screens, 1)], selected=selected)
+        labels = [f"Screen {i}  ·  {m['width']} × {m['height']}" for i, m in enumerate(screens, 1)]
+        with self._api_lock:
+            self.last_screens = labels
+            self.last_selected_screen = selected
+        self.emit("screens", screens=labels, selected=selected)
 
     def arm(self):
         if self.scope:
@@ -514,7 +679,7 @@ class Client:
         if not self.local:
             self.apply_saved_connection(override_relay=False)
             if not args.relay:
-                raise RuntimeError("No relay server configured. Open Settings (⚙) -> Connection.")
+                raise NoRelayError("No relay server configured. Open Settings (⚙) -> Connection.")
             if load_matching_run_key(args.relay):
                 self.saved_key_loaded = True
         relay = self.local or cli.endpoint(args)
@@ -562,6 +727,7 @@ class Client:
         elif kind == "failure":
             self.failure = data
             self.finish()
+            self._finish_external("error", str(data), False)
             self.emit("failure", text=data)
         elif kind == "draw":
             run, marked = data
@@ -573,8 +739,9 @@ class Client:
                 return
             self.disarm()
             failed = status == "fail"
-            message = text or ("Could not do it" if failed else "Done")
-            self.emit("error" if failed else "result", text=cli.display_result(message), serial=serial)
+            message = cli.display_result(text or ("Could not do it" if failed else "Done"))
+            self._finish_external("error" if failed else "done", message, not failed, serial=serial)
+            self.emit("error" if failed else "result", text=message, serial=serial)
             self.emit("report")
         elif kind == "closed":
             run, result = data
@@ -591,19 +758,95 @@ class Client:
                 if not self.queued:
                     self.disarm()
                     if result["status"] == "interrupted":
+                        self._finish_external("interrupted", "Interrupted", False)
                         self.emit("stopped", serial=self.serial)
                     else:
-                        self.emit("error", text=result.get("text") or result["status"], serial=self.serial)
+                        err_text = result.get("text") or result["status"]
+                        self._finish_external("error", err_text, False)
+                        self.emit("error", text=err_text, serial=self.serial)
             self.submit()
         elif kind == "escape" and data is self.cancelled:
             self.finish()
+            self._finish_external("interrupted", "Stopped by user (Esc)", False)
             self.emit("stopped", serial=self.serial)
         elif kind == "say":
             self.say(data)
+        elif kind == "api_run":
+            body, holder, timeout = data
+            with self._api_lock:
+                if self.failure:
+                    holder["code"] = 503
+                    holder["payload"] = {"ok": False, "status": "error", "error": self.failure}
+                    holder["accepted"].set()
+                    return
+                if self._is_busy():
+                    holder["code"] = 409
+                    holder["payload"] = {"ok": False, "status": "busy", "error": "FlashCUA is already running a task"}
+                    holder["accepted"].set()
+                    return
+                self.serial += 1
+                holder["serial"] = self.serial
+                self.active_external = holder
+                self.jobs[holder["job_id"]] = holder
+                if len(self.jobs) > 32:
+                    oldest = next(iter(self.jobs))
+                    if self.jobs[oldest] is not self.active_external:
+                        del self.jobs[oldest]
+                holder["code"] = 200
+                holder["accepted"].set()
+            task = str(body.get("task") or "").strip()
+            display = body.get("display")
+            auto_screen = display is None
+            screen_num = int(display) if display is not None else self.last_selected_screen
+            self.emit("external_task", text=task, serial=self.serial)
+            self.say({
+                "text": task,
+                "serial": self.serial,
+                "screen": screen_num,
+                "auto_screen": auto_screen,
+                "target_hwnd": 0,
+                "save": False,
+                "timeout": timeout,
+                "action_delay_ms": body.get("action_delay_ms", 0),
+                "typing_ms": body.get("typing_ms", self.args.typing_ms),
+            })
+        elif kind == "api_stop":
+            req_serial = data.get("serial") if isinstance(data, dict) else None
+            if req_serial is None or req_serial == self.serial:
+                self.finish(interrupted=True)
+                self._finish_external("interrupted", "Stopped via control API", False)
+                self.emit("stopped", serial=self.serial)
         elif kind in ("stop", "pause"):
             self.serial = data["serial"]
             self.finish(interrupted=kind == "stop")
+            self._finish_external("interrupted", "Paused by user" if kind == "pause" else "Stopped by user", False)
             self.emit("stopped", serial=self.serial)
+        elif kind == "control_config":
+            cfg = control_api.load_or_create_control_config(
+                rotate_token=bool(data.get("rotate_token", False))
+            )
+            saved = control_api.save_control_config(
+                enabled=bool(data.get("enabled", cfg["enabled"])),
+                bind=str(data.get("bind", cfg["bind"])),
+                port=int(data.get("port", cfg["port"])),
+                token=cfg["token"],
+            )
+            if self.control_server is None:
+                self.start_control_server()
+            else:
+                self.control_server.start(
+                    enabled=saved["enabled"],
+                    bind=saved["bind"],
+                    port=saved["port"],
+                    token=saved["token"],
+                )
+                self.emit_control_info()
+        elif kind == "install_hermes_plugin":
+            res = hermes_install.install_hermes_plugin(
+                data.get("hermes_home") if isinstance(data, dict) else None
+            )
+            self.emit("hermes_install_result", **res)
+            self.emit_control_info()
         elif kind == "screens":
             self.screens()
         elif kind == "reconnect":
@@ -671,6 +914,7 @@ def main(argv, launch=None):
                         client.hwnd, client.pid = data["hwnd"], ui.pid
                         client.screens()
                         client.emit_init()
+                        client.start_control_server()
                         if launch:
                             emit("loading", text="Loading Qwen4…")
                             servers = threading.Thread(target=launch, args=(events, closing, client.hwnd), name="local services")
@@ -679,12 +923,19 @@ def main(argv, launch=None):
                             events.put(("ready", None))
                     else:
                         client.event(kind, data)
+                except NoRelayError as error:
+                    client.finish()
+                    client._finish_external("error", str(error), False, action_required="configure_relay")
+                    emit("error", text=str(error), code="no_relay")
                 except (OSError, RuntimeError, ValueError, SystemExit) as error:
                     client.finish()
+                    client._finish_external("error", str(error), False)
                     emit("error", text=str(error))
         except BrokenPipeError:
             pass
         finally:
+            client.stop_control_server()
+            client._finish_external("interrupted", "FlashCUA closed", False)
             client.finish(interrupted=False)
             closing.set()
             if client.worker:
