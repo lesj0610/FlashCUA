@@ -1,12 +1,15 @@
 """Windows Live. The WPF bar and the client exchange JSON on two private pipes."""
 import argparse
+import base64
 import contextlib
 import ctypes as C
+from ctypes import wintypes as W
 import json
 import os
 from pathlib import Path
 import queue
 import subprocess
+import sys
 import threading
 import time
 
@@ -14,6 +17,97 @@ from PIL import Image, ImageDraw
 
 import cli
 import win32desk as win
+
+
+class _DataBlob(C.Structure):
+    _fields_ = [("cbData", W.DWORD), ("pbData", C.POINTER(C.c_byte))]
+
+
+def connection_config_path():
+    appdata = os.getenv("APPDATA")
+    if appdata:
+        return Path(appdata) / "FlashCUA" / "connection.json"
+    return Path.home() / ".config" / "flashcua" / "connection.json"
+
+
+def dpapi_unprotect(b64_text):
+    """Decrypt a base64 Windows DPAPI CurrentUser blob created by LivePanel.exe."""
+    if not b64_text or sys.platform != "win32":
+        return ""
+    try:
+        raw = base64.b64decode(b64_text.strip())
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    crypt32 = C.WinDLL("crypt32", use_last_error=True)
+    kernel32 = C.WinDLL("kernel32", use_last_error=True)
+    crypt32.CryptUnprotectData.argtypes = [
+        C.POINTER(_DataBlob), C.c_void_p, C.c_void_p,
+        C.c_void_p, C.c_void_p, W.DWORD, C.POINTER(_DataBlob),
+    ]
+    crypt32.CryptUnprotectData.restype = W.BOOL
+    kernel32.LocalFree.argtypes = [C.c_void_p]
+    kernel32.LocalFree.restype = C.c_void_p
+    buf = (C.c_byte * len(raw)).from_buffer_copy(raw)
+    in_blob = _DataBlob(len(raw), buf)
+    out_blob = _DataBlob()
+    if not crypt32.CryptUnprotectData(C.byref(in_blob), None, None, None, None, 0x01, C.byref(out_blob)):
+        return ""
+    try:
+        return C.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8", errors="strict")
+    except Exception:
+        return ""
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
+
+
+def load_saved_connection():
+    """Load saved relay address and DPAPI-decrypted LIVE_KEY from %APPDATA%\\FlashCUA\\connection.json."""
+    path = connection_config_path()
+    try:
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        relay = str(data.get("relay") or "").strip()
+        key = dpapi_unprotect(str(data.get("key_dpapi") or ""))
+        return {"relay": relay, "key": key}
+    except Exception:
+        return {}
+
+
+def resolve_monitor_for_hwnd(target_hwnd, screens=None):
+    """Return 1-based monitor index owning target_hwnd's center (or cursor fallback)."""
+    screens = win.monitors() if screens is None else screens
+    if not screens:
+        return 1
+    cx = cy = None
+    if target_hwnd and sys.platform == "win32":
+        try:
+            get_window_rect = win.api("GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+            rect = W.RECT()
+            if get_window_rect(W.HWND(int(target_hwnd)), C.byref(rect)):
+                w, h = rect.right - rect.left, rect.bottom - rect.top
+                if w > 0 and h > 0:
+                    cx = (rect.left + rect.right) // 2
+                    cy = (rect.top + rect.bottom) // 2
+        except Exception:
+            pass
+    if cx is None and sys.platform == "win32":
+        try:
+            pt = W.POINT()
+            if win.cursor_pos(C.byref(pt)):
+                cx, cy = pt.x, pt.y
+        except Exception:
+            pass
+    if cx is not None and cy is not None:
+        for i, m in enumerate(screens, 1):
+            if m["left"] <= cx < m["left"] + m["width"] and m["top"] <= cy < m["top"] + m["height"]:
+                return i
+    return next((i for i, m in enumerate(screens, 1) if m.get("is_primary")), 1)
 
 
 def logo_image(size):
@@ -31,6 +125,11 @@ class DesktopHands(win.Hands):
     panel_pid = None
     pass_click = False
     user_at = give_back = None
+    action_delay_ms = 0
+
+    def __init__(self, desk, cmd="ctrl", typing_ms=1.0, *, draw=None, action_delay_ms=0):
+        self.action_delay_ms = max(0, min(2000, int(action_delay_ms or 0)))
+        super().__init__(desk, cmd, typing_ms, draw=draw)
 
     def owns(self, hwnd):
         pid = win.W.DWORD()
@@ -117,6 +216,8 @@ class DesktopHands(win.Hands):
                 self.give_back = time.perf_counter() + .060
         else:
             super().perform(step)
+        if self.action_delay_ms > 0 and step[0] == "event" and step[1] != "noop":
+            self._gap(self.action_delay_ms)
 
 
 class Conversation(cli.Run):
@@ -254,6 +355,33 @@ class Client:
         self.serial = 0
         self.cancelled = None
         self.failure = None
+        self.external_key = bool(os.environ.get("LIVE_KEY"))
+        self.saved_key_loaded = False
+        self.apply_saved_connection(override_relay=False)
+
+    def apply_saved_connection(self, override_relay=False):
+        saved = load_saved_connection()
+        if (override_relay or not self.args.relay) and saved.get("relay"):
+            self.args.relay = saved["relay"]
+        elif override_relay and not saved.get("relay"):
+            self.args.relay = None
+        if override_relay or not self.external_key:
+            if saved.get("key"):
+                os.environ["LIVE_KEY"] = saved["key"]
+                self.saved_key_loaded = True
+            elif self.saved_key_loaded:
+                os.environ.pop("LIVE_KEY", None)
+                self.saved_key_loaded = False
+
+    def emit_init(self):
+        launcher = sys.executable if getattr(sys, "frozen", False) else ""
+        self.emit(
+            "init",
+            relay=self.args.relay or "",
+            has_key=bool(os.environ.get("LIVE_KEY")),
+            launcher=launcher,
+            local_mode=bool(self.loading),
+        )
 
     def screens(self):
         screens = win.monitors()
@@ -311,10 +439,22 @@ class Client:
         args = self.args
         recording = "changed" if data["save"] else "none"
         display = int(data["screen"])
+        if data.get("auto_screen"):
+            resolved = resolve_monitor_for_hwnd(data.get("target_hwnd", 0))
+            if resolved != display:
+                display = resolved
+                self.emit("screen_selected", selected=display)
+        action_delay_ms = max(0, min(2000, int(data.get("action_delay_ms", 0) or 0)))
+        typing_ms = max(0.5, min(200.0, float(data.get("typing_ms", args.typing_ms) or args.typing_ms)))
+        timeout = max(15.0, min(3600.0, float(data.get("timeout", args.timeout) or args.timeout)))
+        args.typing_ms, args.timeout = typing_ms, timeout
+
         if self.run and (args.frames != recording or args.display != display or self.run.over.is_set()):
             self.run.finish("interrupted")
             self.run = None
         if self.run:
+            self.run.hands.typing = typing_ms / 1e3
+            self.run.hands.action_delay_ms = action_delay_ms
             if self.run.say(text, self.serial):
                 self.queued.clear()
                 self.emit("working", text=text, serial=self.serial)
@@ -323,14 +463,17 @@ class Client:
         # its input worker with a new one, or replay the cancelled instruction.
         if self.worker:
             return
-        relay = self.local or cli.endpoint(args)
         if not self.local:
+            self.apply_saved_connection(override_relay=False)
+            if not args.relay:
+                raise RuntimeError("No relay server configured. Open Settings (⚙) -> Connection.")
             cli.load_key()
+        relay = self.local or cli.endpoint(args)
         args.frames, args.display = recording, display
         options = {"dump": False, "machine": args.machine}
         desk = cli.capture(args)
         desk.panel = self.hwnd
-        hands = DesktopHands(desk, cmd=args.cmd, typing_ms=args.typing_ms)
+        hands = DesktopHands(desk, cmd=args.cmd, typing_ms=args.typing_ms, action_delay_ms=action_delay_ms)
         hands.panel, hands.panel_pid = self.hwnd, self.pid
         out = Path(os.getenv("LIVE_RUN", cli.HERE / ".run")) / f"client-{time.time_ns()}"
         try:
@@ -363,7 +506,7 @@ class Client:
         elif kind == "ready":
             self.loading = False
             self.local = data
-            if not self.local:
+            if not self.local and self.args.relay:
                 cli.endpoint(self.args)
             self.emit("ready")
             self.submit()
@@ -409,6 +552,12 @@ class Client:
             self.emit("stopped", serial=self.serial)
         elif kind == "screens":
             self.screens()
+        elif kind == "reconnect":
+            self.finish()
+            self.apply_saved_connection(override_relay=True)
+            if isinstance(data, dict) and data.get("relay"):
+                self.args.relay = str(data["relay"]).strip()
+            self.emit_init()
         elif kind == "report":
             if self.run and self.run.last and not self.run.active.is_set() and not self.run.over.is_set():
                 # Snapshot a completed request without ending the conversation.
@@ -463,6 +612,7 @@ def main(argv, launch=None):
                     if kind == "open":
                         client.hwnd, client.pid = data["hwnd"], ui.pid
                         client.screens()
+                        client.emit_init()
                         if launch:
                             emit("loading", text="Loading Qwen4…")
                             servers = threading.Thread(target=launch, args=(events, closing, client.hwnd), name="local services")
