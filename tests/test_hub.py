@@ -986,3 +986,88 @@ def test_hub_r3_regressions_reserved_expiry_unreleased_retry_and_server_release(
         c2.close()
     finally:
         srv_b.stop()
+
+    # Part C: Cancelled run + replacement run + release_ack(ok=False) MUST NEVER call on_release_relay;
+    # connected device explicit ok=False MUST return 409 without calling on_release_relay;
+    # target.has_session=True clears stale disconnected records without calling on_release_relay.
+    callback_calls = []
+    epoch_state = {"val": 1}
+
+    def _epoch_close(expected_epoch=None):
+        callback_calls.append(expected_epoch)
+        return expected_epoch is None or expected_epoch == epoch_state["val"]
+
+    srv_c = hub.HubServer(
+        agent_bind="127.0.0.1",
+        agent_port=0,
+        live_key=key,
+        api_port=0,
+        api_token="tok",
+        discovery_path=tmp_path / "control_c.json",
+        on_release_relay=_epoch_close,
+        get_relay_epoch=lambda: epoch_state["val"],
+    )
+    srv_c.start()
+    try:
+        c1 = _connect_raw(srv_c.agent_port, "d1", "PC1", has_session=True)
+        c2 = _connect_raw(srv_c.agent_port, "d2", "PC2", has_session=False)
+        assert _wait_until(lambda: len(srv_c.devices_snapshot()) == 2, timeout=3.0)
+
+        # 1. Explicit release_ack(ok=False) from connected PC1 returns 409 WITHOUT calling on_release_relay.
+        box_ref = {}
+        t_ref = threading.Thread(target=lambda: box_ref.setdefault("r", srv_c._api_run({"task": "t", "device": "PC2", "timeout": 15})), daemon=True)
+        t_ref.start()
+        rel_ref = c1.recv(timeout=2.0)
+        assert rel_ref["type"] == "release_session"
+        c1.send({"type": "release_ack", "req_id": rel_ref["req_id"], "ok": False})
+        t_ref.join(timeout=3.0)
+        assert box_ref["r"][0] == 409
+        assert callback_calls == []
+
+        # 2. Cancelled PC2 run + replacement PC1 run + late release_ack(ok=False) MUST NOT call on_release_relay!
+        box_first = {}
+        t_first = threading.Thread(target=lambda: box_first.setdefault("r", srv_c._api_run({"task": "first", "device": "PC2", "timeout": 15})), daemon=True)
+        t_first.start()
+        rel_first = c1.recv(timeout=2.0)
+        assert rel_first["type"] == "release_session"
+        stop_c, stop_p = srv_c._api_stop(device="PC2")
+        assert stop_c == 200 and stop_p["status"] == "stopped"
+
+        # Start replacement run on PC1 (simulating epoch=2).
+        epoch_state["val"] = 2
+        box_sec = {}
+        t_sec = threading.Thread(target=lambda: box_sec.setdefault("r", srv_c._api_run({"task": "second", "device": "PC1", "timeout": 15, "wait_s": 0.1})), daemon=True)
+        t_sec.start()
+        m_sec = c1.recv(timeout=2.0)
+        assert m_sec["type"] == "run"
+        c1.send({"type": "run_ack", "req_id": m_sec["req_id"], "job_id": m_sec["job_id"], "code": 200, "payload": {"ok": True}})
+        t_sec.join(timeout=3.0)
+        assert box_sec["r"][0] == 202
+
+        # Now PC1 replies ok=False to the earlier cancelled release_session -> MUST NOT touch replacement session!
+        c1.send({"type": "release_ack", "req_id": rel_first["req_id"], "ok": False})
+        t_first.join(timeout=3.0)
+        assert box_first["r"][0] == 200 and box_first["r"][1]["status"] == "interrupted"
+        assert callback_calls == []
+
+        c1.send({"type": "job_done", "job_id": m_sec["job_id"], "payload": {"ok": True, "status": "done", "text": "ok"}})
+        assert _wait_until(lambda: not srv_c._api_status()["busy"], timeout=2.0)
+
+        # 3. Stale disconnected PC1 + target PC2 already having has_session=True clears stale record without closing PC2!
+        c2.send({"type": "status_update", "has_session": True})
+        assert _wait_until(lambda: any(d["device_id"] == "d2" and d["has_session"] for d in srv_c.devices_snapshot()), timeout=2.0)
+        c1.close()
+        assert _wait_until(lambda: len(srv_c.devices_snapshot()) == 1, timeout=3.0)
+        box_own = {}
+        t_own = threading.Thread(target=lambda: box_own.setdefault("r", srv_c._api_run({"task": "own", "device": "PC2", "timeout": 15})), daemon=True)
+        t_own.start()
+        m_own = c2.recv(timeout=2.0)
+        assert m_own["type"] == "run"
+        c2.send({"type": "run_ack", "req_id": m_own["req_id"], "job_id": m_own["job_id"], "code": 200, "payload": {"ok": True}})
+        c2.send({"type": "job_done", "job_id": m_own["job_id"], "payload": {"ok": True, "status": "done", "text": "kept"}})
+        t_own.join(timeout=3.0)
+        assert box_own["r"][0] == 200 and box_own["r"][1]["text"] == "kept"
+        assert callback_calls == []
+        c2.close()
+    finally:
+        srv_c.stop()

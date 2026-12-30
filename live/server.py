@@ -97,15 +97,23 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
         sys.exit(f"cannot listen on port {os.environ.get('LIVE_PORT', '9000')}")
 
     relay_lock = threading.Lock()
-    active_relay = {"session": None, "closed_ev": None}
+    active_relay = {"session": None, "epoch": 0, "closed_ev": None, "closed_ok": False}
     main_loop = asyncio.get_running_loop()
 
-    def _close_active_relay() -> bool:
+    def _get_relay_epoch() -> int | None:
+        with relay_lock:
+            return active_relay["epoch"] if active_relay["session"] is not None else None
+
+    def _close_active_relay(expected_epoch: int | None = None) -> bool:
         with relay_lock:
             sess = active_relay["session"]
             ev = active_relay["closed_ev"]
+            cur_epoch = active_relay["epoch"]
         if sess is None:
             return True
+        if expected_epoch is not None and cur_epoch != expected_epoch:
+            # A newer replacement session is now active; never terminate it.
+            return False
 
         def _wake():
             sess.closed = True
@@ -115,7 +123,10 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
             main_loop.call_soon_threadsafe(_wake)
         except RuntimeError:
             return False
-        return bool(ev is None or ev.wait(timeout=2.0))
+        if ev is not None and not ev.wait(timeout=2.0):
+            return False
+        with relay_lock:
+            return bool(active_relay["session"] is not sess and active_relay["closed_ok"])
 
     hub_srv = None
     raw_hub_port = os.environ.get("LIVE_HUB_PORT", "").strip()
@@ -144,6 +155,7 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                     live_key=live_key,
                     api_port=hub_api_port,
                     on_release_relay=_close_active_relay,
+                    get_relay_epoch=_get_relay_epoch,
                 )
                 hub_srv.start()
                 print(
@@ -250,7 +262,10 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                 sess_closed = threading.Event()
                 with relay_lock:
                     active_relay["session"] = s
+                    active_relay["epoch"] = k
                     active_relay["closed_ev"] = sess_closed
+                    active_relay["closed_ok"] = False
+                link_closed_ok = False
                 try:
                     try:
                         ears = await hear(run, s)
@@ -290,12 +305,17 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                     tmp.replace(log)
                     print(f"session {k} over: {len(s.log)} entries", flush=True)
                     await asyncio.sleep(0.5)
-                    link.close()
                 finally:
+                    try:
+                        link.close()
+                        link_closed_ok = True
+                    except Exception:
+                        link_closed_ok = False
                     with relay_lock:
                         if active_relay["session"] is s:
                             active_relay["session"] = None
                             active_relay["closed_ev"] = None
+                            active_relay["closed_ok"] = link_closed_ok
                     sess_closed.set()
     finally:
         _stop_hub()

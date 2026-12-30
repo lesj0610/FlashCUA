@@ -380,7 +380,8 @@ class HubServer:
         heartbeat_timeout: float = HEARTBEAT_TIMEOUT_S,
         handshake_timeout: float = HANDSHAKE_TIMEOUT_S,
         run_ack_timeout: float = RUN_ACK_TIMEOUT_S,
-        on_release_relay: Callable[[], bool] | None = None,
+        on_release_relay: Callable[..., bool] | None = None,
+        get_relay_epoch: Callable[[], int | None] | None = None,
     ):
         if not live_key or not str(live_key).strip():
             raise ValueError("HubServer requires a non-empty live_key")
@@ -396,6 +397,7 @@ class HubServer:
         self._handshake_timeout = max(0.5, float(handshake_timeout))
         self._run_ack_timeout = max(0.5, float(run_ack_timeout))
         self._on_release_relay = on_release_relay
+        self._get_relay_epoch = get_relay_epoch
 
         self._lock = threading.Lock()
         self._devices: dict[str, _ConnectedDevice] = {}
@@ -685,12 +687,17 @@ class HubServer:
                     pass
 
     def _fail_device_pending(self, dev: _ConnectedDevice, reason: str) -> None:
+        now = time.monotonic()
         with self._lock:
             reqs = list(dev.pending_reqs.values())
             dev.pending_reqs.clear()
             active_jid = dev.active_job_id
             dev.active_job_id = None
             dev.busy = False
+            for r in reqs:
+                if r["response"] is None:
+                    r["response"] = {"code": 503, "payload": {"ok": False, "status": "error", "error": reason}}
+                r["event"].set()
             owned_jobs = [
                 j for j in self._jobs.values()
                 if j.get("device_ref") is dev and not j["done"].is_set()
@@ -699,22 +706,20 @@ class HubServer:
                 j_active = self._jobs[active_jid]
                 if j_active not in owned_jobs and not j_active["done"].is_set():
                     owned_jobs.append(j_active)
-        for r in reqs:
-            r["response"] = {"code": 503, "payload": {"ok": False, "status": "error", "error": reason}}
-            r["event"].set()
-        for job in owned_jobs:
-            elapsed = round(max(0.0, time.monotonic() - job["started"]), 2)
-            job["payload"] = {
-                "ok": False,
-                "job_id": job["job_id"],
-                "status": "error",
-                "error": reason,
-                "text": reason,
-                "device": dev.name,
-                "device_id": dev.device_id,
-                "elapsed_s": elapsed,
-            }
-            job["done"].set()
+            for job in owned_jobs:
+                if not job["done"].is_set():
+                    elapsed = round(max(0.0, now - job["started"]), 2)
+                    job["payload"] = {
+                        "ok": False,
+                        "job_id": job["job_id"],
+                        "status": "error",
+                        "error": reason,
+                        "text": reason,
+                        "device": dev.name,
+                        "device_id": dev.device_id,
+                        "elapsed_s": elapsed,
+                    }
+                    job["done"].set()
 
     def _apply_status_fields_locked(self, dev: _ConnectedDevice, msg: dict[str, Any]) -> None:
         if "name" in msg:
@@ -977,6 +982,22 @@ class HubServer:
         with self._lock:
             self._rollback_reservation_locked(target, job_id, remove_job=remove_job)
 
+    def _call_release_relay(self, expected_epoch: int | None) -> bool:
+        fn = self._on_release_relay
+        if fn is None:
+            return False
+        try:
+            if expected_epoch is not None and self._get_relay_epoch is not None:
+                return bool(fn(expected_epoch))
+            return bool(fn())
+        except TypeError:
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+        except Exception:
+            return False
+
     def _api_run(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         try:
             clean = control_api.validate_run_payload(body)
@@ -991,6 +1012,7 @@ class HubServer:
 
         others_to_release: list[_ConnectedDevice] = []
         stale_unreleased: list[str] = []
+        target_has_session = False
         with self._lock:
             target, err = self._resolve_device_locked(selector)
             if err is not None:
@@ -1017,10 +1039,16 @@ class HubServer:
                     }
                 if other.has_session:
                     others_to_release.append(other)
+            target_has_session = bool(target.has_session)
             stale_unreleased = [
                 did for did in self._unreleased_relay_devices
                 if did != target.device_id and did not in self._devices
             ]
+            # If target already owns an active relay session, stale disconnected records are superseded.
+            if target_has_session and stale_unreleased:
+                for did in stale_unreleased:
+                    self._unreleased_relay_devices.discard(did)
+                stale_unreleased = []
 
             # Atomically reserve target BEFORE releasing other idle sessions so no concurrent
             # /v1/run can race into the relay slot during session switch.
@@ -1053,13 +1081,13 @@ class HubServer:
                         if len(self._jobs) <= MAX_JOBS:
                             break
 
+        initial_epoch = self._get_relay_epoch() if self._get_relay_epoch is not None else None
+
         if stale_unreleased:
-            server_cleared = False
-            if self._on_release_relay is not None:
-                try:
-                    server_cleared = bool(self._on_release_relay())
-                except Exception:
-                    server_cleared = False
+            with self._lock:
+                if job["cancelled"] or job["done"].is_set() or target.active_job_id != job_id:
+                    return 200, job["payload"]
+            server_cleared = self._call_release_relay(initial_epoch)
             if server_cleared:
                 with self._lock:
                     for did in stale_unreleased:
@@ -1081,16 +1109,32 @@ class HubServer:
                     return 200, job["payload"]
             rel_ack = self._send_and_wait(other, {"type": "release_session"}, timeout=RELEASE_ACK_TIMEOUT_S)
             released_ok = isinstance(rel_ack, dict) and rel_ack.get("ok") is True
-            if not released_ok and self._on_release_relay is not None:
-                try:
-                    released_ok = bool(self._on_release_relay())
-                except Exception:
-                    released_ok = False
+            explicitly_refused = isinstance(rel_ack, dict) and rel_ack.get("ok") is False
+
+            with self._lock:
+                if released_ok:
+                    self._unreleased_relay_devices.discard(other.device_id)
+                    if self._devices.get(other.device_id) is other and not other.busy:
+                        other.has_session = False
+                if self._devices.get(target.device_id) is not target:
+                    self._rollback_reservation_locked(target, job_id, remove_job=True)
+                    return 503, {"ok": False, "status": "error", "error": f"Device '{target.name}' disconnected"}
+                if job["cancelled"] or job["done"].is_set() or target.active_job_id != job_id:
+                    return 200, job["payload"]
+                other_still_connected = self._devices.get(other.device_id) is other
+                another_busy = any(d.busy for d in self._devices.values() if d is not target)
+
+            # Never force-close a relay session if this job was cancelled, if the other device
+            # explicitly refused (e.g. busy), or if the other device is still connected;
+            # server-side relay teardown is strictly for disconnected/unresponsive peers.
+            if not released_ok and not explicitly_refused and not other_still_connected and not another_busy:
+                released_ok = self._call_release_relay(initial_epoch)
+
             if not released_ok:
                 with self._lock:
                     if self._devices.get(other.device_id) is not other:
                         self._unreleased_relay_devices.add(other.device_id)
-                    if job["cancelled"] or job["done"].is_set():
+                    if job["cancelled"] or job["done"].is_set() or target.active_job_id != job_id:
                         return 200, job["payload"]
                     self._rollback_reservation_locked(target, job_id, remove_job=True)
                 return 409, {
