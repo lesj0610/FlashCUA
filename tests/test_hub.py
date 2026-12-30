@@ -1126,9 +1126,28 @@ def test_hub_r3_regressions_reserved_expiry_unreleased_retry_and_server_release(
         assert box_d1["r"][0] == 409
         assert rec_state["closed_epochs"] == []
 
-        # 2. Failed link.close() (closed_ok=False) on epoch 1 -> retry MUST still return 409!
+        # 2. Failed link.close() (closed_ok=False) on epoch 1 clears active session (epoch->0);
+        #    retry MUST still query epoch 1's failed record and return 409 (not ok on epoch 0)!
+        with srv_d._lock:
+            srv_d._unreleased_relay_devices.clear()
+        c1_retry = _connect_raw(srv_d.agent_port, "d3", "PC3", has_session=True)
+        assert _wait_until(lambda: len(srv_d.devices_snapshot()) == 2, timeout=3.0)
+        rec_state["epoch"] = 1
+        rec_state["records"][1] = {"closed_ev": threading.Event(), "closed_ok": False}
+        box_fail = {}
+        t_fail = threading.Thread(target=lambda: box_fail.setdefault("r", srv_d._api_run({"task": "f1", "device": "PC2", "timeout": 15})), daemon=True)
+        t_fail.start()
+        rel_f = c1_retry.recv(timeout=2.0)
+        assert rel_f["type"] == "release_session"
+        # Simulate link.close() failing and clearing active session (epoch -> 0).
         rec_state["records"][1]["closed_ok"] = False
         rec_state["records"][1]["closed_ev"].set()
+        rec_state["epoch"] = 0
+        c1_retry.close()
+        t_fail.join(timeout=3.0)
+        assert box_fail["r"][0] == 409
+
+        # Retry now sees active epoch=0, yet MUST still query stored failed epoch=1 -> 409!
         code_d2, _ = srv_d._api_run({"task": "d2", "device": "PC2", "timeout": 15})
         assert code_d2 == 409
         c2.close()
