@@ -67,13 +67,28 @@ def display_result(text):
     return text
 
 
-def render_zoom_crop(desk, args, units, *, min_px=96, min_edge=512, max_edge=960, quality=90):
-    """Capture native-resolution pixels for zoom!X1,Y1,X2,Y2 and draw outer full-screen coordinate rulers."""
+def render_zoom_crop(
+    desk,
+    args,
+    units,
+    *,
+    min_px=96,
+    min_edge=512,
+    max_edge=960,
+    quality=90,
+    ignore_pid=0,
+):
+    """Capture native-resolution pixels for zoom!X1,Y1,X2,Y2 with coordinate grid, pointer crosshair, and optional UIA labels."""
     from PIL import Image, ImageDraw
 
     W, H = max(1, int(desk.W)), max(1, int(desk.H))
     ux, uy = max(1.0, float(units[0])), max(1.0, float(units[1]))
     x1, y1, x2, y2 = (float(args[i]) for i in range(4))
+    if min(x1, x2) < -1.0 or min(y1, y2) < -1.0 or max(x1, x2) > ux + 1.0 or max(y1, y2) > uy + 1.0:
+        raise ValueError(
+            f"zoom! coordinates ({args[0]},{args[1]},{args[2]},{args[3]}) are outside "
+            f"0..{int(ux)} x 0..{int(uy)}; use normalized full-screen coordinates, not physical pixels"
+        )
     lo_x, hi_x = max(0.0, min(x1, x2)), min(ux, max(x1, x2))
     lo_y, hi_y = max(0.0, min(y1, y2)), min(uy, max(y1, y2))
 
@@ -113,31 +128,87 @@ def render_zoom_crop(desk, args, units, *, min_px=96, min_edge=512, max_edge=960
     ry1 = py1 * uy / max(1, H - 1)
     ry2 = (py2 - 1) * uy / max(1, H - 1)
 
-    top_m, left_m, right_m, bottom_m = 24, 42, 8, 8
+    top_m, left_m, right_m, bottom_m = 26, 44, 10, 10
     out_w, out_h = left_m + sw + right_m, top_m + sh + bottom_m
-    canvas = Image.new("RGB", (out_w, out_h), (20, 24, 30))
-    canvas.paste(crop, (left_m, top_m))
-    draw = ImageDraw.Draw(canvas)
-    draw.rectangle([left_m - 1, top_m - 1, left_m + sw, top_m + sh], outline=(100, 180, 255))
+    canvas = Image.new("RGBA", (out_w, out_h), (18, 22, 28, 255))
+    canvas.paste(crop.convert("RGBA"), (left_m, top_m))
 
-    ticks = 5
-    for i in range(ticks):
-        frac = i / (ticks - 1)
+    overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([left_m - 1, top_m - 1, left_m + sw, top_m + sh], outline=(100, 185, 255, 255))
+
+    ticks_x = 9 if sw >= 420 else 7
+    ticks_y = 7 if sh >= 300 else 5
+    for i in range(ticks_x):
+        frac = i / (ticks_x - 1)
         tx = left_m + round(frac * max(0, sw - 1))
         label_x = str(round(rx1 + frac * (rx2 - rx1)))
-        draw.line([(tx, top_m - 5), (tx, top_m - 1)], fill=(150, 210, 255))
+        draw.line([(tx, top_m - 6), (tx, top_m - 1)], fill=(150, 215, 255, 255))
         lx = max(left_m, min(out_w - len(label_x) * 6 - 4, tx - len(label_x) * 3))
-        draw.text((lx, 5), label_x, fill=(235, 242, 250))
+        draw.text((lx, 5), label_x, fill=(240, 246, 255, 255))
+        if 0 < i < ticks_x - 1:
+            for gy in range(top_m + 1, top_m + sh, 4):
+                odraw.point((tx, gy), fill=(110, 215, 255, 95))
 
+    for i in range(ticks_y):
+        frac = i / (ticks_y - 1)
         ty = top_m + round(frac * max(0, sh - 1))
         label_y = str(round(ry1 + frac * (ry2 - ry1)))
-        draw.line([(left_m - 5, ty), (left_m - 1, ty)], fill=(150, 210, 255))
+        draw.line([(left_m - 6, ty), (left_m - 1, ty)], fill=(150, 215, 255, 255))
         ly = max(top_m, min(out_h - 14, ty - 5))
-        draw.text((4, ly), label_y, fill=(235, 242, 250))
+        draw.text((4, ly), label_y, fill=(240, 246, 255, 255))
+        if 0 < i < ticks_y - 1:
+            for gx in range(left_m + 1, left_m + sw, 4):
+                odraw.point((gx, ty), fill=(110, 215, 255, 95))
 
+    pointer_norm = None
+    ptr_fn = getattr(desk, "pointer", None)
+    if callable(ptr_fn):
+        try:
+            ptr = ptr_fn()
+        except Exception:
+            ptr = None
+        if ptr is not None and px1 <= ptr[0] < px2 and py1 <= ptr[1] < py2:
+            pcx = left_m + round((ptr[0] - px1) * sw / max(1, cw))
+            pcy = top_m + round((ptr[1] - py1) * sh / max(1, ch))
+            # Hollow crosshair ring so pixels directly under the cursor remain unobstructed.
+            odraw.ellipse([pcx - 9, pcy - 9, pcx + 9, pcy + 9], outline=(255, 255, 255, 235), width=2)
+            odraw.ellipse([pcx - 7, pcy - 7, pcx + 7, pcy + 7], outline=(255, 45, 165, 245), width=2)
+            odraw.line([(pcx - 14, pcy), (pcx - 10, pcy)], fill=(255, 45, 165, 245), width=2)
+            odraw.line([(pcx + 10, pcy), (pcx + 14, pcy)], fill=(255, 45, 165, 245), width=2)
+            odraw.line([(pcx, pcy - 14), (pcx, pcy - 10)], fill=(255, 45, 165, 245), width=2)
+            odraw.line([(pcx, pcy + 10), (pcx, pcy + 14)], fill=(255, 45, 165, 245), width=2)
+            pointer_norm = [
+                round(ptr[0] * ux / max(1, W - 1)),
+                round(ptr[1] * uy / max(1, H - 1)),
+            ]
+
+    final_img = Image.alpha_composite(canvas, overlay).convert("RGB")
     buf = io.BytesIO()
-    canvas.save(buf, format="JPEG", quality=int(quality))
-    return {
+    final_img.save(buf, format="JPEG", quality=int(quality))
+
+    elements = []
+    uia_fn = getattr(desk, "uia_elements", None)
+    if callable(uia_fn):
+        try:
+            raw_els = uia_fn(px1, py1, px2, py2, ignore_pid=ignore_pid) or []
+        except Exception:
+            raw_els = []
+        for el in raw_els[:24]:
+            name = str(el.get("name") or "").strip()
+            if not name:
+                continue
+            mx = max(0.0, min(float(W - 1), (float(el["x1"]) + float(el["x2"])) / 2.0))
+            my = max(0.0, min(float(H - 1), (float(el["y1"]) + float(el["y2"])) / 2.0))
+            elements.append({
+                "name": name[:80],
+                "kind": str(el.get("kind") or "control")[:24],
+                "x": round(mx * ux / max(1, W - 1)),
+                "y": round(my * uy / max(1, H - 1)),
+            })
+
+    payload = {
         "x1": round(rx1),
         "y1": round(ry1),
         "x2": round(rx2),
@@ -146,6 +217,11 @@ def render_zoom_crop(desk, args, units, *, min_px=96, min_edge=512, max_edge=960
         "h": out_h,
         "jpg": base64.b64encode(buf.getvalue()).decode("ascii"),
     }
+    if pointer_norm is not None:
+        payload["pointer"] = pointer_norm
+    if elements:
+        payload["elements"] = elements
+    return payload
 
 
 class Run:
@@ -166,6 +242,7 @@ class Run:
         self.kick = threading.Event(); self.on_end = None                     # kick: a picture now, not at the next tick; on_end(status, text): the moment it has ended
         self.state = threading.Lock()
         self.workers = []
+        self._zoom_act = 0
         if hands:
             hands.on_error = lambda error: self.finish("input error", str(error))
             hands.on_zoom = self.send_zoom
@@ -201,10 +278,17 @@ class Run:
         if self.over.is_set() or not hasattr(self, "link"):
             return
         try:
-            payload = render_zoom_crop(self.desk, step[2], units)
+            ignore_pid = getattr(self.hands, "panel_pid", 0) if self.hands else 0
+            payload = render_zoom_crop(self.desk, step[2], units, ignore_pid=ignore_pid)
             self.link.send(wire.CTRL, wire.ctrl(zoom=payload))
             self.log("zoom", x1=payload["x1"], y1=payload["y1"], x2=payload["x2"], y2=payload["y2"],
-                     w=payload["w"], h=payload["h"], bytes=len(payload["jpg"]))
+                     w=payload["w"], h=payload["h"], bytes=len(payload["jpg"]),
+                     elements=len(payload.get("elements") or ()), pointer=payload.get("pointer"))
+        except ValueError as error:
+            self.stats["errors"] += 1
+            if self._zoom_act:
+                self.link.send(wire.CTRL, wire.ctrl(error=str(error), act=self._zoom_act))
+            self.log("zoom_error", error=str(error))
         except Exception as error:
             self.log("zoom_error", error=repr(error))
 
@@ -264,6 +348,8 @@ class Run:
                 e = problem(s)
                 if e: a["bad"] = True; self.stats["errors"] += 1; self.link.send(wire.CTRL, wire.ctrl(error=e, act=n)); self.log("error", act=n, error=e, step=s); continue
                 rec = dict(step=list(s), got=round(t, 2)); a["steps"].append(rec); self.stats["steps"] += 1
+                if s[0] == "event" and s[1] == "zoom":
+                    self._zoom_act = n
                 self.schedule(s, lambda done, error=None, n=n, rec=rec: self.did(n, rec, done, error))
         if fin and not a["final"]: a["final"] = True; a["last"] = t; self.log("act", act=n, frame=frame, text=text, first=round(a["first"], 2), last=round(t, 2))
         while (x := self.acts.get(self.order)) is not None and x["final"]:

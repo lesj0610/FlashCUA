@@ -647,7 +647,7 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.held_keys, self.held_mods, self.mouse_held = [], [], False
                 self.on_zoom = lambda s, u: zoom_calls.append((s, u))
 
-        # 2. Native-pixel crop rendering on a 4K monitor with outer full-screen rulers
+        # 2. Native-pixel crop rendering on a 4K monitor with translucent grid, pointer crosshair, and UIA elements
         class FakeDesk:
             W, H = 3840, 2160
 
@@ -655,17 +655,45 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.last_box = (x1, y1, x2, y2)
                 return Image.new("RGB", (x2 - x1, y2 - y1), (250, 210, 0))
 
+            def pointer(self):
+                return (3430, 2060)  # inside zoomed tray box
+
+            def uia_elements(self, x1, y1, x2, y2, ignore_pid=0):
+                return [
+                    {"x1": 3370, "y1": 2040, "x2": 3402, "y2": 2076, "kind": "button", "name": "KakaoTalk"},
+                    {"x1": 3418, "y1": 2040, "x2": 3450, "y2": 2076, "kind": "button", "name": "Tailscale"},
+                ]
+
         desk = FakeDesk()
         FakeActions(desk).perform(steps[0])
         self.assertEqual(zoom_calls, [(steps[0], (999.0, 999.0))])
+
+        # Out-of-range pixel coordinates (e.g. 1680..1919 instead of 0..999) must raise ValueError
+        with self.assertRaises(ValueError):
+            cli.render_zoom_crop(desk, ["1680", "925", "1919", "971"], (999, 999))
+
         payload = cli.render_zoom_crop(desk, ["820", "860", "999", "999"], (999, 999))
         self.assertEqual(payload["x1"], 820)
         self.assertEqual(payload["y1"], 860)
         self.assertEqual(payload["x2"], 999)
         self.assertEqual(payload["y2"], 999)
+        self.assertEqual(payload["pointer"], [893, 953])
+        self.assertEqual([e["name"] for e in payload["elements"]], ["KakaoTalk", "Tailscale"])
+        self.assertEqual(payload["elements"][0]["x"], 881)
+        self.assertEqual(payload["elements"][1]["x"], 894)
         im = Image.open(io.BytesIO(base64.b64decode(payload["jpg"])))
         self.assertEqual(im.size, (payload["w"], payload["h"]))
         self.assertGreaterEqual(max(im.size), 512)
+
+        # Game / RDP desk (empty UIA, no pointer) still renders cleanly without elements/pointer keys
+        class GameDesk:
+            W, H = 1920, 1080
+            def grab_crop(self, x1, y1, x2, y2):
+                return Image.new("RGB", (x2 - x1, y2 - y1), (40, 40, 60))
+
+        game_payload = cli.render_zoom_crop(GameDesk(), ["400", "400", "600", "600"], (999, 999))
+        self.assertNotIn("elements", game_payload)
+        self.assertNotIn("pointer", game_payload)
 
         # Tiny box expands cleanly to min_px without crashing
         tiny = cli.render_zoom_crop(desk, ["500", "500", "501", "501"], (999, 999))
@@ -707,12 +735,15 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await s.turn(make_frame(2, 640, 360, color=(50, 60, 70)))
                 self.assertEqual(s.log[1]["text"], "«double!854,980»")
 
-                # Turn 2 request must contain BOTH full-screen frame and zoomed native crop + ruler note
+                # Turn 2 request must contain BOTH full-screen frame and zoomed native crop + ruler/pointer/UIA note
                 req2_user = [m for m in self.server.requests[1]["messages"] if m["role"] == "user"][-1]
                 img_parts = [p for p in req2_user["content"] if p.get("type") == "image_url"]
-                txt_parts = [p["text"] for p in req2_user["content"] if p.get("type") == "text"]
+                txt_parts = "\n".join(p["text"] for p in req2_user["content"] if p.get("type") == "text")
                 self.assertEqual(len(img_parts), 2)
-                self.assertIn("X=820..999, Y=860..999", "\n".join(txt_parts))
+                self.assertIn("X=820..999, Y=860..999", txt_parts)
+                self.assertIn("893,953", txt_parts)
+                self.assertIn("KakaoTalk (button, 881,952)", txt_parts)
+                self.assertIn("Tailscale (button, 894,952)", txt_parts)
 
                 # Turn 3: previous turn's zoom must be dropped after Turn 3 completes so old zooms don't accumulate
                 await s.turn(make_frame(3, 640, 360, color=(70, 80, 90)))

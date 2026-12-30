@@ -80,6 +80,7 @@ __pycache__/
 !/live/graphics_capture.h
 !/live/escape.cpp
 !/live/pointer.cpp
+!/live/uia.cpp
 !/live/win/
 /live/win/*
 !/live/win/*.cs

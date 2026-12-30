@@ -26,6 +26,10 @@ class Screen:
         """Capture a native-resolution sub-rectangle (x1, y1, x2, y2) in physical monitor pixels."""
         return self.grab().crop((x1, y1, x2, y2))
 
+    def uia_elements(self, x1, y1, x2, y2, ignore_pid=0):
+        """Return compact labeled OS UI elements inside physical monitor pixels (x1, y1, x2, y2)."""
+        return []
+
 
 class Desk(Screen):
     """The whole screen of an X display, squeezed to the size of the pictures sent (multiples of 32)."""

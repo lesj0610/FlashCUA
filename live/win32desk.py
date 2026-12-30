@@ -486,6 +486,41 @@ class Desk(Screen):
         self.check()
         return Image.frombuffer("RGB", s.size, s.raw, "raw", "BGRX", 0, 1)
 
+    def uia_elements(self, x1, y1, x2, y2, ignore_pid=0):
+        """Query compact Windows UI Automation controls inside physical monitor rect (x1, y1, x2, y2)."""
+        try:
+            fn = api("uia_in_rect", C.c_int, W.LONG, W.LONG, W.LONG, W.LONG, W.DWORD, C.c_char_p, C.c_int, dll=native())
+        except (AttributeError, OSError):
+            return []
+        buf = C.create_string_buffer(16384)
+        n = fn(
+            int(self.left + x1), int(self.top + y1),
+            int(self.left + x2), int(self.top + y2),
+            int(ignore_pid or 0),
+            buf, len(buf),
+        )
+        if n <= 0:
+            return []
+        text = buf.raw[:n].decode("utf-8", errors="replace")
+        out = []
+        for line in text.splitlines():
+            parts = line.split("\t", 5)
+            if len(parts) != 6:
+                continue
+            try:
+                el_l, el_t, el_r, el_b = (int(parts[i]) for i in range(4))
+            except ValueError:
+                continue
+            out.append({
+                "x1": el_l - self.left,
+                "y1": el_t - self.top,
+                "x2": el_r - self.left,
+                "y2": el_b - self.top,
+                "kind": parts[4],
+                "name": parts[5],
+            })
+        return out
+
     def look_after_action(self, after=None):
         return self.look(after_action=True, after=after)
 

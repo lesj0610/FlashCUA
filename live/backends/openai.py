@@ -329,11 +329,25 @@ class Context(session.Context):
             if stamp_text:
                 text_parts.append(stamp_text)
             if zoom and shown:
-                text_parts.append(
+                z_lines = [
                     f"Native-resolution zoomed view of full-screen region "
                     f"X={zoom['x1']}..{zoom['x2']}, Y={zoom['y1']}..{zoom['y2']}. "
-                    "Ruler edges show exact full-screen coordinates; always use full-screen coordinates for click!/double!/move!."
-                )
+                    "The translucent grid and ruler margins show exact full-screen 0..999 coordinates; "
+                    "always use full-screen 0..999 coordinates for click!/double!/move!/zoom!."
+                ]
+                ptr = zoom.get("pointer")
+                if isinstance(ptr, (list, tuple)) and len(ptr) == 2:
+                    z_lines.append(f"Current pointer (magenta crosshair ring) is at {ptr[0]},{ptr[1]}.")
+                els = zoom.get("elements")
+                if isinstance(els, list) and els:
+                    formatted = "; ".join(
+                        f"{e['name']} ({e.get('kind', 'control')}, {e['x']},{e['y']})"
+                        for e in els[:24]
+                        if isinstance(e, dict) and e.get("name") and "x" in e and "y" in e
+                    )
+                    if formatted:
+                        z_lines.append(f"OS UI elements in this region (exact full-screen centers): {formatted}")
+                text_parts.append("\n".join(z_lines))
             if say_text:
                 text_parts.append(say_text)
             joined = "\n".join(text_parts)
