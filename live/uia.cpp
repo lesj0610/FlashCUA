@@ -165,10 +165,18 @@ extern "C" __declspec(dllexport) int uia_in_rect(
     int written = 0;
     {
         ComPtr<IUIAutomation> uia;
-        const HRESULT hr_uia = CoCreateInstance(
-            __uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+        // Prefer CUIAutomation8 (implements IUIAutomation2 for ConnectionTimeout/TransactionTimeout);
+        // fall back to CUIAutomation only if unavailable.
+        HRESULT hr_uia = CoCreateInstance(
+            __uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
             __uuidof(IUIAutomation), reinterpret_cast<void**>(uia.GetAddressOf())
         );
+        if (FAILED(hr_uia) || !uia) {
+            hr_uia = CoCreateInstance(
+                __uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                __uuidof(IUIAutomation), reinterpret_cast<void**>(uia.GetAddressOf())
+            );
+        }
         if (SUCCEEDED(hr_uia) && uia) {
             // Bound synchronous COM connection and transaction timeouts so unresponsive apps never stall UIA.
             ComPtr<IUIAutomation2> uia2;

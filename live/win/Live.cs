@@ -1113,7 +1113,8 @@ namespace FlashCUA {
             foreach (var kv in speedItems) kv.Value.IsChecked = kv.Key == prefs.actionDelayMs;
             foreach (var kv in typingItems) kv.Value.IsChecked = kv.Key == prefs.typingMs;
             foreach (var kv in timeoutItems) kv.Value.IsChecked = kv.Key == prefs.timeoutSec;
-            foreach (var kv in captureSizeItems) kv.Value.IsChecked = kv.Key == prefs.captureSize;
+            string checkedCaptureSize = string.IsNullOrEmpty(prefs.captureSize) ? "1280x736" : prefs.captureSize;
+            foreach (var kv in captureSizeItems) kv.Value.IsChecked = kv.Key == checkedCaptureSize;
             foreach (var kv in hotkeyItems) kv.Value.IsChecked = kv.Key == prefs.hotkeyPreset;
             foreach (var kv in voiceEngineItems) kv.Value.IsChecked = kv.Key == prefs.voiceEngine;
             foreach (var kv in langItems) kv.Value.IsChecked = kv.Key == prefs.language;

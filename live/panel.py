@@ -339,10 +339,10 @@ class Conversation(cli.Run):
     def capturing(self):
         return self.active.is_set() and not self.over.is_set()
 
-    def schedule(self, step, done):
+    def schedule(self, step, done, act=None):
         with self.state:
             if self.capturing():
-                self.hands.run(step, done)
+                self.hands.run(step, done, act=act)
 
     def completed(self, status, text, *, frame=None):
         with self.state:
@@ -395,7 +395,7 @@ def _valid_capture_size(value):
         w, h = int(parts[0]), int(parts[1])
     except ValueError:
         return None
-    if w > 0 and h > 0 and w % 32 == 0 and h % 32 == 0 and w <= 7680 and h <= 4320:
+    if w > 0 and h > 0 and w % 32 == 0 and h % 32 == 0:
         return f"{w}x{h}"
     return None
 
@@ -684,13 +684,9 @@ class Client:
         typing_ms = max(0.5, min(200.0, float(data.get("typing_ms", args.typing_ms) or args.typing_ms)))
         timeout = max(15.0, min(3600.0, float(data.get("timeout", args.timeout) or args.timeout)))
         req_raw = data.get("capture_size")
-        # Preserve custom CLI --size unless WPF explicitly picks a different preset.
-        if req_raw is not None:
-            req_clean = str(req_raw).strip().lower()
-            if self.cli_capture_size not in ("1280x736", "1536x864", "1920x1088") and req_clean == "1280x736":
-                capture_size = self.last_capture_size
-            else:
-                capture_size = _valid_capture_size(req_clean) or self.last_capture_size
+        # Empty/omitted capture_size preserves the CLI --size; an explicit WPF preset overrides it.
+        if req_raw is not None and str(req_raw).strip():
+            capture_size = _valid_capture_size(req_raw) or self.last_capture_size
         else:
             capture_size = self.last_capture_size
         self.last_capture_size = capture_size

@@ -757,25 +757,41 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
             cls, frames = openai_backend.bind(eng, {})
             link = Link()
             with patch.object(session.Session, "_receive", lambda s: None):
-                s = cls(eng, link, frames, {"dump": False, "full_keep": 4, "keep": [4, 8], "machine": "a Windows computer"})
+                # Default session (e.g. Mac client that sends no options) must NOT expose or accept zoom!
+                s_default = cls(eng, link, frames, {"dump": False})
+                self.assertFalse(s_default.supports_zoom)
+                self.assertNotIn("zoom!X1,Y1,X2,Y2", s_default.ctx.system)
+                s_default._control(0, {"zoom": {**payload, "act": 1}})
+                self.assertIsNone(s_default._pending_zoom)
+
+                # Explicit opt-in session (Windows/Linux CLI & panel) enables zoom! with exact negotiated units.
+                s = cls(eng, link, frames, {"dump": False, "full_keep": 4, "keep": [4, 8], "zoom": True})
+                self.assertTrue(s.supports_zoom)
                 self.assertIn("zoom!X1,Y1,X2,Y2", s.ctx.system)
                 self.assertIn("0..999 x 0..999", s.ctx.system)
-                # Mac client without explicit zoom=True must NOT advertise zoom!
-                s_mac = cls(eng, link, frames, {"dump": False, "machine": "a Mac"})
-                self.assertNotIn("zoom!X1,Y1,X2,Y2", s_mac.ctx.system)
 
+                # Simulate fast client zoom CTRL arriving DURING SSE streaming (before gen.aclose() finishes).
+                orig_send = s._send
+                mid_stream_delivered = []
+
+                def send_with_midstream_zoom():
+                    orig_send()
+                    if s.n == 1 and not mid_stream_delivered and "zoom!" in s.acts[-1][3]:
+                        mid_stream_delivered.append(True)
+                        # Wrong act ID mid-stream must still be rejected
+                        s._control(0, {"zoom": {**payload, "act": 999}})
+                        self.assertIsNone(s._pending_zoom)
+                        # Matching act ID mid-stream MUST be accepted before turn ends
+                        s._control(0, {"zoom": {**payload, "act": 1}})
+
+                s._send = send_with_midstream_zoom
                 s._say(0, 0, "Open KakaoTalk in tray")
                 await s.turn(make_frame(1, 640, 360))
+                self.assertTrue(mid_stream_delivered)
                 self.assertEqual(s.log[0]["text"], "«zoom!820,860,999,999»")
                 self.assertEqual(s._zoom_expect_act, 1)
-
-                # Wrong / stale act ID must be ignored
-                s._control(0, {"zoom": {**payload, "act": 999}})
-                self.assertIsNone(s._pending_zoom)
-
-                # Matching act ID is accepted and injected on Turn 2
-                s._control(0, {"zoom": {**payload, "act": 1}})
                 self.assertIsNotNone(s._pending_zoom)
+
                 await s.turn(make_frame(2, 640, 360, color=(50, 60, 70)))
                 self.assertEqual(s.log[1]["text"], "«double!854,980»")
                 self.assertIsNone(s._zoom_expect_act)

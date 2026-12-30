@@ -816,13 +816,15 @@ class Session(session.Session):
         print(f"openai backend ready ({engine.model} @ {engine.safe_url})", flush=True)
 
     def _zoom_enabled(self) -> bool:
-        if "zoom" in self.o:
-            return bool(self.o["zoom"])
-        return "mac" not in str(self.o.get("machine", "")).lower()
+        return bool(self.o.get("zoom", False))
 
     def _settings(self):
+        self.supports_zoom = self._zoom_enabled()
+        if not self.supports_zoom:
+            self._pending_zoom = None
+            self._zoom_expect_act = None
         super()._settings()
-        if self._zoom_enabled():
+        if self.supports_zoom:
             ux, uy = int(self.units[0]), int(self.units[1])
             zoom_doc = (
                 f"\nzoom!X1,Y1,X2,Y2: inspect (X1,Y1)..(X2,Y2) at native monitor resolution with a full-screen "
@@ -843,6 +845,14 @@ class Session(session.Session):
 
     def fresh(self, f):
         if not super().fresh(f):
+            return False
+        if (
+            self.supports_zoom
+            and self._zoom_expect_act is not None
+            and self._pending_zoom is None
+            and self._zoom_expect_act not in self.errors
+            and now() - self.need_at <= 1500
+        ):
             return False
         done = self.done_at.get(self.need)
         return not self.after or done is None or f.t >= done + self.settle - 1

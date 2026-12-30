@@ -439,6 +439,7 @@ class Desk(Screen):
         self.capture = None
         self.scaled = None
         self.direct = None
+        self._uia_busy = threading.Lock()
         self.backend = os.getenv("LIVE_CAPTURE", "auto").lower()
         if self.backend not in ("auto", "wgc", "dxgi", "gdi"):
             raise ValueError("LIVE_CAPTURE must be auto, wgc, dxgi or gdi")
@@ -482,23 +483,19 @@ class Desk(Screen):
         vx, vy = self.left + int(x1), self.top + int(y1)
         width, height = max(1, int(x2 - x1)), max(1, int(y2 - y1))
         if self.panel:
-            try:
-                win_rect = api("GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
-                pr = W.RECT()
-                if win_rect(self.panel, C.byref(pr)):
-                    overlaps = pr.right > vx and pr.left < vx + width and pr.bottom > vy and pr.top < vy + height
-                    if overlaps:
+            win_rect = api("GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+            pr = W.RECT()
+            if win_rect(self.panel, C.byref(pr)):
+                overlaps = pr.right > vx and pr.left < vx + width and pr.bottom > vy and pr.top < vy + height
+                if overlaps:
+                    with contextlib.ExitStack() as cleanup:
                         wf = WindowFilter(self.panel, (vx, vy, width, height))
+                        cleanup.callback(wf.close)
                         sc = ScaledCapture((width, height))
-                        try:
-                            img = sc.grab((vx, vy, width, height), wf)
-                            self.check()
-                            return img
-                        finally:
-                            sc.close()
-                            wf.close()
-            except Exception:
-                pass
+                        cleanup.callback(sc.close)
+                        img = sc.grab((vx, vy, width, height), wf)
+                        self.check()
+                        return img
         import mss
         with mss.MSS() as sct:
             s = sct.grab(dict(left=vx, top=vy, width=width, height=height))
@@ -510,6 +507,9 @@ class Desk(Screen):
         try:
             fn = api("uia_in_rect", C.c_int, W.LONG, W.LONG, W.LONG, W.LONG, W.DWORD, C.c_char_p, C.c_int, dll=native())
         except (AttributeError, OSError):
+            return []
+        # Never pile up threads if a previous UIA query is still wedged on an unresponsive app.
+        if not self._uia_busy.acquire(blocking=False):
             return []
         result = []
         done = threading.Event()
@@ -546,8 +546,13 @@ class Desk(Screen):
                 pass
             finally:
                 done.set()
+                self._uia_busy.release()
 
-        threading.Thread(target=worker, name="uia-zoom", daemon=True).start()
+        try:
+            threading.Thread(target=worker, name="uia-zoom", daemon=True).start()
+        except Exception:
+            self._uia_busy.release()
+            return []
         if not done.wait(timeout=max(0.05, float(timeout_s))):
             return []
         return result

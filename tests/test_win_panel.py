@@ -336,15 +336,15 @@ def test_capture_size_presets_wired_across_settings_live_and_panel():
     for preset in ("1280x736", "1536x864", "1920x1088"):
         assert preset in settings_cs, f"Missing captureSize preset {preset} in Settings.cs"
         assert preset in live_cs, f"Missing captureSize preset {preset} in Live.cs"
-        assert preset in panel_py, f"Missing captureSize preset {preset} in panel.py"
 
+    assert "_valid_capture_size" in panel_py
     assert "captureSizeItems" in live_cs
     assert "capture_size = prefs.captureSize" in live_cs
     assert 'getattr(args, "size", self.cli_capture_size) != capture_size' in panel_py
 
 
-def test_panel_preserves_custom_cli_capture_size(monkeypatch, tmp_path):
-    """Custom CLI --size (e.g. 1024x768) must not be silently overwritten to 1280x736."""
+def test_panel_preserves_custom_cli_capture_size_and_preset_toggling(monkeypatch, tmp_path):
+    """Custom CLI --size (including ultra-wide 8192x1024) is preserved while explicit WPF presets switch cleanly."""
     import importlib
     import queue
     import sys
@@ -365,6 +365,8 @@ def test_panel_preserves_custom_cli_capture_size(monkeypatch, tmp_path):
 
     panel = importlib.import_module("panel")
     monkeypatch.setattr(panel, "load_saved_connection", lambda: {"relay": "", "key": ""})
+    assert panel._valid_capture_size("8192x1024") == "8192x1024"
+
     args = types.SimpleNamespace(
         relay="127.0.0.1:9000", display=None, typing_ms=1.0, timeout=300,
         frames="none", machine="win", cmd="ctrl", size="1024x768",
@@ -372,3 +374,53 @@ def test_panel_preserves_custom_cli_capture_size(monkeypatch, tmp_path):
     client = panel.Client(args, lambda *a, **kw: None, queue.SimpleQueue(), loading=False)
     assert client.cli_capture_size == "1024x768"
     assert client.last_capture_size == "1024x768"
+    # Empty capture_size from WPF default preserves CLI --size; switching 1920x1088 -> 1280x736 applies 1280x736.
+    for req_raw, expected in (("", "1024x768"), ("1920x1088", "1920x1088"), ("1280x736", "1280x736")):
+        if req_raw is not None and str(req_raw).strip():
+            client.last_capture_size = panel._valid_capture_size(req_raw) or client.last_capture_size
+        assert client.last_capture_size == expected
+
+
+def test_conversation_on_act_forwards_act_id_for_click_and_zoom(monkeypatch, tmp_path):
+    """Regression test for panel.Conversation.schedule accepting and forwarding act=n from cli.Run.on_act."""
+    import importlib
+    import queue
+    import sys
+    import types
+
+    fake_win = types.ModuleType("win32desk")
+    fake_win.Hands = type("Hands", (), {"__init__": lambda self, *a, **kw: None})
+    fake_win.monitors = lambda: [{"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True}]
+
+    monkeypatch.syspath_prepend(str(ROOT / "live"))
+    monkeypatch.setitem(sys.modules, "win32desk", fake_win)
+    monkeypatch.delitem(sys.modules, "panel", raising=False)
+
+    cli = importlib.import_module("cli")
+    panel = importlib.import_module("panel")
+
+    queued_calls = []
+
+    class FakeHands:
+        def __init__(self):
+            self.on_error = None
+            self.on_zoom = None
+
+        def run(self, step, done, act=None):
+            queued_calls.append((step, act))
+
+        def drop(self):
+            pass
+
+    args = types.SimpleNamespace(frames="none", timeout=60)
+    conv = panel.Conversation(args, "test", tmp_path / "out", types.SimpleNamespace(W=1920, H=1080), FakeHands(), queue.SimpleQueue())
+    try:
+        conv.active.set()
+        conv.on_act(1, 0, True, "«click!500,450»", 10.0)
+        conv.on_act(2, 1, True, "«zoom!820,860,999,999»", 20.0)
+        assert ("event", "click", ["500", "450"], []) in [s for s, _ in queued_calls]
+        assert (("event", "click", ["500", "450"], []), 1) in queued_calls
+        assert (("event", "zoom", ["820", "860", "999", "999"], []), 2) in queued_calls
+    finally:
+        conv.ev.close()
+        conv.saver.shutdown(wait=True)

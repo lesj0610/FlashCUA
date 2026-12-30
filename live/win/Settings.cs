@@ -30,7 +30,7 @@ namespace FlashCUA {
         public int actionDelayMs = 0;                // 0 (fast) | 120 (normal) | 350 (slow)
         public int typingMs = 1;                     // 1 (fast) | 15 (normal) | 40 (slow)
         public int timeoutSec = 300;                 // 60 | 180 | 300 | 600
-        public string captureSize = "1280x736";      // "1280x736" | "1536x864" | "1920x1088"
+        public string captureSize = "";              // "" (CLI default) | "1280x736" | "1536x864" | "1920x1088"
         public bool autoPauseOnInput = true;         // pause immediately on physical mouse/keyboard input
         public bool showMarks = true;                // show click/arrow overlay annotations
         public bool soundOnDone = false;             // play subtle system chime on result/error
@@ -63,8 +63,8 @@ namespace FlashCUA {
                 typingMs = 1;
             if (timeoutSec != 60 && timeoutSec != 180 && timeoutSec != 300 && timeoutSec != 600)
                 timeoutSec = 300;
-            if (captureSize != "1280x736" && captureSize != "1536x864" && captureSize != "1920x1088")
-                captureSize = "1280x736";
+            if (captureSize != "" && captureSize != "1280x736" && captureSize != "1536x864" && captureSize != "1920x1088")
+                captureSize = "";
             if (voiceEngine != "windows" && voiceEngine != "remote")
                 voiceEngine = "windows";
             if (language != "auto" && language != "ko" && language != "en")

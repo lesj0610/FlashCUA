@@ -513,6 +513,9 @@ class Session:
                     if not t_first:
                         if self.said: say = " ".join([say, *self.said]).strip(); heard += self.sentences; self.said.clear(); self.sentences.clear(); again = True; break
                         t_first = now(); cached = out.num_cached_tokens; self.n += 1; self.acts.append([self.n, f.n if f else self.used, False, c.lead]); act = self.acts[-1]; del self.acts[:-4]
+                        if self.supports_zoom:
+                            # Allow fast zoom CTRL replies to be accepted even while SSE usage drains.
+                            self._zoom_expect_act = self.n
                     text += out.text
                     toks.extend(out.token_ids)
                     act[3], ends = c.action(text, out.finished, self.one)
@@ -545,6 +548,7 @@ class Session:
             self._zoom_expect_act = self.n
         else:
             self._zoom_expect_act = None
+            self._pending_zoom = None
         if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None, zoom=zoom if self.supports_zoom else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = not self.said
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
