@@ -68,12 +68,13 @@ class Actions:
         self.at = desk.pointer() or (0, 0)
         self.on_error = None
         self.on_zoom = None
+        self._current_act = None
         self.worker = threading.Thread(target=self._loop, daemon=True, name="hands")
         self.worker.start()
 
-    def run(self, step, done):
+    def run(self, step, done, act=None):
         with self.lock:
-            self.q.put((self.epoch, step, done))
+            self.q.put((self.epoch, step, done, act))
 
     def drop(self):
         """Cancel queued and in-progress steps. The returned event signals key release."""
@@ -81,7 +82,7 @@ class Actions:
         with self.lock:
             self.epoch.set()
             self.epoch = threading.Event()
-            self.q.put((None, None, released))
+            self.q.put((None, None, released, None))
         return released
 
     def close(self):
@@ -94,7 +95,7 @@ class Actions:
 
     def _loop(self):
         while (job := self._next_job()) is not None:
-            self.active, step, done = job
+            self.active, step, done, act = job
             if step is None:
                 try:
                     self._let_go()
@@ -105,6 +106,7 @@ class Actions:
                 continue
             if self.active.is_set():
                 continue
+            self._current_act = act
             try:
                 self.perform(step)
                 if not self.active.is_set():
@@ -113,6 +115,8 @@ class Actions:
                 pass
             except Exception as error:
                 self._failed(error)
+            finally:
+                self._current_act = None
 
     def _failed(self, error):
         if self.on_error:
@@ -241,7 +245,7 @@ class Actions:
         elif n == "keyup": self._keyup(a)
         elif n == "zoom":
             if self.on_zoom:
-                self.on_zoom(("event", n, a, held), self.units)
+                self.on_zoom(("event", n, a, held), self.units, self._current_act)
         elif n in ("done", "fail"): self._let_go()
         # noop, pause, answer, and the drawings for a user (point, note, mark, arrow, clear): nothing for the hands
 

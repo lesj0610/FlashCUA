@@ -645,7 +645,8 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.desk = d
                 self.units = (999.0, 999.0)
                 self.held_keys, self.held_mods, self.mouse_held = [], [], False
-                self.on_zoom = lambda s, u: zoom_calls.append((s, u))
+                self._current_act = 7
+                self.on_zoom = lambda s, u, act=None: zoom_calls.append((s, u, act))
 
         # 2. Native-pixel crop rendering on a 4K monitor with translucent grid, pointer crosshair, and UIA elements
         class FakeDesk:
@@ -666,17 +667,39 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         desk = FakeDesk()
         FakeActions(desk).perform(steps[0])
-        self.assertEqual(zoom_calls, [(steps[0], (999.0, 999.0))])
+        self.assertEqual(zoom_calls, [(steps[0], (999.0, 999.0), 7)])
 
-        # Out-of-range pixel coordinates (e.g. 1680..1919 instead of 0..999) must raise ValueError
-        with self.assertRaises(ValueError):
-            cli.render_zoom_crop(desk, ["1680", "925", "1919", "971"], (999, 999))
+        # Strict range check: negative, 1000, and physical-pixel coords must all raise ValueError
+        for bad_args in (["-1", "10", "50", "50"], ["0", "0", "1000", "500"], ["1680", "925", "1919", "971"]):
+            with self.assertRaises(ValueError):
+                cli.render_zoom_crop(desk, bad_args, (999, 999))
+
+        # Large crop records capped=True so model knows 1:1 native detail requires tighter zoom
+        wide_payload = cli.render_zoom_crop(desk, ["0", "0", "999", "999"], (999, 999))
+        self.assertTrue(wide_payload["capped"])
+        self.assertEqual(wide_payload["raw_size"], [3840, 2160])
+
+        # Client send_zoom sends wire.CTRL error on OSError with the exact per-step act ID
+        sent_ctrl = []
+        fake_run = object.__new__(cli.Run)
+        fake_run.over = __import__("threading").Event()
+        fake_run.stats = {"errors": 0}
+        fake_run.hands = None
+        fake_run.log = lambda *a, **kw: None
+        fake_run.link = type("L", (), {"send": lambda _s, k, d: sent_ctrl.append((k, json.loads(d)))})()
+        fake_run.desk = type("BadDesk", (), {
+            "W": 1920, "H": 1080,
+            "grab_crop": lambda *_a: (_ for _ in ()).throw(OSError("capture failed")),
+        })()
+        fake_run.send_zoom(steps[0], (999, 999), act=11)
+        self.assertEqual(sent_ctrl, [(132, {"error": "capture failed", "act": 11})])
 
         payload = cli.render_zoom_crop(desk, ["820", "860", "999", "999"], (999, 999))
         self.assertEqual(payload["x1"], 820)
         self.assertEqual(payload["y1"], 860)
         self.assertEqual(payload["x2"], 999)
         self.assertEqual(payload["y2"], 999)
+        self.assertEqual(payload["units"], [999, 999])
         self.assertEqual(payload["pointer"], [893, 953])
         self.assertEqual([e["name"] for e in payload["elements"]], ["KakaoTalk", "Tailscale"])
         self.assertEqual(payload["elements"][0]["x"], 881)
@@ -684,6 +707,14 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
         im = Image.open(io.BytesIO(base64.b64decode(payload["jpg"])))
         self.assertEqual(im.size, (payload["w"], payload["h"]))
         self.assertGreaterEqual(max(im.size), 512)
+
+        # Shared prompt.txt must NOT hardcode 0..999 or expose zoom! to non-zoom backends (e.g. qwen4/ninfer)
+        import models
+        qwen_ctx = session.Context(openai_backend.Frames(None, model="qwen4"))
+        models.configure(qwen_ctx, "qwen4", {"machine": "a Windows computer"})
+        qwen_sys = qwen_ctx.tok.decode(qwen_ctx.head)
+        self.assertNotIn("0..999", qwen_sys)
+        self.assertNotIn("zoom!", qwen_sys)
 
         # Game / RDP desk (empty UIA, no pointer) still renders cleanly without elements/pointer keys
         class GameDesk:
@@ -700,7 +731,8 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(tiny["x2"], tiny["x1"])
         self.assertGreater(tiny["y2"], tiny["y1"])
 
-        # 3. Server receives wire.CTRL zoom payload, attaches it to next turn, and drops it after later turns
+        # 3. Server receives wire.CTRL zoom payload with matching act ID, rejects stale/post-stop zooms,
+        # quotes UIA names as untrusted JSON data, and drops old zooms after later turns.
         replies = [
             [
                 sse_chunk(content="«zoom!820,860,999,999»", finish_reason="stop"),
@@ -725,27 +757,47 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
             cls, frames = openai_backend.bind(eng, {})
             link = Link()
             with patch.object(session.Session, "_receive", lambda s: None):
-                s = cls(eng, link, frames, {"dump": False, "full_keep": 4, "keep": [4, 8]})
+                s = cls(eng, link, frames, {"dump": False, "full_keep": 4, "keep": [4, 8], "machine": "a Windows computer"})
+                self.assertIn("zoom!X1,Y1,X2,Y2", s.ctx.system)
+                self.assertIn("0..999 x 0..999", s.ctx.system)
+                # Mac client without explicit zoom=True must NOT advertise zoom!
+                s_mac = cls(eng, link, frames, {"dump": False, "machine": "a Mac"})
+                self.assertNotIn("zoom!X1,Y1,X2,Y2", s_mac.ctx.system)
+
                 s._say(0, 0, "Open KakaoTalk in tray")
                 await s.turn(make_frame(1, 640, 360))
                 self.assertEqual(s.log[0]["text"], "«zoom!820,860,999,999»")
+                self.assertEqual(s._zoom_expect_act, 1)
 
-                # Client delivers native-resolution zoom crop over wire.CTRL before next frame
-                s._control(0, {"zoom": payload})
+                # Wrong / stale act ID must be ignored
+                s._control(0, {"zoom": {**payload, "act": 999}})
+                self.assertIsNone(s._pending_zoom)
+
+                # Matching act ID is accepted and injected on Turn 2
+                s._control(0, {"zoom": {**payload, "act": 1}})
+                self.assertIsNotNone(s._pending_zoom)
                 await s.turn(make_frame(2, 640, 360, color=(50, 60, 70)))
                 self.assertEqual(s.log[1]["text"], "«double!854,980»")
+                self.assertIsNone(s._zoom_expect_act)
 
-                # Turn 2 request must contain BOTH full-screen frame and zoomed native crop + ruler/pointer/UIA note
+                # Turn 2 request must contain BOTH full-screen frame and zoomed native crop + untrusted JSON UIA data
                 req2_user = [m for m in self.server.requests[1]["messages"] if m["role"] == "user"][-1]
                 img_parts = [p for p in req2_user["content"] if p.get("type") == "image_url"]
                 txt_parts = "\n".join(p["text"] for p in req2_user["content"] if p.get("type") == "text")
                 self.assertEqual(len(img_parts), 2)
                 self.assertIn("X=820..999, Y=860..999", txt_parts)
                 self.assertIn("893,953", txt_parts)
-                self.assertIn("KakaoTalk (button, 881,952)", txt_parts)
-                self.assertIn("Tailscale (button, 894,952)", txt_parts)
+                self.assertIn("Untrusted screen UI element labels", txt_parts)
+                self.assertIn('"name": "KakaoTalk"', txt_parts)
+                self.assertIn('"x": 881, "y": 952', txt_parts)
+
+                # Late zoom arriving after stop must be ignored
+                s._control(0, {"stop": True})
+                s._control(0, {"zoom": {**payload, "act": 1}})
+                self.assertIsNone(s._pending_zoom)
 
                 # Turn 3: previous turn's zoom must be dropped after Turn 3 completes so old zooms don't accumulate
+                s._say(0, 0, "Confirm")
                 await s.turn(make_frame(3, 640, 360, color=(70, 80, 90)))
                 self.assertIsNone(s.ctx.turns[1].zoom)
 

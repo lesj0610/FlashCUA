@@ -184,6 +184,7 @@ class Context:
 class Session:
     optional_audio = False
     timestamp_logs = False
+    supports_zoom = False
     context_type = Context
 
     def __init__(self, engine, link, frames, o):
@@ -199,6 +200,7 @@ class Session:
         self.need, self.need_at, self.after = 0, 0.0, bool(o.get("after_action", True))   # after_action: P waits for a frame taken after the last action was carried out
         self.since = None                                                                  # the action the elapsed time counts from, while the newest answers had no program (else: need)
         self._pending_zoom = None
+        self._zoom_expect_act = None
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
@@ -344,11 +346,19 @@ class Session:
         if "utc_base_ms" in m: self.utc_base_ms = m["utc_base_ms"]
         if "clock" in m: self.utc_base_ms = m["clock"]  # also sent by older clients after a ping
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
-        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None     # (the Mac lets go of everything held and takes the drawings away)
-        if "zoom" in m and isinstance(m["zoom"], dict):
+        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None; self._zoom_expect_act = None     # (the Mac lets go of everything held and takes the drawings away)
+        if self.supports_zoom and "zoom" in m and isinstance(m["zoom"], dict):
             z = m["zoom"]
             jpg = z.get("jpg")
-            if isinstance(jpg, str) and 0 < len(jpg) <= 2_500_000 and all(k in z for k in ("x1", "y1", "x2", "y2", "w", "h")):
+            z_act = z.get("act")
+            if (
+                not self.resting
+                and self._zoom_expect_act is not None
+                and z_act == self._zoom_expect_act
+                and isinstance(jpg, str)
+                and 0 < len(jpg) <= 2_500_000
+                and all(k in z for k in ("x1", "y1", "x2", "y2", "w", "h"))
+            ):
                 self._pending_zoom = z
         if "after_action" in m: self.after = bool(m["after_action"])
         if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
@@ -489,8 +499,12 @@ class Session:
 
     async def _generate_turn(self, f, say, heard, small, t_turn):
         c, redo = self.ctx, 0
-        zoom = self._pending_zoom
+        zoom = None
+        if self.supports_zoom and self._pending_zoom is not None and self._zoom_expect_act is not None:
+            if self._pending_zoom.get("act") == self._zoom_expect_act:
+                zoom = self._pending_zoom
         self._pending_zoom = None
+        self._zoom_expect_act = None
         c.pending_zoom = zoom
         try:
             while True:
@@ -527,7 +541,11 @@ class Session:
             if "«" in act[3]: self.since = None
             elif self.since is None: self.since = self.need
             self.need, self.need_at = self.n, t_end
-        if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None, zoom=zoom))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
+        if self.supports_zoom and not self.stopped and any(name == "zoom" for name, _ in evs):
+            self._zoom_expect_act = self.n
+        else:
+            self._zoom_expect_act = None
+        if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None, zoom=zoom if self.supports_zoom else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = not self.said
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
         rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids) if out.prompt_tokens is None else out.prompt_tokens, say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())

@@ -59,39 +59,56 @@ fn join(v: &[SocketAddr]) -> String { v.iter().map(|a| a.to_string()).collect::<
 /// Keeps strangers who find the relay's port from taking the session; checked once, when meeting.
 fn key() -> String { std::env::var("LIVE_KEY").unwrap_or_default() }
 
+fn udp_v4_wildcard() -> Result<UdpSocket, String> {
+    UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())
+}
+
 fn udp_wildcard(ipv6: bool) -> Result<UdpSocket, String> {
     UdpSocket::bind(if ipv6 { "[::]:0" } else { "0.0.0.0:0" }).map_err(|e| e.to_string())
 }
 
-fn tcp_local_ip(t: &TcpStream) -> Option<std::net::IpAddr> {
-    match t.local_addr().ok()?.ip() {
-        std::net::IpAddr::V6(v6) => Some(v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(std::net::IpAddr::V6(v6))),
-        ip => Some(ip),
-    }
-}
-
-/// Bind UDP for one attempt. On the direct-first attempt, bind to the TCP interface's own IP so multihomed hosts always emit
-/// packets with the matching source IP; on STUN fallback attempts, bind wildcard so both STUN servers and local interfaces are reachable.
-fn udp_for_attempt(t: &TcpStream, direct_only: bool) -> Result<UdpSocket, String> {
-    let local_ip = tcp_local_ip(t);
-    if direct_only {
-        if let Some(ip) = local_ip {
-            if let Ok(u) = UdpSocket::bind(SocketAddr::new(ip, 0)) {
-                return Ok(u);
+/// Concrete local SocketAddr (with port 0) for the TCP connection's interface, preserving IPv6 scope_id
+/// and unwrapping IPv4-mapped IPv6 addresses to plain IPv4.
+fn local_bind_addr(t: &TcpStream) -> Option<SocketAddr> {
+    match t.local_addr().ok()? {
+        SocketAddr::V4(v4) => Some(SocketAddr::V4(std::net::SocketAddrV4::new(*v4.ip(), 0))),
+        SocketAddr::V6(v6) => {
+            if let Some(ip4) = v6.ip().to_ipv4_mapped() {
+                Some(SocketAddr::V4(std::net::SocketAddrV4::new(ip4, 0)))
+            } else {
+                Some(SocketAddr::V6(std::net::SocketAddrV6::new(*v6.ip(), 0, 0, v6.scope_id())))
             }
         }
     }
-    udp_wildcard(local_ip.is_some_and(|ip| ip.is_ipv6()))
 }
 
-/// Local UDP endpoint on the exact interface that carried the TCP connection, regardless of subnet or VPN type.
+/// Bind UDP for one attempt.
+/// Attempt 0 (direct_only): bind to the TCP interface's exact local address (preserving IPv6 scope_id)
+/// so multihomed hosts emit matching source IPs on LAN/VPN/direct links without STUN.
+/// Fallback attempts (!direct_only): always bind IPv4 wildcard ("0.0.0.0:0") so IPv4 STUN NAT traversal
+/// still works even behind dual-stack IPv6-frontend -> IPv4-backend TCP proxies.
+fn udp_for_attempt(t: &TcpStream, direct_only: bool) -> Result<UdpSocket, String> {
+    if !direct_only {
+        return udp_v4_wildcard();
+    }
+    if let Some(bind_addr) = local_bind_addr(t) {
+        if let Ok(u) = UdpSocket::bind(bind_addr) {
+            return Ok(u);
+        }
+        return udp_wildcard(bind_addr.is_ipv6());
+    }
+    udp_v4_wildcard()
+}
+
+/// Local UDP endpoint on the exact interface that carried the TCP connection, when IP families match.
 fn local_udp(t: &TcpStream, u: &UdpSocket) -> Option<SocketAddr> {
-    let tcp_ip = tcp_local_ip(t)?;
+    let mut addr = local_bind_addr(t)?;
     let udp_local = u.local_addr().ok()?;
-    if tcp_ip.is_ipv4() != udp_local.is_ipv4() {
+    if addr.is_ipv4() != udp_local.is_ipv4() {
         return None;
     }
-    Some(SocketAddr::new(tcp_ip, udp_local.port()))
+    addr.set_port(udp_local.port());
+    Some(addr)
 }
 
 fn merge_candidates(local: Option<SocketAddr>, stun: Vec<SocketAddr>, direct_only: bool) -> Vec<SocketAddr> {
@@ -126,16 +143,19 @@ fn send_matching(u: &UdpSocket, buf: &[u8], peers: &[SocketAddr]) {
 }
 
 /// How to open, per attempt.
-/// Attempt 0 is direct-first (no STUN, immediate probe on the TCP interface).
-/// Attempts 1..WAYS fall back to STUN + local candidates with NAT traversal:
-/// `None`: server sends first to open its NAT, client follows after 200 ms.
-/// `Some(reach)`: client sends TTL-limited packets to open its own NAT without reaching the server's NAT uninvited.
+/// Default schedule: Attempt 0 is direct-first (no STUN, immediate probe on the TCP interface);
+/// Attempts 1..WAYS fall back to IPv4 STUN + local backup with NAT traversal.
+/// LIVE_WAY preserves upstream's exact 0..4 index mapping: [None, 2..=8, None, 2..=4, 4..=12].
 fn ways() -> (Vec<Option<std::ops::RangeInclusive<u32>>>, bool) {
-    let w = vec![None, None, Some(2..=8), Some(2..=4), Some(4..=12)];
-    match std::env::var("LIVE_WAY").ok().and_then(|x| x.parse::<usize>().ok()).and_then(|i| w.get(i).cloned()) {
-        Some(chosen) => (vec![chosen; WAYS], true),
-        None => (w, false),
+    let upstream_index = [None, Some(2..=8), None, Some(2..=4), Some(4..=12)];
+    if let Some(chosen) = std::env::var("LIVE_WAY")
+        .ok()
+        .and_then(|x| x.parse::<usize>().ok())
+        .and_then(|i| upstream_index.get(i).cloned())
+    {
+        return (vec![chosen; WAYS], true);
     }
+    (vec![None, None, Some(2..=8), Some(2..=4), Some(4..=12)], false)
 }
 
 /// Client: meet the server behind `relay` ("host:port") and open the path. -> (relay connection, socket, the server's address)
@@ -253,8 +273,9 @@ impl Listener {
         if k != key() { return Err("wrong key".into()) }
         if what != "probe" && what != "session" { return Err("not one of ours".into()) }
         let mut open = None;
+        let forced_way = std::env::var("LIVE_WAY").is_ok();
         for attempt in 0..WAYS {
-            let direct_only = attempt == 0;
+            let direct_only = attempt == 0 && !forced_way;
             let u = udp_for_attempt(&w, direct_only)?;
             let mine = candidates(&w, &u, direct_only);
             writeln!(w, "at {}", join(&mine)).map_err(|e| e.to_string())?;
@@ -350,5 +371,17 @@ mod tests {
         let u_fallback = udp_for_attempt(&s, false).unwrap();
         assert!(u_fallback.local_addr().unwrap().ip().is_unspecified());
         assert_eq!(local_udp(&s, &u_fallback).unwrap().ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+        // Dual-stack: IPv6 TCP uses IPv6 on direct attempt 0, but still uses IPv4 wildcard on STUN fallback.
+        if let Ok(l6) = TcpListener::bind("[::1]:0") {
+            let a6 = l6.local_addr().unwrap();
+            let c6 = TcpStream::connect(a6).unwrap();
+            let (_s6, _) = l6.accept().unwrap();
+            let u6_direct = udp_for_attempt(&c6, true).unwrap();
+            assert!(u6_direct.local_addr().unwrap().is_ipv6());
+            let u6_fallback = udp_for_attempt(&c6, false).unwrap();
+            assert!(u6_fallback.local_addr().unwrap().is_ipv4());
+            assert!(u6_fallback.local_addr().unwrap().ip().is_unspecified());
+        }
     }
 }

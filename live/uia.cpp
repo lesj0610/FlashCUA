@@ -55,26 +55,31 @@ std::string bstr_to_utf8_clean(BSTR raw) {
     if (needed <= 0) return {};
     std::string out(static_cast<size_t>(needed), '\0');
     WideCharToMultiByte(CP_UTF8, 0, raw, static_cast<int>(wlen), out.data(), needed, nullptr, nullptr);
-    // Strip tabs/newlines and collapse whitespace so TSV output stays single-line and compact.
+    // Strip tabs/newlines, collapse whitespace, and truncate strictly on UTF-8 character boundaries.
     std::string clean;
     clean.reserve(std::min<size_t>(out.size(), 96));
     bool prev_space = true;
-    for (unsigned char ch : out) {
-        if (ch == '\t' || ch == '\r' || ch == '\n' || ch < 0x20) {
+    size_t i = 0;
+    while (i < out.size()) {
+        const unsigned char ch = static_cast<unsigned char>(out[i]);
+        if (ch == '\t' || ch == '\r' || ch == '\n' || ch < 0x20 || ch == ' ') {
             if (!prev_space) {
+                if (clean.size() + 1 > 96) break;
                 clean.push_back(' ');
                 prev_space = true;
             }
-        } else if (ch == ' ') {
-            if (!prev_space) {
-                clean.push_back(' ');
-                prev_space = true;
-            }
-        } else {
-            clean.push_back(static_cast<char>(ch));
-            prev_space = false;
+            ++i;
+            continue;
         }
-        if (clean.size() >= 96) break;
+        size_t clen = 1;
+        if ((ch & 0xE0) == 0xC0) clen = 2;
+        else if ((ch & 0xF0) == 0xE0) clen = 3;
+        else if ((ch & 0xF8) == 0xF0) clen = 4;
+        if (i + clen > out.size()) break;
+        if (clean.size() + clen > 96) break;
+        clean.append(out, i, clen);
+        prev_space = false;
+        i += clen;
     }
     while (!clean.empty() && clean.back() == ' ') clean.pop_back();
     return clean;
@@ -165,6 +170,12 @@ extern "C" __declspec(dllexport) int uia_in_rect(
             __uuidof(IUIAutomation), reinterpret_cast<void**>(uia.GetAddressOf())
         );
         if (SUCCEEDED(hr_uia) && uia) {
+            // Bound synchronous COM connection and transaction timeouts so unresponsive apps never stall UIA.
+            ComPtr<IUIAutomation2> uia2;
+            if (SUCCEEDED(uia.As(&uia2)) && uia2) {
+                uia2->put_ConnectionTimeout(80);
+                uia2->put_TransactionTimeout(80);
+            }
             ComPtr<IUIAutomationTreeWalker> walker;
             uia->get_ControlViewWalker(walker.GetAddressOf());
 
@@ -199,11 +210,19 @@ extern "C" __declspec(dllexport) int uia_in_rect(
                 }
             }
 
+            // Strict weak ordering by row band (center_y / 16), then center_x, then tie-breakers.
             std::sort(found.begin(), found.end(), [](const FoundElement& a, const FoundElement& b) {
-                const LONG ay = (a.top + a.bottom) / 2;
-                const LONG by = (b.top + b.bottom) / 2;
-                if (std::abs(ay - by) > 12) return ay < by;
-                return (a.left + a.right) < (b.left + b.right);
+                const LONG ay2 = a.top + a.bottom;
+                const LONG by2 = b.top + b.bottom;
+                const LONG arow = ay2 >= 0 ? (ay2 / 32) : ((ay2 - 31) / 32);
+                const LONG brow = by2 >= 0 ? (by2 / 32) : ((by2 - 31) / 32);
+                if (arow != brow) return arow < brow;
+                const LONG ax2 = a.left + a.right;
+                const LONG bx2 = b.left + b.right;
+                if (ax2 != bx2) return ax2 < bx2;
+                if (ay2 != by2) return ay2 < by2;
+                if (a.left != b.left) return a.left < b.left;
+                return a.name < b.name;
             });
 
             std::string buf;

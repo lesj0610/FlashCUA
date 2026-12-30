@@ -477,49 +477,80 @@ class Desk(Screen):
         return Image.frombuffer("RGB", s.size, s.raw, "raw", "BGRX", 0, 1)
 
     def grab_crop(self, x1, y1, x2, y2):
-        """Thread-safe native-pixel sub-rectangle grab via mss (no downsampling)."""
+        """Thread-safe native-pixel sub-rectangle grab (excludes Live panel if overlapping)."""
         self.check()
-        import mss
+        vx, vy = self.left + int(x1), self.top + int(y1)
         width, height = max(1, int(x2 - x1)), max(1, int(y2 - y1))
+        if self.panel:
+            try:
+                win_rect = api("GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+                pr = W.RECT()
+                if win_rect(self.panel, C.byref(pr)):
+                    overlaps = pr.right > vx and pr.left < vx + width and pr.bottom > vy and pr.top < vy + height
+                    if overlaps:
+                        wf = WindowFilter(self.panel, (vx, vy, width, height))
+                        sc = ScaledCapture((width, height))
+                        try:
+                            img = sc.grab((vx, vy, width, height), wf)
+                            self.check()
+                            return img
+                        finally:
+                            sc.close()
+                            wf.close()
+            except Exception:
+                pass
+        import mss
         with mss.MSS() as sct:
-            s = sct.grab(dict(left=self.left + int(x1), top=self.top + int(y1), width=width, height=height))
+            s = sct.grab(dict(left=vx, top=vy, width=width, height=height))
         self.check()
         return Image.frombuffer("RGB", s.size, s.raw, "raw", "BGRX", 0, 1)
 
-    def uia_elements(self, x1, y1, x2, y2, ignore_pid=0):
-        """Query compact Windows UI Automation controls inside physical monitor rect (x1, y1, x2, y2)."""
+    def uia_elements(self, x1, y1, x2, y2, ignore_pid=0, timeout_s=0.18):
+        """Query compact Windows UI Automation controls off the input worker with a hard timeout."""
         try:
             fn = api("uia_in_rect", C.c_int, W.LONG, W.LONG, W.LONG, W.LONG, W.DWORD, C.c_char_p, C.c_int, dll=native())
         except (AttributeError, OSError):
             return []
-        buf = C.create_string_buffer(16384)
-        n = fn(
-            int(self.left + x1), int(self.top + y1),
-            int(self.left + x2), int(self.top + y2),
-            int(ignore_pid or 0),
-            buf, len(buf),
-        )
-        if n <= 0:
-            return []
-        text = buf.raw[:n].decode("utf-8", errors="replace")
-        out = []
-        for line in text.splitlines():
-            parts = line.split("\t", 5)
-            if len(parts) != 6:
-                continue
+        result = []
+        done = threading.Event()
+        vx1, vy1 = int(self.left + x1), int(self.top + y1)
+        vx2, vy2 = int(self.left + x2), int(self.top + y2)
+        left, top = self.left, self.top
+        pid = int(ignore_pid or 0)
+
+        def worker():
             try:
-                el_l, el_t, el_r, el_b = (int(parts[i]) for i in range(4))
-            except ValueError:
-                continue
-            out.append({
-                "x1": el_l - self.left,
-                "y1": el_t - self.top,
-                "x2": el_r - self.left,
-                "y2": el_b - self.top,
-                "kind": parts[4],
-                "name": parts[5],
-            })
-        return out
+                physical_pixels()
+                buf = C.create_string_buffer(16384)
+                n = fn(vx1, vy1, vx2, vy2, pid, buf, len(buf))
+                if n <= 0:
+                    return
+                text = buf.raw[:n].decode("utf-8", errors="replace")
+                for line in text.splitlines():
+                    parts = line.split("\t", 5)
+                    if len(parts) != 6:
+                        continue
+                    try:
+                        el_l, el_t, el_r, el_b = (int(parts[i]) for i in range(4))
+                    except ValueError:
+                        continue
+                    result.append({
+                        "x1": el_l - left,
+                        "y1": el_t - top,
+                        "x2": el_r - left,
+                        "y2": el_b - top,
+                        "kind": parts[4],
+                        "name": parts[5],
+                    })
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        threading.Thread(target=worker, name="uia-zoom", daemon=True).start()
+        if not done.wait(timeout=max(0.05, float(timeout_s))):
+            return []
+        return result
 
     def look_after_action(self, after=None):
         return self.look(after_action=True, after=after)

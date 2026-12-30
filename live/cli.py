@@ -84,13 +84,13 @@ def render_zoom_crop(
     W, H = max(1, int(desk.W)), max(1, int(desk.H))
     ux, uy = max(1.0, float(units[0])), max(1.0, float(units[1]))
     x1, y1, x2, y2 = (float(args[i]) for i in range(4))
-    if min(x1, x2) < -1.0 or min(y1, y2) < -1.0 or max(x1, x2) > ux + 1.0 or max(y1, y2) > uy + 1.0:
+    if min(x1, x2) < 0.0 or min(y1, y2) < 0.0 or max(x1, x2) > ux or max(y1, y2) > uy:
         raise ValueError(
             f"zoom! coordinates ({args[0]},{args[1]},{args[2]},{args[3]}) are outside "
-            f"0..{int(ux)} x 0..{int(uy)}; use normalized full-screen coordinates, not physical pixels"
+            f"0..{int(ux)} x 0..{int(uy)}; use the same full-screen coordinate system as click!"
         )
-    lo_x, hi_x = max(0.0, min(x1, x2)), min(ux, max(x1, x2))
-    lo_y, hi_y = max(0.0, min(y1, y2)), min(uy, max(y1, y2))
+    lo_x, hi_x = min(x1, x2), max(x1, x2)
+    lo_y, hi_y = min(y1, y2), max(y1, y2)
 
     px1 = max(0, min(W - 1, round(lo_x * (W - 1) / ux)))
     px2 = max(px1 + 1, min(W, round(hi_x * (W - 1) / ux) + 1))
@@ -213,8 +213,11 @@ def render_zoom_crop(
         "y1": round(ry1),
         "x2": round(rx2),
         "y2": round(ry2),
+        "units": [int(ux), int(uy)],
         "w": out_w,
         "h": out_h,
+        "raw_size": [cw, ch],
+        "capped": bool(long_edge > max_edge),
         "jpg": base64.b64encode(buf.getvalue()).decode("ascii"),
     }
     if pointer_norm is not None:
@@ -242,7 +245,6 @@ class Run:
         self.kick = threading.Event(); self.on_end = None                     # kick: a picture now, not at the next tick; on_end(status, text): the moment it has ended
         self.state = threading.Lock()
         self.workers = []
-        self._zoom_act = 0
         if hands:
             hands.on_error = lambda error: self.finish("input error", str(error))
             hands.on_zoom = self.send_zoom
@@ -268,29 +270,31 @@ class Run:
             try: self.on_end(status, text)
             except Exception as e: self.log("on_end", error=repr(e))
 
-    def schedule(self, step, done):
+    def schedule(self, step, done, act=None):
         # An arriving action cannot enter a new queue epoch after Stop.
         with self.state:
             if not self.over.is_set():
-                self.hands.run(step, done)
+                self.hands.run(step, done, act=act)
 
-    def send_zoom(self, step, units):
+    def send_zoom(self, step, units, act=None):
         if self.over.is_set() or not hasattr(self, "link"):
             return
         try:
             ignore_pid = getattr(self.hands, "panel_pid", 0) if self.hands else 0
             payload = render_zoom_crop(self.desk, step[2], units, ignore_pid=ignore_pid)
+            if self.over.is_set():
+                return
+            if act is not None:
+                payload["act"] = int(act)
             self.link.send(wire.CTRL, wire.ctrl(zoom=payload))
-            self.log("zoom", x1=payload["x1"], y1=payload["y1"], x2=payload["x2"], y2=payload["y2"],
+            self.log("zoom", act=act, x1=payload["x1"], y1=payload["y1"], x2=payload["x2"], y2=payload["y2"],
                      w=payload["w"], h=payload["h"], bytes=len(payload["jpg"]),
                      elements=len(payload.get("elements") or ()), pointer=payload.get("pointer"))
-        except ValueError as error:
-            self.stats["errors"] += 1
-            if self._zoom_act:
-                self.link.send(wire.CTRL, wire.ctrl(error=str(error), act=self._zoom_act))
-            self.log("zoom_error", error=str(error))
         except Exception as error:
-            self.log("zoom_error", error=repr(error))
+            self.stats["errors"] += 1
+            if act is not None and not self.over.is_set():
+                self.link.send(wire.CTRL, wire.ctrl(error=str(error), act=int(act)))
+            self.log("zoom_error", act=act, error=str(error))
 
     # ---- down
     def receive(self):
@@ -348,9 +352,7 @@ class Run:
                 e = problem(s)
                 if e: a["bad"] = True; self.stats["errors"] += 1; self.link.send(wire.CTRL, wire.ctrl(error=e, act=n)); self.log("error", act=n, error=e, step=s); continue
                 rec = dict(step=list(s), got=round(t, 2)); a["steps"].append(rec); self.stats["steps"] += 1
-                if s[0] == "event" and s[1] == "zoom":
-                    self._zoom_act = n
-                self.schedule(s, lambda done, error=None, n=n, rec=rec: self.did(n, rec, done, error))
+                self.schedule(s, lambda done, error=None, n=n, rec=rec: self.did(n, rec, done, error), act=n)
         if fin and not a["final"]: a["final"] = True; a["last"] = t; self.log("act", act=n, frame=frame, text=text, first=round(a["first"], 2), last=round(t, 2))
         while (x := self.acts.get(self.order)) is not None and x["final"]:
             k = self.order; self.order += 1; self.schedule(("event", "noop", [], []), lambda done, k=k: self.carried(k, done))

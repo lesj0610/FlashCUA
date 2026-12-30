@@ -386,6 +386,20 @@ class Conversation(cli.Run):
         self.events.put(("draw", (self, event)))
 
 
+def _valid_capture_size(value):
+    s = str(value or "").strip().lower()
+    if "x" not in s:
+        return None
+    parts = s.split("x", 1)
+    try:
+        w, h = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if w > 0 and h > 0 and w % 32 == 0 and h % 32 == 0 and w <= 7680 and h <= 4320:
+        return f"{w}x{h}"
+    return None
+
+
 class Client:
     def __init__(self, args, emit, events, loading):
         self.args, self.emit, self.events = args, emit, events
@@ -406,8 +420,8 @@ class Client:
         self.jobs = {}
         self.last_screens = []
         self.last_selected_screen = 1
-        raw_size = str(getattr(args, "size", "1280x736") or "1280x736").strip().lower()
-        self.last_capture_size = raw_size if raw_size in ("1280x736", "1536x864", "1920x1088") else "1280x736"
+        self.cli_capture_size = _valid_capture_size(getattr(args, "size", None)) or "1280x736"
+        self.last_capture_size = self.cli_capture_size
         self.control_server = None
         self.apply_saved_connection(override_relay=False)
 
@@ -669,15 +683,23 @@ class Client:
         action_delay_ms = max(0, min(2000, int(data.get("action_delay_ms", 0) or 0)))
         typing_ms = max(0.5, min(200.0, float(data.get("typing_ms", args.typing_ms) or args.typing_ms)))
         timeout = max(15.0, min(3600.0, float(data.get("timeout", args.timeout) or args.timeout)))
-        req_size = str(data.get("capture_size") or self.last_capture_size or getattr(args, "size", "1280x736") or "1280x736").strip().lower()
-        capture_size = req_size if req_size in ("1280x736", "1536x864", "1920x1088") else self.last_capture_size
+        req_raw = data.get("capture_size")
+        # Preserve custom CLI --size unless WPF explicitly picks a different preset.
+        if req_raw is not None:
+            req_clean = str(req_raw).strip().lower()
+            if self.cli_capture_size not in ("1280x736", "1536x864", "1920x1088") and req_clean == "1280x736":
+                capture_size = self.last_capture_size
+            else:
+                capture_size = _valid_capture_size(req_clean) or self.last_capture_size
+        else:
+            capture_size = self.last_capture_size
         self.last_capture_size = capture_size
         args.typing_ms, args.timeout = typing_ms, timeout
 
         if self.run and (
             args.frames != recording
             or args.display != display
-            or getattr(args, "size", "1280x736") != capture_size
+            or getattr(args, "size", self.cli_capture_size) != capture_size
             or self.run.over.is_set()
         ):
             self.run.finish("interrupted")
@@ -701,7 +723,7 @@ class Client:
                 self.saved_key_loaded = True
         relay = self.local or cli.endpoint(args)
         args.frames, args.display, args.size = recording, display, capture_size
-        options = {"dump": False, "machine": args.machine}
+        options = {"dump": False, "machine": args.machine, "zoom": True}
         desk = cli.capture(args)
         desk.panel = self.hwnd
         hands = DesktopHands(desk, cmd=args.cmd, typing_ms=args.typing_ms, action_delay_ms=action_delay_ms)

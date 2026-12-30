@@ -340,4 +340,35 @@ def test_capture_size_presets_wired_across_settings_live_and_panel():
 
     assert "captureSizeItems" in live_cs
     assert "capture_size = prefs.captureSize" in live_cs
-    assert 'getattr(args, "size", "1280x736") != capture_size' in panel_py
+    assert 'getattr(args, "size", self.cli_capture_size) != capture_size' in panel_py
+
+
+def test_panel_preserves_custom_cli_capture_size(monkeypatch, tmp_path):
+    """Custom CLI --size (e.g. 1024x768) must not be silently overwritten to 1280x736."""
+    import importlib
+    import queue
+    import sys
+    import types
+
+    fake_win = types.ModuleType("win32desk")
+    fake_win.Hands = type("Hands", (), {"__init__": lambda self, *a, **kw: None})
+    fake_win.monitors = lambda: [{"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True}]
+    fake_cli = types.ModuleType("cli")
+    fake_cli.HERE = tmp_path
+    fake_cli.Run = type("Run", (), {})
+    fake_cli.endpoint = lambda a: a.relay
+
+    monkeypatch.syspath_prepend(str(ROOT / "live"))
+    monkeypatch.setitem(sys.modules, "win32desk", fake_win)
+    monkeypatch.setitem(sys.modules, "cli", fake_cli)
+    monkeypatch.delitem(sys.modules, "panel", raising=False)
+
+    panel = importlib.import_module("panel")
+    monkeypatch.setattr(panel, "load_saved_connection", lambda: {"relay": "", "key": ""})
+    args = types.SimpleNamespace(
+        relay="127.0.0.1:9000", display=None, typing_ms=1.0, timeout=300,
+        frames="none", machine="win", cmd="ctrl", size="1024x768",
+    )
+    client = panel.Client(args, lambda *a, **kw: None, queue.SimpleQueue(), loading=False)
+    assert client.cli_capture_size == "1024x768"
+    assert client.last_capture_size == "1024x768"

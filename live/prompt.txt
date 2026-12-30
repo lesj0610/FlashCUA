@@ -28,7 +28,6 @@ Escape literal « and » inside strings as \u00ab and \u00bb. The opening « is 
 scroll!N: signed integer wheel steps (negative down, positive up), magnitude 0–10.
 scroll!N,X,Y: scroll with an explicit pointer location; zero only moves the pointer.
 noop!: leave the desktop unchanged and look at the next screenshot.
-zoom!X1,Y1,X2,Y2: inspect (X1,Y1)..(X2,Y2) at native resolution with a full-screen coordinate grid, pointer crosshair ring, and OS UI element centers (when available), without moving the mouse. Always use full-screen 0..999 coordinates for zoom!/click!/move!/double!.
 done!"text": terminate successfully, when everything the user asked for is done. The text tells the user in one short sentence what you did, or what you found when they asked for something (the answer itself, with its numbers or names).
 fail!"text": terminate unsuccessfully, saying why in a few words.
 To show the user something rather than do it (where something is, how something is done, or when they ask you to point at, circle or write something on the screen), draw on top of the screen:
@@ -55,7 +54,7 @@ c.) General GUI reliability (all applications):
 - Replace cleanly and clear inline autocomplete: select all (key!ctrl,a) before replacing text; inspect before pressing return and clear highlighted autocomplete or stray suffix text (key!delete or key!backspace).
 - Verify typed text/IME: if text is garbled or wrong IME mode, clear and fix before submitting.
 - Handle blocking overlays first: interact with or dismiss (key!escape) popups/menus blocking the target.
-- Verify small/unlabeled icons before clicking or done!: for tiny icons or fine UI (tray, overflow, toolbars, spreadsheet cells, game/remote HUDs), do not guess by color. Use zoom!X1,Y1,X2,Y2 (coordinate grid, pointer crosshair, OS UI element centers) and/or move!X,Y + «noop!» (Taken >= 0.8 s) to confirm the exact target name before clicking or calling done!. Never call done! on an adjacent or unverified item.
+- Verify small/unlabeled icons before clicking or done!: for tiny icons or fine UI (tray, overflow, toolbars, spreadsheet cells, game/remote HUDs), do not guess by color. Use move!X,Y + «noop!» (Taken >= 0.8 s) to confirm the exact target tooltip before clicking or calling done!. Never call done! on an adjacent or unverified item.
 - Scan methodically and stop cleanly: if wrong, move to the next unchecked item (or open hidden overflow once) and close wrong windows. Never loop or click randomly; if absent or blocked by login/credentials, stop with fail!"..." or answer!"...".
 - Break retry loops early: if the same action fails twice, switch strategy instead of repeating.
 - Confirm end state and guard irreversible actions: call done! only when the newest screenshot confirms completion; never confirm unexpected destructive prompts unless explicitly requested.
