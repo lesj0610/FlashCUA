@@ -405,7 +405,7 @@ class HubServer:
 
         self._lock = threading.Lock()
         self._devices: dict[str, _ConnectedDevice] = {}
-        self._unreleased_relay_devices: dict[str, int | None] = {}
+        self._unreleased_relay_devices: dict[str, set[int | None]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._unauth_total = 0
         self._unauth_by_ip: dict[str, int] = {}
@@ -679,7 +679,9 @@ class HubServer:
                         removed = True
                         if dev.has_session:
                             ep = self._get_relay_epoch() if self._get_relay_epoch is not None else None
-                            self._unreleased_relay_devices.setdefault(dev.device_id, None if ep is None else int(ep))
+                            self._unreleased_relay_devices.setdefault(dev.device_id, set()).add(
+                                None if ep is None else int(ep)
+                            )
                 self._fail_device_pending(dev, f"Device '{dev.name}' disconnected during task")
                 if removed:
                     print(f"hub: device disconnected name={dev.name!r} id={dev.device_id}", flush=True)
@@ -1065,8 +1067,10 @@ class HubServer:
                     others_to_release.append(other)
             target_has_session = bool(target.has_session)
             stale_unreleased = [
-                (did, ep) for did, ep in self._unreleased_relay_devices.items()
+                (did, ep)
+                for did, eps in self._unreleased_relay_devices.items()
                 if did != target.device_id and did not in self._devices
+                for ep in sorted(eps, key=lambda x: (-1 if x is None else x))
             ]
             # If target already owns an active relay session, stale disconnected records are superseded.
             if target_has_session and stale_unreleased:
@@ -1112,14 +1116,18 @@ class HubServer:
             for did, saved_ep in stale_unreleased:
                 check_ep = saved_ep if saved_ep is not None else initial_epoch
                 st_op, h_op = self._begin_relay_release_locked(check_ep)
-                stale_rel_ops.append((did, st_op, h_op))
+                stale_rel_ops.append((did, saved_ep, st_op, h_op))
 
         if stale_rel_ops:
             all_cleared = True
-            for did, st_op, h_op in stale_rel_ops:
+            for did, saved_ep, st_op, h_op in stale_rel_ops:
                 if self._finish_relay_release(st_op, h_op):
                     with self._lock:
-                        self._unreleased_relay_devices.pop(did, None)
+                        eps = self._unreleased_relay_devices.get(did)
+                        if eps is not None:
+                            eps.discard(saved_ep)
+                            if not eps:
+                                self._unreleased_relay_devices.pop(did, None)
                 else:
                     all_cleared = False
             if not all_cleared:
@@ -1164,7 +1172,7 @@ class HubServer:
             if not released_ok:
                 with self._lock:
                     if self._devices.get(other.device_id) is not other:
-                        self._unreleased_relay_devices[other.device_id] = initial_epoch
+                        self._unreleased_relay_devices.setdefault(other.device_id, set()).add(initial_epoch)
                     if job["cancelled"] or job["done"].is_set() or target.active_job_id != job_id:
                         return 200, job["payload"]
                     self._rollback_reservation_locked(target, job_id, remove_job=True)

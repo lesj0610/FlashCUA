@@ -1150,6 +1150,33 @@ def test_hub_r3_regressions_reserved_expiry_unreleased_retry_and_server_release(
         # Retry now sees active epoch=0, yet MUST still query stored failed epoch=1 -> 409!
         code_d2, _ = srv_d._api_run({"task": "d2", "device": "PC2", "timeout": 15})
         assert code_d2 == 409
+
+        # 3. Same device_id reconnects with has_session=True on epoch 2 after epoch 1 closed ok:
+        #    both epoch 1 and epoch 2 must be verified (must NOT skip epoch 2!).
+        with srv_d._lock:
+            srv_d._unreleased_relay_devices.clear()
+        rec_state["closed_epochs"].clear()
+        rec_state["epoch"] = 1
+        rec_state["records"][1] = {"closed_ev": threading.Event(), "closed_ok": True}
+        c_same = _connect_raw(srv_d.agent_port, "d-same", "PCSame", has_session=True)
+        assert _wait_until(lambda: len(srv_d.devices_snapshot()) == 2, timeout=3.0)
+        c_same.close()
+        assert _wait_until(lambda: len(srv_d.devices_snapshot()) == 1, timeout=3.0)
+        rec_state["records"][1]["closed_ev"].set()
+
+        # Reconnect same device_id with active epoch=2, then disconnect without closing epoch 2!
+        rec_state["epoch"] = 2
+        ev2 = threading.Event()
+        rec_state["records"][2] = {"closed_ev": ev2, "closed_ok": True}
+        c_same2 = _connect_raw(srv_d.agent_port, "d-same", "PCSame", has_session=True)
+        assert _wait_until(lambda: len(srv_d.devices_snapshot()) == 2, timeout=3.0)
+        c_same2.close()
+        assert _wait_until(lambda: len(srv_d.devices_snapshot()) == 1, timeout=3.0)
+
+        # Next PC2 run must check epoch 2 too (ev2 is not set yet -> times out waiting -> 409, epoch 2 requested!).
+        code_d3, _ = srv_d._api_run({"task": "d3", "device": "PC2", "timeout": 15})
+        assert code_d3 == 409
+        assert 2 in rec_state["closed_epochs"]
         c2.close()
     finally:
         srv_d.stop()
