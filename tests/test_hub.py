@@ -843,7 +843,146 @@ def test_hub_r2_regressions_deadlock_unconfirmed_release_stop_during_switch_and_
         t5.join(timeout=3.0)
         assert box5["r"][0] == 200 and box5["r"][1]["text"] == "recovered"
 
+        # Stop on already-finished job returns 200 already_finished.
+        fin_code, fin_pay = srv._api_stop(job_id=m5["job_id"])
+        assert fin_code == 200 and fin_pay["status"] == "already_finished"
+
         c1.close()
         c2.close()
     finally:
         srv.stop()
+
+
+def test_hub_r3_regressions_reserved_expiry_unreleased_retry_and_server_release(tmp_path):
+    key = "r3-regression-key"
+
+    def _connect_raw(port, dev_id, name, *, has_session=False):
+        s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        r = hub._LineReader(s)
+        ch = r.recv_json(timeout=2.0)
+        nonce_c = "1234abcd"
+        k = key.encode("utf-8")
+        hub._send_raw_json(s, {
+            "type": "hello",
+            "protocol": 1,
+            "device_id": dev_id,
+            "nonce": nonce_c,
+            "auth": hub._client_auth_tag(k, ch["nonce"], nonce_c, dev_id),
+        })
+        w = r.recv_json(timeout=2.0)
+        assert w["type"] == "welcome"
+        sk = hub._derive_session_key(k, ch["nonce"], nonce_c, dev_id)
+        chan = hub._SignedChannel(s, r, sk, tx_dir="c2s", rx_dir="s2c")
+        chan.send({
+            "type": "register",
+            "name": name,
+            "hostname": name,
+            "platform": "win32",
+            "screens": ["Screen 1"],
+            "selected_screen": 1,
+            "busy": False,
+            "has_session": has_session,
+        })
+        return chan
+
+    # Part A: Without server-side on_release_relay, disconnected PC with unconfirmed session blocks retry with 409;
+    # and heartbeat expiry during reservation never dispatches stop/run.
+    srv = hub.HubServer(
+        agent_bind="127.0.0.1",
+        agent_port=0,
+        live_key=key,
+        api_port=0,
+        api_token="tok",
+        discovery_path=tmp_path / "control_a.json",
+        heartbeat_interval=0.2,
+        heartbeat_timeout=5.0,
+    )
+    srv.start()
+    try:
+        c1 = _connect_raw(srv.agent_port, "d1", "PC1", has_session=True)
+        c2 = _connect_raw(srv.agent_port, "d2", "PC2", has_session=False)
+        assert _wait_until(lambda: len(srv.devices_snapshot()) == 2, timeout=3.0)
+
+        # 1. Heartbeat expires reserved (undispatched) job while waiting for release_ack -> no stop/run sent to PC2!
+        box = {}
+        t = threading.Thread(target=lambda: box.setdefault("r", srv._api_run({"task": "exp", "device": "PC2", "timeout": 15})), daemon=True)
+        t.start()
+        rel = c1.recv(timeout=2.0)
+        assert rel["type"] == "release_session"
+        # Force job deadline into the past so heartbeat expires it before release_ack arrives.
+        with srv._lock:
+            for j in srv._jobs.values():
+                if j["device_id"] == "d2" and not j["done"].is_set():
+                    j["deadline"] = time.monotonic() - 20.0
+        assert _wait_until(lambda: not srv._api_status()["busy"], timeout=2.0)
+        c1.send({"type": "release_ack", "req_id": rel["req_id"], "ok": True})
+        t.join(timeout=3.0)
+        assert box["r"][0] == 200 and box["r"][1]["status"] == "timeout"
+        # Verify PC2 received neither 'stop' nor 'run' (only possible 'ping').
+        c2_non_ping = []
+        deadline = time.monotonic() + 0.35
+        while time.monotonic() < deadline:
+            try:
+                m = c2.recv(timeout=0.1)
+                if m and m.get("type") != "ping":
+                    c2_non_ping.append(m["type"])
+            except socket.timeout:
+                break
+        assert c2_non_ping == []
+
+        # 2. Mark PC1 has_session=True again, disconnect PC1 mid-release -> 1st AND 2nd retries MUST both return 409!
+        c1.send({"type": "status_update", "has_session": True})
+        assert _wait_until(lambda: any(d["device_id"] == "d1" and d["has_session"] for d in srv.devices_snapshot()), timeout=2.0)
+        box2 = {}
+        t2 = threading.Thread(target=lambda: box2.setdefault("r", srv._api_run({"task": "r1", "device": "PC2", "timeout": 15})), daemon=True)
+        t2.start()
+        rel2 = None
+        dl2 = time.monotonic() + 2.0
+        while time.monotonic() < dl2:
+            m = c1.recv(timeout=0.5)
+            if m and m.get("type") != "ping":
+                rel2 = m
+                break
+        assert rel2 is not None and rel2["type"] == "release_session"
+        c1.close()
+        t2.join(timeout=3.0)
+        assert box2["r"][0] == 409
+        # Immediate retry must STILL return 409 (unconfirmed disconnected session cannot be bypassed!).
+        code_retry, _ = srv._api_run({"task": "r2", "device": "PC2", "timeout": 15})
+        assert code_retry == 409
+        c2.close()
+    finally:
+        srv.stop()
+
+    # Part B: With server-side on_release_relay callback (as wired in live/server.py),
+    # server-confirmed relay teardown allows PC2 to run cleanly after PC1 drops.
+    relay_closed = []
+    srv_b = hub.HubServer(
+        agent_bind="127.0.0.1",
+        agent_port=0,
+        live_key=key,
+        api_port=0,
+        api_token="tok",
+        discovery_path=tmp_path / "control_b.json",
+        on_release_relay=lambda: (relay_closed.append(1) or True),
+    )
+    srv_b.start()
+    try:
+        c1 = _connect_raw(srv_b.agent_port, "d1", "PC1", has_session=True)
+        c2 = _connect_raw(srv_b.agent_port, "d2", "PC2", has_session=False)
+        assert _wait_until(lambda: len(srv_b.devices_snapshot()) == 2, timeout=3.0)
+        c1.close()
+        assert _wait_until(lambda: len(srv_b.devices_snapshot()) == 1, timeout=3.0)
+        box_b = {}
+        tb = threading.Thread(target=lambda: box_b.setdefault("r", srv_b._api_run({"task": "ok", "device": "PC2", "timeout": 15})), daemon=True)
+        tb.start()
+        mb = c2.recv(timeout=2.0)
+        assert mb["type"] == "run"
+        c2.send({"type": "run_ack", "req_id": mb["req_id"], "job_id": mb["job_id"], "code": 200, "payload": {"ok": True}})
+        c2.send({"type": "job_done", "job_id": mb["job_id"], "payload": {"ok": True, "status": "done", "text": "switched"}})
+        tb.join(timeout=3.0)
+        assert len(relay_closed) >= 1
+        assert box_b["r"][0] == 200 and box_b["r"][1]["text"] == "switched"
+        c2.close()
+    finally:
+        srv_b.stop()

@@ -443,7 +443,7 @@ def register(ctx) -> None:
 
     ctx.register_cli_command(
         name="flashcua",
-        help="Manage FlashCUA desktop agent connection (status / connect / reset)",
+        help="Manage FlashCUA desktop agent connection (status / devices / connect / reset)",
         setup_fn=_setup_cli,
         handler_fn=_handle_cli,
     )

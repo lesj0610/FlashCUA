@@ -623,7 +623,8 @@ class Client:
     def _api_status(self):
         with self._api_lock:
             busy = self._is_busy()
-            has_session = (self.run is not None) or (self.worker is not None and self.worker.is_alive())
+            worker = self.worker
+            has_session = (self.run is not None) or (worker is not None and worker.is_alive())
             screens = list(self.last_screens)
             selected = self.last_selected_screen
             relay = self.args.relay or ""

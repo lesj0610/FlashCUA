@@ -96,6 +96,27 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
     if not listener:
         sys.exit(f"cannot listen on port {os.environ.get('LIVE_PORT', '9000')}")
 
+    relay_lock = threading.Lock()
+    active_relay = {"session": None, "closed_ev": None}
+    main_loop = asyncio.get_running_loop()
+
+    def _close_active_relay() -> bool:
+        with relay_lock:
+            sess = active_relay["session"]
+            ev = active_relay["closed_ev"]
+        if sess is None:
+            return True
+
+        def _wake():
+            sess.closed = True
+            sess.wake.set()
+
+        try:
+            main_loop.call_soon_threadsafe(_wake)
+        except RuntimeError:
+            return False
+        return bool(ev is None or ev.wait(timeout=2.0))
+
     hub_srv = None
     raw_hub_port = os.environ.get("LIVE_HUB_PORT", "").strip()
     hub_auto = os.environ.get("LIVE_HUB_AUTO", "").strip().lower() in ("1", "true", "yes")
@@ -122,6 +143,7 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                     agent_port=hub_port,
                     live_key=live_key,
                     api_port=hub_api_port,
+                    on_release_relay=_close_active_relay,
                 )
                 hub_srv.start()
                 print(
@@ -225,45 +247,56 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                 print(f"session {k}: round trip {link.rtt():.1f} ms, options {o}", flush=True)
                 cls, frames = backend.bind(engine, o, frames)
                 s = cls(engine, link, frames, o)
+                sess_closed = threading.Event()
+                with relay_lock:
+                    active_relay["session"] = s
+                    active_relay["closed_ev"] = sess_closed
                 try:
-                    ears = await hear(run, s)
-                except OSError:
-                    if not s.optional_audio:
-                        raise
-                    print("Speech recognition unavailable", flush=True)
-                    ears = None
-                beat = asyncio.create_task(touch(run / "active"))
+                    try:
+                        ears = await hear(run, s)
+                    except OSError:
+                        if not s.optional_audio:
+                            raise
+                        print("Speech recognition unavailable", flush=True)
+                        ears = None
+                    beat = asyncio.create_task(touch(run / "active"))
 
-                async def newest():  # a new connection (it knows the key) takes over: the old one may be dead without having said so
-                    while links.empty() and not s.closed:
-                        await asyncio.sleep(0.02)
-                    s.closed = True
-                    s.wake.set()
+                    async def newest():  # a new connection (it knows the key) takes over: the old one may be dead without having said so
+                        while links.empty() and not s.closed:
+                            await asyncio.sleep(0.02)
+                        s.closed = True
+                        s.wake.set()
 
-                over = asyncio.create_task(newest())
-                try:
-                    await s.run()
-                except Exception:
-                    import traceback
+                    over = asyncio.create_task(newest())
+                    try:
+                        await s.run()
+                    except Exception:
+                        import traceback
 
-                    traceback.print_exc()
-                    s.closed = True
-                beat.cancel()
-                over.cancel()
-                if ears:
-                    ears.cancel()
-                if s.dumping:
-                    await asyncio.gather(*s.dumping, return_exceptions=True)
-                # Only complete logs may be picked up by the launcher.
-                log = run / f"session{k:05d}.json"
-                if s.timestamp_logs and o.get("timestamp_logs"):
-                    log = run / f"session{time.time_ns()}.json"
-                tmp = log.with_suffix(".tmp")
-                tmp.write_text(json.dumps(s.log))
-                tmp.replace(log)
-                print(f"session {k} over: {len(s.log)} entries", flush=True)
-                await asyncio.sleep(0.5)
-                link.close()
+                        traceback.print_exc()
+                        s.closed = True
+                    beat.cancel()
+                    over.cancel()
+                    if ears:
+                        ears.cancel()
+                    if s.dumping:
+                        await asyncio.gather(*s.dumping, return_exceptions=True)
+                    # Only complete logs may be picked up by the launcher.
+                    log = run / f"session{k:05d}.json"
+                    if s.timestamp_logs and o.get("timestamp_logs"):
+                        log = run / f"session{time.time_ns()}.json"
+                    tmp = log.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(s.log))
+                    tmp.replace(log)
+                    print(f"session {k} over: {len(s.log)} entries", flush=True)
+                    await asyncio.sleep(0.5)
+                    link.close()
+                finally:
+                    with relay_lock:
+                        if active_relay["session"] is s:
+                            active_relay["session"] = None
+                            active_relay["closed_ev"] = None
+                    sess_closed.set()
     finally:
         _stop_hub()
         if prev_sigterm is not None:
