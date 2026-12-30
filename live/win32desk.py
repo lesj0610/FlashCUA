@@ -476,6 +476,16 @@ class Desk(Screen):
         self.check()
         return Image.frombuffer("RGB", s.size, s.raw, "raw", "BGRX", 0, 1)
 
+    def grab_crop(self, x1, y1, x2, y2):
+        """Thread-safe native-pixel sub-rectangle grab via mss (no downsampling)."""
+        self.check()
+        import mss
+        width, height = max(1, int(x2 - x1)), max(1, int(y2 - y1))
+        with mss.MSS() as sct:
+            s = sct.grab(dict(left=self.left + int(x1), top=self.top + int(y1), width=width, height=height))
+        self.check()
+        return Image.frombuffer("RGB", s.size, s.raw, "raw", "BGRX", 0, 1)
+
     def look_after_action(self, after=None):
         return self.look(after_action=True, after=after)
 

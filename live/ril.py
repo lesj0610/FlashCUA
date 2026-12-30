@@ -120,7 +120,7 @@ def problem(step):
     no_key = lambda: next((f"there is no key {k}" for k in a if not is_key(k)), None)
     if n in ("click", "right"): return None if not a else numbers(2, 2, "X,Y")
     if n in ("middle", "double", "triple", "move", "point"): return numbers(2, 2, "X,Y")
-    if n in ("drag", "mark", "arrow"): return numbers(4, 4, "X1,Y1,X2,Y2")
+    if n in ("drag", "mark", "arrow", "zoom"): return numbers(4, 4, "X1,Y1,X2,Y2")
     if n == "scroll": return numbers(1, 3, "N or N,X,Y") if len(a) in (1, 3) else "scroll takes N or N,X,Y"
     if n in ("key", "keydown"): return f"{n} needs the name of a key" if not a else no_key()
     if n == "keyup": return no_key()

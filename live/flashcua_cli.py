@@ -62,7 +62,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "api_key": "",
     "profile": "mistral",
     "reasoning_effort": "low",
-    "max_image_edge": 1540,
+    "max_image_edge": 1920,
     "image_format": "jpeg",
     "image_quality": 85,
     "live_bind": "127.0.0.1",
@@ -262,7 +262,7 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
     if effort not in SUPPORTED_EFFORTS:
         raise ValueError(f"reasoning_effort must be one of {', '.join(SUPPORTED_EFFORTS)}")
     cfg["reasoning_effort"] = effort
-    edge = _parse_int_field(cfg.get("max_image_edge", 1540), "max_image_edge")
+    edge = _parse_int_field(cfg.get("max_image_edge", 1920), "max_image_edge")
     if edge < 0:
         raise ValueError("max_image_edge must be >= 0 (0 = original resolution)")
     cfg["max_image_edge"] = edge

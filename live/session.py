@@ -27,7 +27,7 @@ KEEP = (120, 240)       # screenshots in the context: at 240 all but 120 are col
 
 
 OPEN, CLOSE = "「『《〈", "」』》〉"
-EVENTS = ("click", "right", "middle", "double", "triple", "move", "drag", "scroll", "key", "keydown", "keyup", "mousedown", "mouseup", "type", "answer", "pause", "noop", "done", "fail", "point", "note", "mark", "arrow", "clear")
+EVENTS = ("click", "right", "middle", "double", "triple", "move", "drag", "scroll", "key", "keydown", "keyup", "mousedown", "mouseup", "type", "answer", "pause", "noop", "done", "fail", "zoom", "point", "note", "mark", "arrow", "clear")
 DRAW = ("point", "note", "mark", "arrow", "clear")             # on top of the screen, for the user (the Mac's overlay); not in the screenshots
 
 
@@ -110,7 +110,7 @@ class Frame:
 
 @dataclasses.dataclass
 class Turn:
-    frame: Frame | None; say: str; reply: list; stamp: str = ""; small: Frame | None = None
+    frame: Frame | None; say: str; reply: list; stamp: str = ""; small: Frame | None = None; zoom: dict | None = None
 
 
 class Context:
@@ -122,6 +122,7 @@ class Context:
         self.enc = lambda s: self.tok.encode(s, add_special_tokens=False)
         self.turns, self.cut, self.full_from = [], 0, 0
         self.calls = False
+        self.pending_zoom = None
 
     def start(self, system, words=False, format="qwen4", role="tool", effort="off"):
         # Cache text only, never frames. A new timestamp makes each screenshot unique.
@@ -197,6 +198,7 @@ class Session:
         self.utc_base_ms = None  # Unix milliseconds at zero on the client's monotonic clock
         self.need, self.need_at, self.after = 0, 0.0, bool(o.get("after_action", True))   # after_action: P waits for a frame taken after the last action was carried out
         self.since = None                                                                  # the action the elapsed time counts from, while the newest answers had no program (else: need)
+        self._pending_zoom = None
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
@@ -342,7 +344,12 @@ class Session:
         if "utc_base_ms" in m: self.utc_base_ms = m["utc_base_ms"]
         if "clock" in m: self.utc_base_ms = m["clock"]  # also sent by older clients after a ping
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
-        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []     # (the Mac lets go of everything held and takes the drawings away)
+        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None     # (the Mac lets go of everything held and takes the drawings away)
+        if "zoom" in m and isinstance(m["zoom"], dict):
+            z = m["zoom"]
+            jpg = z.get("jpg")
+            if isinstance(jpg, str) and 0 < len(jpg) <= 2_500_000 and all(k in z for k in ("x1", "y1", "x2", "y2", "w", "h")):
+                self._pending_zoom = z
         if "after_action" in m: self.after = bool(m["after_action"])
         if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
         if "clock" in m or "did" in m: self.log.append(dict(m, at=now()))             # the Mac's clocks, and when it carried out each step (viewer.py)
@@ -482,20 +489,26 @@ class Session:
 
     async def _generate_turn(self, f, say, heard, small, t_turn):
         c, redo = self.ctx, 0
-        while True:
-            t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp); gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
-            async for out in gen:
-                if not t_first:
-                    if self.said: say = " ".join([say, *self.said]).strip(); heard += self.sentences; self.said.clear(); self.sentences.clear(); again = True; break
-                    t_first = now(); cached = out.num_cached_tokens; self.n += 1; self.acts.append([self.n, f.n if f else self.used, False, c.lead]); act = self.acts[-1]; del self.acts[:-4]
-                text += out.text
-                toks.extend(out.token_ids)
-                act[3], ends = c.action(text, out.finished, self.one)
-                act[2] = out.finished; self._send()
-                if self.stopped or ends: break
-            await gen.aclose()
-            if not again: break
-            redo += 1
+        zoom = self._pending_zoom
+        self._pending_zoom = None
+        c.pending_zoom = zoom
+        try:
+            while True:
+                t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp); gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
+                async for out in gen:
+                    if not t_first:
+                        if self.said: say = " ".join([say, *self.said]).strip(); heard += self.sentences; self.said.clear(); self.sentences.clear(); again = True; break
+                        t_first = now(); cached = out.num_cached_tokens; self.n += 1; self.acts.append([self.n, f.n if f else self.used, False, c.lead]); act = self.acts[-1]; del self.acts[:-4]
+                    text += out.text
+                    toks.extend(out.token_ids)
+                    act[3], ends = c.action(text, out.finished, self.one)
+                    act[2] = out.finished; self._send()
+                    if self.stopped or ends: break
+                await gen.aclose()
+                if not again: break
+                redo += 1
+        finally:
+            c.pending_zoom = None
         # Only a sentence, no program: it speaks to the user. Once it may have forgotten the program, and is told so; twice in a row it means that it has finished.
         # An answer with anything like a command in it is never that: it wants to go on, and only its form was wrong.
         kind = "" if self.stopped else closing(act[3]); self.prose = self.prose + 1 if kind == "sentence" else 0
@@ -514,7 +527,7 @@ class Session:
             if "«" in act[3]: self.since = None
             elif self.since is None: self.since = self.need
             self.need, self.need_at = self.n, t_end
-        if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
+        if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None, zoom=zoom))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = not self.said
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
         rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids) if out.prompt_tokens is None else out.prompt_tokens, say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())

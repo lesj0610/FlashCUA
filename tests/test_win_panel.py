@@ -326,3 +326,18 @@ def test_panel_saved_key_bound_to_matching_relay(monkeypatch, tmp_path):
     assert client2.args.relay == "saved.example:9000"
     assert os.environ.get("LIVE_KEY") == "SECRET_FOR_SAVED"
     assert client2.saved_key_loaded is True
+
+
+def test_capture_size_presets_wired_across_settings_live_and_panel():
+    settings_cs = (WIN_DIR / "Settings.cs").read_text(encoding="utf-8")
+    live_cs = (WIN_DIR / "Live.cs").read_text(encoding="utf-8")
+    panel_py = (ROOT / "live" / "panel.py").read_text(encoding="utf-8")
+
+    for preset in ("1280x736", "1536x864", "1920x1088"):
+        assert preset in settings_cs, f"Missing captureSize preset {preset} in Settings.cs"
+        assert preset in live_cs, f"Missing captureSize preset {preset} in Live.cs"
+        assert preset in panel_py, f"Missing captureSize preset {preset} in panel.py"
+
+    assert "captureSizeItems" in live_cs
+    assert "capture_size = prefs.captureSize" in live_cs
+    assert 'getattr(args, "size", "1280x736") != capture_size' in panel_py

@@ -22,6 +22,10 @@ class Screen:
         if im.size != self.size: im = im.resize(self.size, Image.BILINEAR)
         return np.asarray(im), t
 
+    def grab_crop(self, x1, y1, x2, y2):
+        """Capture a native-resolution sub-rectangle (x1, y1, x2, y2) in physical monitor pixels."""
+        return self.grab().crop((x1, y1, x2, y2))
+
 
 class Desk(Screen):
     """The whole screen of an X display, squeezed to the size of the pictures sent (multiples of 32)."""
@@ -59,6 +63,7 @@ class Actions:
         self.held_keys, self.held_mods, self.mouse_held = [], [], False
         self.at = desk.pointer() or (0, 0)
         self.on_error = None
+        self.on_zoom = None
         self.worker = threading.Thread(target=self._loop, daemon=True, name="hands")
         self.worker.start()
 
@@ -230,6 +235,9 @@ class Actions:
         elif n == "key": self._press(a, held)
         elif n == "keydown": self._keydown(a)
         elif n == "keyup": self._keyup(a)
+        elif n == "zoom":
+            if self.on_zoom:
+                self.on_zoom(step, self.units)
         elif n in ("done", "fail"): self._let_go()
         # noop, pause, answer, and the drawings for a user (point, note, mark, arrow, clear): nothing for the hands
 

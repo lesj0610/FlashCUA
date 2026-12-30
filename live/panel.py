@@ -406,6 +406,8 @@ class Client:
         self.jobs = {}
         self.last_screens = []
         self.last_selected_screen = 1
+        raw_size = str(getattr(args, "size", "1280x736") or "1280x736").strip().lower()
+        self.last_capture_size = raw_size if raw_size in ("1280x736", "1536x864", "1920x1088") else "1280x736"
         self.control_server = None
         self.apply_saved_connection(override_relay=False)
 
@@ -667,9 +669,17 @@ class Client:
         action_delay_ms = max(0, min(2000, int(data.get("action_delay_ms", 0) or 0)))
         typing_ms = max(0.5, min(200.0, float(data.get("typing_ms", args.typing_ms) or args.typing_ms)))
         timeout = max(15.0, min(3600.0, float(data.get("timeout", args.timeout) or args.timeout)))
+        req_size = str(data.get("capture_size") or self.last_capture_size or getattr(args, "size", "1280x736") or "1280x736").strip().lower()
+        capture_size = req_size if req_size in ("1280x736", "1536x864", "1920x1088") else self.last_capture_size
+        self.last_capture_size = capture_size
         args.typing_ms, args.timeout = typing_ms, timeout
 
-        if self.run and (args.frames != recording or args.display != display or self.run.over.is_set()):
+        if self.run and (
+            args.frames != recording
+            or args.display != display
+            or getattr(args, "size", "1280x736") != capture_size
+            or self.run.over.is_set()
+        ):
             self.run.finish("interrupted")
             self.run = None
         if self.run:
@@ -690,7 +700,7 @@ class Client:
             if load_matching_run_key(args.relay):
                 self.saved_key_loaded = True
         relay = self.local or cli.endpoint(args)
-        args.frames, args.display = recording, display
+        args.frames, args.display, args.size = recording, display, capture_size
         options = {"dump": False, "machine": args.machine}
         desk = cli.capture(args)
         desk.panel = self.hwnd
@@ -819,6 +829,7 @@ class Client:
                 "timeout": timeout,
                 "action_delay_ms": body["action_delay_ms"],
                 "typing_ms": typing_ms,
+                "capture_size": self.last_capture_size,
             })
         elif kind == "api_stop":
             req_job_id = data.get("job_id") if isinstance(data, dict) else None

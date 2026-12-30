@@ -12,8 +12,10 @@ Each run writes (default site/cli/<time>-<task>/, served at http://localhost:876
 frames/<n>.jpg (every picture sent that changed), final.png (the whole screen at the end) and index.html (the run, action by action).
 setup and check run in a shell, in the dataset file's folder, with DISPLAY, RUN_DIR, LIVE_STATUS and LIVE_TEXT (the model's last words: done!"..."); check passes with exit code 0."""
 import argparse
+import base64
 import contextlib
 import html
+import io
 import json
 import os
 import re
@@ -65,6 +67,87 @@ def display_result(text):
     return text
 
 
+def render_zoom_crop(desk, args, units, *, min_px=96, min_edge=512, max_edge=960, quality=90):
+    """Capture native-resolution pixels for zoom!X1,Y1,X2,Y2 and draw outer full-screen coordinate rulers."""
+    from PIL import Image, ImageDraw
+
+    W, H = max(1, int(desk.W)), max(1, int(desk.H))
+    ux, uy = max(1.0, float(units[0])), max(1.0, float(units[1]))
+    x1, y1, x2, y2 = (float(args[i]) for i in range(4))
+    lo_x, hi_x = max(0.0, min(x1, x2)), min(ux, max(x1, x2))
+    lo_y, hi_y = max(0.0, min(y1, y2)), min(uy, max(y1, y2))
+
+    px1 = max(0, min(W - 1, round(lo_x * (W - 1) / ux)))
+    px2 = max(px1 + 1, min(W, round(hi_x * (W - 1) / ux) + 1))
+    py1 = max(0, min(H - 1, round(lo_y * (H - 1) / uy)))
+    py2 = max(py1 + 1, min(H, round(hi_y * (H - 1) / uy) + 1))
+
+    eff_min_x = min(min_px, W)
+    if px2 - px1 < eff_min_x:
+        cx = (px1 + px2) // 2
+        px1 = max(0, min(W - eff_min_x, cx - eff_min_x // 2))
+        px2 = px1 + eff_min_x
+    eff_min_y = min(min_px, H)
+    if py2 - py1 < eff_min_y:
+        cy = (py1 + py2) // 2
+        py1 = max(0, min(H - eff_min_y, cy - eff_min_y // 2))
+        py2 = py1 + eff_min_y
+
+    crop = desk.grab_crop(px1, py1, px2, py2)
+    if crop.mode != "RGB":
+        crop = crop.convert("RGB")
+    cw, ch = crop.size
+    long_edge = max(1, max(cw, ch))
+    if long_edge < min_edge:
+        scale = min(3.0, min_edge / long_edge)
+    elif long_edge > max_edge:
+        scale = max_edge / long_edge
+    else:
+        scale = 1.0
+    sw, sh = max(1, round(cw * scale)), max(1, round(ch * scale))
+    if (sw, sh) != (cw, ch):
+        crop = crop.resize((sw, sh), Image.LANCZOS)
+
+    rx1 = px1 * ux / max(1, W - 1)
+    rx2 = (px2 - 1) * ux / max(1, W - 1)
+    ry1 = py1 * uy / max(1, H - 1)
+    ry2 = (py2 - 1) * uy / max(1, H - 1)
+
+    top_m, left_m, right_m, bottom_m = 24, 42, 8, 8
+    out_w, out_h = left_m + sw + right_m, top_m + sh + bottom_m
+    canvas = Image.new("RGB", (out_w, out_h), (20, 24, 30))
+    canvas.paste(crop, (left_m, top_m))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([left_m - 1, top_m - 1, left_m + sw, top_m + sh], outline=(100, 180, 255))
+
+    ticks = 5
+    for i in range(ticks):
+        frac = i / (ticks - 1)
+        tx = left_m + round(frac * max(0, sw - 1))
+        label_x = str(round(rx1 + frac * (rx2 - rx1)))
+        draw.line([(tx, top_m - 5), (tx, top_m - 1)], fill=(150, 210, 255))
+        lx = max(left_m, min(out_w - len(label_x) * 6 - 4, tx - len(label_x) * 3))
+        draw.text((lx, 5), label_x, fill=(235, 242, 250))
+
+        ty = top_m + round(frac * max(0, sh - 1))
+        label_y = str(round(ry1 + frac * (ry2 - ry1)))
+        draw.line([(left_m - 5, ty), (left_m - 1, ty)], fill=(150, 210, 255))
+        ly = max(top_m, min(out_h - 14, ty - 5))
+        draw.text((4, ly), label_y, fill=(235, 242, 250))
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=int(quality))
+    return {
+        "x1": round(rx1),
+        "y1": round(ry1),
+        "x2": round(rx2),
+        "y2": round(ry2),
+        "w": out_w,
+        "h": out_h,
+        "jpg": base64.b64encode(buf.getvalue()).decode("ascii"),
+    }
+
+
 class Run:
     """One task in one session: a picture every 100 ms up, actions down and into the hands; everything into `out`."""
     save_final = True
@@ -85,6 +168,7 @@ class Run:
         self.workers = []
         if hands:
             hands.on_error = lambda error: self.finish("input error", str(error))
+            hands.on_zoom = self.send_zoom
 
     def ms(self, t=None): return ((time.perf_counter() if t is None else t) - self.t0) * 1e3
 
@@ -112,6 +196,17 @@ class Run:
         with self.state:
             if not self.over.is_set():
                 self.hands.run(step, done)
+
+    def send_zoom(self, step, units):
+        if self.over.is_set() or not hasattr(self, "link"):
+            return
+        try:
+            payload = render_zoom_crop(self.desk, step[2], units)
+            self.link.send(wire.CTRL, wire.ctrl(zoom=payload))
+            self.log("zoom", x1=payload["x1"], y1=payload["y1"], x2=payload["x2"], y2=payload["y2"],
+                     w=payload["w"], h=payload["h"], bytes=len(payload["jpg"]))
+        except Exception as error:
+            self.log("zoom_error", error=repr(error))
 
     # ---- down
     def receive(self):

@@ -623,6 +623,89 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
         assistant_msgs = [m for m in req2_msgs if m["role"] == "assistant"]
         self.assertEqual(assistant_msgs, [{"role": "assistant", "content": "«click!500,450»"}])
 
+    async def test_zoom_ril_crop_rendering_and_openai_injection_and_drop(self):
+        import base64
+        import io
+        from PIL import Image
+        import cli
+        import ril
+
+        # 1. RIL parsing & validation for zoom!X1,Y1,X2,Y2
+        steps = ril.Reader().feed("«zoom!820,860,999,999»")
+        self.assertEqual(steps, [("event", "zoom", ["820", "860", "999", "999"], [])])
+        self.assertIsNone(ril.problem(steps[0]))
+        bad = ril.Reader().feed("«zoom!10,20»")[0]
+        self.assertIsNotNone(ril.problem(bad))
+
+        # 2. Native-pixel crop rendering on a 4K monitor with outer full-screen rulers
+        class FakeDesk:
+            W, H = 3840, 2160
+
+            def grab_crop(self, x1, y1, x2, y2):
+                self.last_box = (x1, y1, x2, y2)
+                return Image.new("RGB", (x2 - x1, y2 - y1), (250, 210, 0))
+
+        desk = FakeDesk()
+        payload = cli.render_zoom_crop(desk, ["820", "860", "999", "999"], (999, 999))
+        self.assertEqual(payload["x1"], 820)
+        self.assertEqual(payload["y1"], 860)
+        self.assertEqual(payload["x2"], 999)
+        self.assertEqual(payload["y2"], 999)
+        im = Image.open(io.BytesIO(base64.b64decode(payload["jpg"])))
+        self.assertEqual(im.size, (payload["w"], payload["h"]))
+        self.assertGreaterEqual(max(im.size), 512)
+
+        # Tiny box expands cleanly to min_px without crashing
+        tiny = cli.render_zoom_crop(desk, ["500", "500", "501", "501"], (999, 999))
+        self.assertGreater(tiny["x2"], tiny["x1"])
+        self.assertGreater(tiny["y2"], tiny["y1"])
+
+        # 3. Server receives wire.CTRL zoom payload, attaches it to next turn, and drops it after later turns
+        replies = [
+            [
+                sse_chunk(content="«zoom!820,860,999,999»", finish_reason="stop"),
+                sse_chunk(usage={"prompt_tokens": 100, "completion_tokens": 8}),
+                b"data: [DONE]\n\n",
+            ],
+            [
+                sse_chunk(content="«double!854,980»", finish_reason="stop"),
+                sse_chunk(usage={"prompt_tokens": 200, "completion_tokens": 8}),
+                b"data: [DONE]\n\n",
+            ],
+            [
+                sse_chunk(content='«done!"opened"»', finish_reason="stop"),
+                sse_chunk(usage={"prompt_tokens": 250, "completion_tokens": 8}),
+                b"data: [DONE]\n\n",
+            ],
+        ]
+        self.server.script = lambda idx, body: replies[idx]
+
+        async with openai_backend.Engine(self.base, "Mistral-5-Nano", "test-secret") as eng:
+            await eng.check()
+            cls, frames = openai_backend.bind(eng, {})
+            link = Link()
+            with patch.object(session.Session, "_receive", lambda s: None):
+                s = cls(eng, link, frames, {"dump": False, "full_keep": 4, "keep": [4, 8]})
+                s._say(0, 0, "Open KakaoTalk in tray")
+                await s.turn(make_frame(1, 640, 360))
+                self.assertEqual(s.log[0]["text"], "«zoom!820,860,999,999»")
+
+                # Client delivers native-resolution zoom crop over wire.CTRL before next frame
+                s._control(0, {"zoom": payload})
+                await s.turn(make_frame(2, 640, 360, color=(50, 60, 70)))
+                self.assertEqual(s.log[1]["text"], "«double!854,980»")
+
+                # Turn 2 request must contain BOTH full-screen frame and zoomed native crop + ruler note
+                req2_user = [m for m in self.server.requests[1]["messages"] if m["role"] == "user"][-1]
+                img_parts = [p for p in req2_user["content"] if p.get("type") == "image_url"]
+                txt_parts = [p["text"] for p in req2_user["content"] if p.get("type") == "text"]
+                self.assertEqual(len(img_parts), 2)
+                self.assertIn("X=820..999, Y=860..999", "\n".join(txt_parts))
+
+                # Turn 3: previous turn's zoom must be dropped after Turn 3 completes so old zooms don't accumulate
+                await s.turn(make_frame(3, 640, 360, color=(70, 80, 90)))
+                self.assertIsNone(s.ctx.turns[1].zoom)
+
 
 if __name__ == "__main__":
     unittest.main()

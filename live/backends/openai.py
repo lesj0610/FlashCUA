@@ -42,7 +42,7 @@ DEFAULTS = {
 }
 MIN_CONTEXT = 8192
 DEFAULT_CONTEXT = 131072
-DEFAULT_MAX_IMAGE_EDGE = 1540
+DEFAULT_MAX_IMAGE_EDGE = 1920
 DEFAULT_IMAGE_QUALITY = 85
 DEFAULT_IMAGE_FORMAT = "jpeg"
 IMAGE_CACHE_LIMIT = 64
@@ -308,6 +308,8 @@ class Context(session.Context):
         picture = self.pic(i)
         if picture is not None and i >= self.cut:
             tokens += image_tokens(picture.w, picture.h)
+        if turn.zoom is not None and i >= self.cut:
+            tokens += image_tokens(int(turn.zoom["w"]), int(turn.zoom["h"]))
         return tokens
 
     def prompt(self, upto, cut, frame=None, say="", stamp="", tail=True, small_all=False):
@@ -320,17 +322,27 @@ class Context(session.Context):
         if self.system:
             messages.append({"role": "system", "content": self.system})
 
-        def add_user(pic, shown, say_text, stamp_text):
+        def add_user(pic, shown, say_text, stamp_text, zoom=None):
             text_parts = []
             if pic is not None and not shown:
                 text_parts.append(COLLAPSED)
             if stamp_text:
                 text_parts.append(stamp_text)
+            if zoom and shown:
+                text_parts.append(
+                    f"Native-resolution zoomed view of full-screen region "
+                    f"X={zoom['x1']}..{zoom['x2']}, Y={zoom['y1']}..{zoom['y2']}. "
+                    "Ruler edges show exact full-screen coordinates; always use full-screen coordinates for click!/double!/move!."
+                )
             if say_text:
                 text_parts.append(say_text)
             joined = "\n".join(text_parts)
+            parts: list[dict] = []
             if pic is not None and shown:
-                parts: list[dict] = [{"type": "image_frame", "frame": pic}]
+                parts.append({"type": "image_frame", "frame": pic})
+            if zoom and shown and zoom.get("jpg"):
+                parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{zoom['jpg']}"}})
+            if parts:
                 if joined:
                     parts.append({"type": "text", "text": joined})
                 messages.append({"role": "user", "content": parts})
@@ -338,13 +350,13 @@ class Context(session.Context):
                 messages.append({"role": "user", "content": joined or "Continue."})
 
         for i, turn in enumerate(self.turns[:upto]):
-            add_user(self.pic(i, small_all), i >= cut, turn.say, turn.stamp)
+            add_user(self.pic(i, small_all), i >= cut, turn.say, turn.stamp, zoom=turn.zoom)
             reply_text = "".join(str(p) for p in turn.reply if str(p) != self.end).strip()
             if reply_text:
                 messages.append({"role": "assistant", "content": reply_text})
 
         if tail:
-            add_user(frame, True, say, stamp)
+            add_user(frame, True, say, stamp, zoom=self.pending_zoom)
         return messages
 
 
@@ -850,6 +862,7 @@ class Session(session.Session):
 
     def _drop_pixels(self):
         c = self.ctx
+        last_idx = len(c.turns) - 1
         for i, turn in enumerate(c.turns):
             collapsed = i < c.cut
             became_small = turn.small is not None and i < c.full_from
@@ -857,3 +870,5 @@ class Session(session.Session):
                 turn.frame.raw = None
             if turn.small is not None and collapsed:
                 turn.small.raw = None
+            if turn.zoom is not None and i < last_idx:
+                turn.zoom = None

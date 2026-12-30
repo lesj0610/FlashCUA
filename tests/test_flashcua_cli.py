@@ -87,7 +87,7 @@ class OpenAICLIUnitTests(unittest.TestCase):
             cfg_path = Path(td) / "nested" / "openai.json"
             cfg, existed = cli.load_config(cfg_path)
             self.assertFalse(existed)
-            self.assertEqual(cfg["max_image_edge"], 1540)
+            self.assertEqual(cfg["max_image_edge"], 1920)
 
             cfg["base_url"] = "http://127.0.0.1:9090"
             cfg["api_key"] = "super-secret-token"

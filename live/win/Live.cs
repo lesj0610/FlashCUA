@@ -137,6 +137,7 @@ namespace FlashCUA {
         readonly Dictionary<int, MenuItem> speedItems = new Dictionary<int, MenuItem>();
         readonly Dictionary<int, MenuItem> typingItems = new Dictionary<int, MenuItem>();
         readonly Dictionary<int, MenuItem> timeoutItems = new Dictionary<int, MenuItem>();
+        readonly Dictionary<string, MenuItem> captureSizeItems = new Dictionary<string, MenuItem>();
         readonly Dictionary<string, MenuItem> hotkeyItems = new Dictionary<string, MenuItem>();
         readonly Dictionary<string, MenuItem> voiceEngineItems = new Dictionary<string, MenuItem>();
         readonly Dictionary<string, MenuItem> langItems = new Dictionary<string, MenuItem>();
@@ -724,6 +725,7 @@ namespace FlashCUA {
             speedItems.Clear();
             typingItems.Clear();
             timeoutItems.Clear();
+            captureSizeItems.Clear();
             hotkeyItems.Clear();
             voiceEngineItems.Clear();
             langItems.Clear();
@@ -796,6 +798,18 @@ namespace FlashCUA {
 
             // 4. Control & Safety (DeskDive-grade controls)
             var controlMenu = new MenuItem { Header = T("제어 및 안전", "Control & safety") };
+            var captureSizeMenu = new MenuItem { Header = T("캡처 해상도", "Capture resolution") };
+            foreach (var pair in new[] {
+                Tuple.Create(T("빠름 (1280×736, 기본)", "Fast (1280×736, default)"), "1280x736"),
+                Tuple.Create(T("균형 (1536×864)", "Balanced (1536×864)"), "1536x864"),
+                Tuple.Create(T("고화질 (1920×1088)", "High detail (1920×1088)"), "1920x1088")
+            }) {
+                string sz = pair.Item2;
+                var item = new MenuItem { Header = pair.Item1, IsCheckable = true };
+                item.Click += delegate { prefs.captureSize = sz; ConfigStore.SavePanel(prefs); SyncMenuChecks(); };
+                captureSizeItems[sz] = item;
+                captureSizeMenu.Items.Add(item);
+            }
             var speedMenu = new MenuItem { Header = T("동작 속도", "Action speed") };
             foreach (var pair in new[] {
                 Tuple.Create(T("빠름 (기본, 0ms)", "Fast (default, 0 ms)"), 0),
@@ -866,7 +880,7 @@ namespace FlashCUA {
             trayNotifItem.Click += delegate { prefs.trayNotifications = trayNotifItem.IsChecked; ConfigStore.SavePanel(prefs); SyncMenuChecks(); };
 
             foreach (var entry in new object[] {
-                speedMenu, typingMenu, timeoutMenu, toastMenu, new Separator(),
+                captureSizeMenu, speedMenu, typingMenu, timeoutMenu, toastMenu, new Separator(),
                 autoPauseItem, showMarksItem, soundDoneItem, trayNotifItem
             })
                 controlMenu.Items.Add(entry);
@@ -1099,6 +1113,7 @@ namespace FlashCUA {
             foreach (var kv in speedItems) kv.Value.IsChecked = kv.Key == prefs.actionDelayMs;
             foreach (var kv in typingItems) kv.Value.IsChecked = kv.Key == prefs.typingMs;
             foreach (var kv in timeoutItems) kv.Value.IsChecked = kv.Key == prefs.timeoutSec;
+            foreach (var kv in captureSizeItems) kv.Value.IsChecked = kv.Key == prefs.captureSize;
             foreach (var kv in hotkeyItems) kv.Value.IsChecked = kv.Key == prefs.hotkeyPreset;
             foreach (var kv in voiceEngineItems) kv.Value.IsChecked = kv.Key == prefs.voiceEngine;
             foreach (var kv in langItems) kv.Value.IsChecked = kv.Key == prefs.language;
@@ -1548,7 +1563,8 @@ namespace FlashCUA {
                 save = saveScreenshots,
                 action_delay_ms = prefs.actionDelayMs,
                 typing_ms = prefs.typingMs,
-                timeout = prefs.timeoutSec
+                timeout = prefs.timeoutSec,
+                capture_size = prefs.captureSize
             });
             return true;
         }
