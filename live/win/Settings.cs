@@ -693,7 +693,7 @@ namespace FlashCUA {
             });
 
             var enableChk = new CheckBox {
-                Content = L10n.T(ko, "제어 API 활성화 (HTTP/JSON + Bearer 토큰)", "Enable Control API (HTTP/JSON + Bearer token)"),
+                Content = L10n.T(ko, "에이전트 연동 활성화 (로컬 제어 API + 멀티 PC 역방향 허브)", "Enable Agent Integration (local Control API + multi-PC reverse hub)"),
                 IsChecked = enabled,
                 Foreground = Brushes.White,
                 Margin = new Thickness(0, 2, 0, 6)

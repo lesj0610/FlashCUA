@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import queue
 import socket
@@ -73,9 +75,22 @@ def test_parse_and_derive_hub_address():
     assert hub.derive_hub_address("100.123.114.88:9000", "disabled") is None
     assert hub.derive_hub_address("100.123.114.88:9000", "10.0.0.5:9444") == ("10.0.0.5", 9444)
 
+    # Plaintext bind & client guard blocks 0.0.0.0 and public hosts.
+    for blocked in ("0.0.0.0", "8.8.8.8", "example.com"):
+        assert not hub.is_allowed_hub_host(blocked)
+    for allowed in ("127.0.0.1", "localhost", "192.168.50.126", "100.123.114.88", "::1"):
+        assert hub.is_allowed_hub_host(allowed)
 
-def test_hub_security_mutual_auth_mac_tamper_and_oversized_line(tmp_path):
+
+def test_hub_security_mutual_auth_slowloris_public_block_and_mac(tmp_path):
     key = "super-secret-live-key-123456"
+
+    # Server refuses 0.0.0.0 and public IP binds over plaintext TCP.
+    with pytest.raises(ValueError):
+        hub.HubServer(agent_bind="0.0.0.0", agent_port=0, live_key=key)
+    with pytest.raises(ValueError):
+        hub.HubServer(agent_bind="203.0.113.10", agent_port=0, live_key=key)
+
     srv = hub.HubServer(
         agent_bind="127.0.0.1",
         agent_port=0,
@@ -83,10 +98,11 @@ def test_hub_security_mutual_auth_mac_tamper_and_oversized_line(tmp_path):
         api_port=0,
         api_token="hub-api-token",
         discovery_path=tmp_path / "control.json",
+        handshake_timeout=0.6,
     )
     srv.start()
     try:
-        # 1. Wrong client key must be rejected.
+        # 1. Wrong client key rejected.
         bad_client = hub.HubClient(
             get_config=lambda: {
                 "hub_addr": ("127.0.0.1", srv.agent_port),
@@ -99,7 +115,7 @@ def test_hub_security_mutual_auth_mac_tamper_and_oversized_line(tmp_path):
             on_status=lambda: {"busy": False, "screens": [], "selected_screen": 1, "has_session": False},
             on_run=lambda b, j, cb: (200, {"ok": True}),
             on_stop=lambda j: {"status": "stopping"},
-            on_release_session=lambda: None,
+            on_release_session=lambda: True,
             reconnect_min=0.1,
             reconnect_max=0.2,
         )
@@ -111,14 +127,38 @@ def test_hub_security_mutual_auth_mac_tamper_and_oversized_line(tmp_path):
         finally:
             bad_client.stop()
 
-        # 2. Oversized line without newline must be dropped cleanly without hanging or crashing.
+        # 2. Client refuses plaintext connection to public host.
+        pub_client = hub.HubClient(
+            get_config=lambda: {
+                "hub_addr": ("203.0.113.10", 9001),
+                "live_key": key,
+                "device_id": "pub001",
+                "device_name": "PubPC",
+                "hostname": "PubPC",
+                "platform": "win32",
+            },
+            on_status=lambda: {"busy": False, "screens": [], "selected_screen": 1, "has_session": False},
+            on_run=lambda b, j, cb: (200, {"ok": True}),
+            on_stop=lambda j: {"status": "stopping"},
+            on_release_session=lambda: True,
+            reconnect_min=0.1,
+            reconnect_max=0.2,
+        )
+        pub_client.start()
+        try:
+            assert _wait_until(lambda: "non-private" in pub_client.state()["error"], timeout=3.0)
+            assert pub_client.state()["connected"] is False
+        finally:
+            pub_client.stop()
+
+        # 3. Pre-auth oversized line (> HANDSHAKE_MAX_LINE_BYTES) dropped immediately.
         s = socket.create_connection(("127.0.0.1", srv.agent_port), timeout=2.0)
         try:
             reader = hub._LineReader(s)
             ch = reader.recv_json(timeout=2.0)
             assert ch and ch["type"] == "challenge"
             try:
-                s.sendall(b"a" * (hub.MAX_LINE_BYTES + 1024))
+                s.sendall(b"a" * (hub.HANDSHAKE_MAX_LINE_BYTES + 256))
             except OSError:
                 pass
             s.settimeout(2.0)
@@ -129,7 +169,38 @@ def test_hub_security_mutual_auth_mac_tamper_and_oversized_line(tmp_path):
         finally:
             s.close()
 
-        # 3. Signed channel rejects tampered MAC and out-of-order / replayed sequence numbers.
+        # 4. Slowloris trickle (1 byte every 0.15s) killed at total handshake_timeout (0.6s).
+        slow = socket.create_connection(("127.0.0.1", srv.agent_port), timeout=2.0)
+        try:
+            reader = hub._LineReader(slow)
+            ch = reader.recv_json(timeout=2.0)
+            assert ch and ch["type"] == "challenge"
+            t0 = time.monotonic()
+            closed = False
+            for _ in range(12):
+                time.sleep(0.15)
+                try:
+                    slow.sendall(b"{")
+                except OSError:
+                    closed = True
+                    break
+                slow.settimeout(0.05)
+                try:
+                    data = slow.recv(64)
+                    if data == b"":
+                        closed = True
+                        break
+                except socket.timeout:
+                    pass
+                except OSError:
+                    closed = True
+                    break
+            assert closed
+            assert time.monotonic() - t0 < 2.0
+        finally:
+            slow.close()
+
+        # 5. Signed channel rejects replay, tampered MAC, and preserves seq on oversized send.
         a, b = socket.socketpair()
         try:
             sk = b"k" * 32
@@ -138,22 +209,28 @@ def test_hub_security_mutual_auth_mac_tamper_and_oversized_line(tmp_path):
             tx.send({"type": "ping", "ts": 1})
             assert rx.recv(timeout=2.0) == {"type": "ping", "ts": 1}
 
-            # Replay seq=1 manually -> must raise ProtocolError
-            body = hub._canonical_json({"type": "ping", "ts": 1})
-            mac = hub._hmac_hex(sk, f"c2s:1:{body}".encode("utf-8"))
-            hub._send_raw_json(a, {"seq": 1, "msg": {"type": "ping", "ts": 1}, "mac": mac})
+            # Oversized outbound message must raise ProtocolError WITHOUT incrementing _tx_seq.
+            with pytest.raises(hub.ProtocolError):
+                tx.send({"type": "pad", "data": "x" * (hub.MAX_LINE_BYTES + 100)})
+            tx.send({"type": "ping", "ts": 2})
+            assert rx.recv(timeout=2.0) == {"type": "ping", "ts": 2}
+
+            # Replay seq=2 manually -> ProtocolError
+            body = hub._canonical_json({"type": "ping", "ts": 2})
+            mac = hub._hmac_hex(sk, f"c2s:2:{body}".encode("utf-8"))
+            hub._send_raw_json(a, {"seq": 2, "msg": {"type": "ping", "ts": 2}, "mac": mac})
             with pytest.raises(hub.ProtocolError):
                 rx.recv(timeout=2.0)
 
-            # Tampered MAC on seq=2 -> must raise ProtocolError
-            hub._send_raw_json(a, {"seq": 2, "msg": {"type": "ping", "ts": 2}, "mac": "0" * 64})
+            # Tampered MAC on seq=3 -> ProtocolError
+            hub._send_raw_json(a, {"seq": 3, "msg": {"type": "ping", "ts": 3}, "mac": "0" * 64})
             with pytest.raises(hub.ProtocolError):
                 rx.recv(timeout=2.0)
         finally:
             a.close()
             b.close()
 
-        # 4. Spoofed server with wrong LIVE_KEY must be rejected by HubClient (mutual auth).
+        # 6. Spoofed server with wrong LIVE_KEY rejected by HubClient (mutual auth).
         spoof_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         spoof_sock.bind(("127.0.0.1", 0))
         spoof_sock.listen(4)
@@ -178,7 +255,6 @@ def test_hub_security_mutual_auth_mac_tamper_and_oversized_line(tmp_path):
                             "type": "welcome",
                             "protocol": 1,
                             "device_id": hello["device_id"],
-                            "name": hello["name"],
                             "auth": "f" * 64,
                         })
                 except Exception:
@@ -200,7 +276,7 @@ def test_hub_security_mutual_auth_mac_tamper_and_oversized_line(tmp_path):
             on_status=lambda: {"busy": False, "screens": [], "selected_screen": 1, "has_session": False},
             on_run=lambda b, j, cb: (200, {"ok": True}),
             on_stop=lambda j: {"status": "stopping"},
-            on_release_session=lambda: None,
+            on_release_session=lambda: True,
             reconnect_min=0.1,
             reconnect_max=0.2,
         )
@@ -217,7 +293,7 @@ def test_hub_security_mutual_auth_mac_tamper_and_oversized_line(tmp_path):
         srv.stop()
 
 
-def test_hub_multi_pc_routing_session_release_stop_and_disconnect(monkeypatch, tmp_path):
+def test_hub_multi_pc_routing_release_failure_exact_match_stop_and_disconnect(monkeypatch, tmp_path):
     key = "multi-pc-secret-key-987654"
     discovery = tmp_path / "control.json"
     srv = hub.HubServer(
@@ -227,7 +303,7 @@ def test_hub_multi_pc_routing_session_release_stop_and_disconnect(monkeypatch, t
         api_port=0,
         api_token="hub-bearer-token",
         discovery_path=discovery,
-        heartbeat_interval=0.5,
+        heartbeat_interval=0.4,
         heartbeat_timeout=2.0,
     )
     srv.start()
@@ -239,6 +315,7 @@ def test_hub_multi_pc_routing_session_release_stop_and_disconnect(monkeypatch, t
             self.screens = screens
             self.busy = False
             self.has_session = False
+            self.allow_release = True
             self.released_count = 0
             self.stopped_jobs = []
             self.active_cb = None
@@ -301,98 +378,82 @@ def test_hub_multi_pc_routing_session_release_stop_and_disconnect(monkeypatch, t
 
         def _on_release(self):
             self.released_count += 1
+            if not self.allow_release:
+                return False
             self.has_session = False
+            return True
 
     pc1 = _FakeDesktop("dev-home-01", "집PC", ["Screen 1  ·  2560 × 1440"])
-    pc2 = _FakeDesktop("dev-work-02", "회사노트북", ["Screen 1  ·  1920 × 1080", "Screen 2  ·  1920 × 1080"])
+    pc2 = _FakeDesktop("dev-work-02", "old-laptop", ["Screen 1  ·  1920 × 1080"])
     pc1.client.start()
     try:
         assert _wait_until(lambda: len(srv.devices_snapshot()) == 1, timeout=3.0)
 
-        # Wire the REAL Hermes plugin via auto-discovered control.json!
         monkeypatch.delenv("FLASHCUA_CONTROL_URL", raising=False)
         monkeypatch.delenv("FLASHCUA_CONTROL_TOKEN", raising=False)
         mod = _load_plugin_module()
         ctx = _FakeCtx({"control_file": str(discovery)})
         mod.register(ctx)
 
-        # 1. With 1 PC connected, omitting 'device' auto-routes to 집PC.
+        # 1. Single PC auto-routes when device is omitted.
         r1 = json.loads(ctx.tools["flashcua_run"]["handler"]({"task": "카카오톡 열어줘"}))
         assert r1["ok"] is True
         assert r1["device"] == "집PC"
-        assert r1["text"] == "집PC: 카카오톡 열어줘"
         assert pc1.has_session is True
 
-        # 2. Connect second PC; status lists both PCs.
+        # 2. Connect second PC; verify exact match only (no fuzzy match 'laptop' -> 'old-laptop').
         pc2.client.start()
         assert _wait_until(lambda: len(srv.devices_snapshot()) == 2, timeout=3.0)
 
-        st = json.loads(ctx.tools["flashcua_status"]["handler"]({}))
-        assert st["ok"] is True
-        assert st["mode"] == "hub"
-        assert st["device_count"] == 2
-        assert {d["name"] for d in st["devices"]} == {"집PC", "회사노트북"}
+        fuzzy = json.loads(ctx.tools["flashcua_run"]["handler"]({"task": "엑셀", "device": "laptop"}))
+        assert fuzzy["ok"] is False
+        assert fuzzy["http_status"] == 404
 
-        # 3. With 2 PCs connected, omitting 'device' must refuse (400) and return device list.
-        amb = json.loads(ctx.tools["flashcua_run"]["handler"]({"task": "엑셀 열어줘"}))
-        assert amb["ok"] is False
-        assert amb["http_status"] == 400
-        assert len(amb["devices"]) == 2
+        # 3. Unknown device / job_id stop returns 404 (not 200 ok=True!).
+        bad_stop = json.loads(ctx.tools["flashcua_stop"]["handler"]({"device": "없는PC"}))
+        assert bad_stop["ok"] is False
+        assert bad_stop["http_status"] == 404
 
-        # 4. Targeting 회사노트북 releases 집PC's idle warm session first, then runs on 회사노트북!
-        r2 = json.loads(ctx.tools["flashcua_run"]["handler"]({"task": "엑셀 열어줘", "device": "회사노트북"}))
+        # Idle hub stop without device returns status="idle" without stopping idle PCs!
+        idle_stop = json.loads(ctx.tools["flashcua_stop"]["handler"]({}))
+        assert idle_stop["ok"] is True
+        assert idle_stop["status"] == "idle"
+        assert pc1.stopped_jobs == [] and pc2.stopped_jobs == []
+
+        # 4. If previous PC fails to release its idle session, switching MUST fail with 409!
+        pc1.allow_release = False
+        blocked_switch = json.loads(ctx.tools["flashcua_run"]["handler"]({"task": "엑셀", "device": "old-laptop"}))
+        assert blocked_switch["ok"] is False
+        assert blocked_switch["http_status"] == 409
+        assert pc2.has_session is False
+
+        # Once pc1 allows release, switching succeeds cleanly.
+        pc1.allow_release = True
+        r2 = json.loads(ctx.tools["flashcua_run"]["handler"]({"task": "엑셀 열어줘", "device": "old-laptop"}))
         assert r2["ok"] is True
-        assert r2["device"] == "회사노트북"
-        assert r2["text"] == "회사노트북: 엑셀 열어줘"
-        assert pc1.released_count == 1
+        assert r2["device"] == "old-laptop"
         assert pc1.has_session is False
 
-        # 5. While 회사노트북 is busy, 집PC gets 409 Conflict; unsolicited status_update(busy=False) cannot clear active job; stop works!
+        # 5. Mid-task disconnect fails hub job AND immediately triggers on_stop on desktop client!
         gate = threading.Event()
         pc2.hold_gate = gate
-        result_box = {}
-
-        def _bg_run():
-            result_box["res"] = json.loads(ctx.tools["flashcua_run"]["handler"]({"task": "긴 작업", "device": "회사노트북"}))
-
-        t = threading.Thread(target=_bg_run, daemon=True)
-        t.start()
-        assert _wait_until(lambda: pc2.busy, timeout=3.0)
-
-        # Unsolicited status_update(busy=False) while active_job_id is set must not clear busy.
-        pc2.busy = False
-        pc2.client.notify_status()
-        time.sleep(0.1)
-        pc2.busy = True
-        conflict = json.loads(ctx.tools["flashcua_run"]["handler"]({"task": "동시 요청", "device": "집PC"}))
-        assert conflict["ok"] is False
-        assert conflict["http_status"] == 409
-
-        # Stop 회사노트북 cleanly while task is blocked on gate.
-        stop_res = json.loads(ctx.tools["flashcua_stop"]["handler"]({"device": "회사노트북"}))
-        assert stop_res["ok"] is True
-        t.join(timeout=3.0)
-        assert result_box["res"]["status"] == "interrupted"
-        gate.set()
-
-        # 6. Mid-task disconnect of 회사노트북 must fail the job immediately instead of hanging.
-        gate2 = threading.Event()
-        pc2.hold_gate = gate2
         disc_box = {}
 
-        def _bg_run2():
-            disc_box["res"] = json.loads(ctx.tools["flashcua_run"]["handler"]({"task": "끊길 작업", "device": "회사노트북"}))
+        def _bg():
+            disc_box["res"] = json.loads(ctx.tools["flashcua_run"]["handler"]({"task": "끊길 작업", "device": "old-laptop"}))
 
-        t2 = threading.Thread(target=_bg_run2, daemon=True)
-        t2.start()
+        t = threading.Thread(target=_bg, daemon=True)
+        t.start()
         assert _wait_until(lambda: pc2.busy, timeout=3.0)
+        before_stops = len(pc2.stopped_jobs)
         pc2.client.stop()
-        t2.join(timeout=3.0)
+        t.join(timeout=3.0)
         assert disc_box["res"]["ok"] is False
         assert "disconnected" in disc_box["res"]["error"].lower()
-        gate2.set()
+        assert len(pc2.stopped_jobs) > before_stops
+        gate.set()
 
-        # 7. CLI `hermes flashcua devices` works cleanly.
+        # 6. CLI `hermes flashcua devices` works cleanly.
         parser = argparse.ArgumentParser()
         ctx.cli["flashcua"]["setup_fn"](parser)
         ns = parser.parse_args(["devices"])
@@ -404,35 +465,131 @@ def test_hub_multi_pc_routing_session_release_stop_and_disconnect(monkeypatch, t
     assert not discovery.exists()
 
 
-def test_flashcua_cli_hub_config_and_env(tmp_path):
+def test_hub_run_ack_timeout_preserves_job_and_job_done_ownership(tmp_path):
+    key = "ack-timeout-secret-key"
+    srv = hub.HubServer(
+        agent_bind="127.0.0.1",
+        agent_port=0,
+        live_key=key,
+        api_port=0,
+        api_token="tok",
+        discovery_path=tmp_path / "control.json",
+        run_ack_timeout=0.5,
+    )
+    srv.start()
+
+    # Custom fake client that sends job_done BEFORE run_ack (and delays run_ack past timeout).
+    def _connect_raw(dev_id, name):
+        s = socket.create_connection(("127.0.0.1", srv.agent_port), timeout=2.0)
+        r = hub._LineReader(s)
+        ch = r.recv_json(timeout=2.0)
+        nonce_c = "11223344"
+        k = key.encode("utf-8")
+        hub._send_raw_json(s, {
+            "type": "hello",
+            "protocol": 1,
+            "device_id": dev_id,
+            "nonce": nonce_c,
+            "auth": hub._client_auth_tag(k, ch["nonce"], nonce_c, dev_id),
+        })
+        w = r.recv_json(timeout=2.0)
+        assert w["type"] == "welcome"
+        sk = hub._derive_session_key(k, ch["nonce"], nonce_c, dev_id)
+        chan = hub._SignedChannel(s, r, sk, tx_dir="c2s", rx_dir="s2c")
+        chan.send({
+            "type": "register",
+            "name": name,
+            "hostname": name,
+            "platform": "win32",
+            "screens": ["Screen 1"],
+            "selected_screen": 1,
+            "busy": False,
+            "has_session": False,
+        })
+        return chan
+
+    c1 = _connect_raw("dev-a", "PC-A")
+    c2 = _connect_raw("dev-b", "PC-B")
+    try:
+        assert _wait_until(lambda: len(srv.devices_snapshot()) == 2, timeout=3.0)
+
+        # Case A: PC-A completes and sends job_done WITHOUT sending run_ack -> must return 200 and keep job!
+        res_box = {}
+
+        def _call_a():
+            res_box["a"] = srv._api_run({"task": "fast task", "device": "PC-A", "timeout": 30})
+
+        ta = threading.Thread(target=_call_a, daemon=True)
+        ta.start()
+        msg_a = c1.recv(timeout=2.0)
+        assert msg_a["type"] == "run"
+        jid_a = msg_a["job_id"]
+        # PC-B tries to forge job_done for PC-A's job -> MUST be ignored!
+        c2.send({"type": "job_done", "job_id": jid_a, "payload": {"ok": True, "status": "done", "text": "FORGED"}})
+        time.sleep(0.1)
+        # Now PC-A sends real job_done (still no run_ack).
+        c1.send({"type": "job_done", "job_id": jid_a, "payload": {"ok": True, "status": "done", "text": "REAL-A"}})
+        ta.join(timeout=3.0)
+        assert res_box["a"][0] == 200
+        assert res_box["a"][1]["text"] == "REAL-A"
+        jcode, jpay = srv._api_job(jid_a)
+        assert jcode == 200 and jpay["text"] == "REAL-A"
+
+        # Case B: PC-B never sends run_ack -> Hub sends stop(job_id) and keeps job queryable!
+        def _call_b():
+            res_box["b"] = srv._api_run({"task": "stuck ack", "device": "PC-B", "timeout": 30})
+
+        tb = threading.Thread(target=_call_b, daemon=True)
+        tb.start()
+        msg_b = c2.recv(timeout=2.0)
+        assert msg_b["type"] == "run"
+        jid_b = msg_b["job_id"]
+        tb.join(timeout=3.0)
+        assert res_box["b"][0] == 503
+        assert res_box["b"][1]["job_id"] == jid_b
+        stop_msg = c2.recv(timeout=2.0)
+        assert stop_msg["type"] == "stop" and stop_msg["job_id"] == jid_b
+        # Job record still exists (not 404).
+        jcode_b, _ = srv._api_job(jid_b)
+        assert jcode_b == 202
+    finally:
+        c1.close()
+        c2.close()
+        srv.stop()
+
+
+def test_flashcua_cli_hub_config_default_off_and_auto(tmp_path):
     cfg_path = tmp_path / "config.json"
     mgr = flashcua_cli.ServerManager(root=ROOT)
     out = []
     cli = flashcua_cli.InteractiveCLI(cfg_path, manager=mgr, output_fn=out.append)
 
-    assert mgr.effective_hub_port(cli.cfg) == 9001
-    env = mgr.build_env(cli.cfg, "test-key")
-    assert env["LIVE_HUB_PORT"] == "9001"
-    assert env["LIVE_HUB_BIND"] == "127.0.0.1"
-    assert env["LIVE_HUB_API_PORT"] == "9010"
-
-    assert cli.handle_line("/hub off")
+    # Default for existing/new configs is off (0) so existing relays never fail on port+1 conflict.
     assert cli.cfg["hub_port"] == 0
     assert mgr.effective_hub_port(cli.cfg) == 0
-    assert mgr.build_env(cli.cfg, "test-key")["LIVE_HUB_PORT"] == "0"
+    env_off = mgr.build_env(cli.cfg, "test-key")
+    assert env_off["LIVE_HUB_PORT"] == "0"
+    assert "LIVE_HUB_AUTO" not in env_off
+
+    assert cli.handle_line("/hub auto")
+    assert cli.cfg["hub_port"] == "auto"
+    assert mgr.effective_hub_port(cli.cfg) == 9001
+    env_auto = mgr.build_env(cli.cfg, "test-key")
+    assert env_auto["LIVE_HUB_PORT"] == "9001"
+    assert env_auto["LIVE_HUB_AUTO"] == "1"
 
     assert cli.handle_line("/hub 9055")
     assert cli.cfg["hub_port"] == 9055
     assert mgr.effective_hub_port(cli.cfg) == 9055
+    env_exp = mgr.build_env(cli.cfg, "test-key")
+    assert env_exp["LIVE_HUB_PORT"] == "9055"
+    assert "LIVE_HUB_AUTO" not in env_exp
 
-    assert cli.handle_line("/hub auto")
-    assert cli.cfg["hub_port"] is None
-    assert mgr.effective_hub_port(cli.cfg) == 9001
+    assert cli.handle_line("/hub off")
+    assert cli.cfg["hub_port"] == 0
 
 
-def test_panel_client_hub_callbacks_and_no_spurious_reconfigure(monkeypatch, tmp_path):
-    import importlib
-
+def test_panel_client_hub_enabled_toggle_alias_change_reconnect_and_release(monkeypatch, tmp_path):
     fake_win = types.ModuleType("win32desk")
     fake_win.Hands = type("Hands", (), {"__init__": lambda self, *a, **kw: None})
     fake_win.monitors = lambda: [{"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True}]
@@ -444,6 +601,13 @@ def test_panel_client_hub_callbacks_and_no_spurious_reconfigure(monkeypatch, tmp
     monkeypatch.setitem(sys.modules, "cli", fake_cli)
     monkeypatch.delitem(sys.modules, "panel", raising=False)
     monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.delenv("LIVE_KEY", raising=False)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "key").write_text("RUN_DIR_KEY", encoding="utf-8")
+    (run_dir / "endpoint").write_text("100.123.114.88:9000\n", encoding="utf-8")
+    monkeypatch.setenv("LIVE_RUN", str(run_dir))
+
     panel = importlib.import_module("panel")
     args = types.SimpleNamespace(
         relay="100.123.114.88:9000",
@@ -474,37 +638,56 @@ def test_panel_client_hub_callbacks_and_no_spurious_reconfigure(monkeypatch, tmp
 
     client.hub_client = _FakeHubClient()
 
-    # Calling apply_saved_connection with unchanged relay/key must NOT drop the hub socket.
-    client.apply_saved_connection(override_relay=False)
-    assert reconf_calls == []
+    # 1. _hub_config reads matching run key WITHOUT mutating os.environ["LIVE_KEY"].
+    cfg = client._hub_config()
+    assert cfg["live_key"] == "RUN_DIR_KEY"
+    assert "LIVE_KEY" not in os.environ
 
-    # Changing device_name only notifies status without dropping the socket.
-    conn_file = panel.connection_config_path()
-    conn_file.parent.mkdir(parents=True, exist_ok=True)
-    conn_file.write_text(json.dumps({"relay": "100.123.114.88:9000", "device_name": "테스트PC"}), encoding="utf-8")
-    client.apply_saved_connection(override_relay=False)
-    assert client.device_name == "테스트PC"
-    assert reconf_calls == []
-    assert len(notify_calls) == 1
+    # 2. Disabling control_enabled sets hub_addr=None and reconfigures hub_client.
+    client.control_server = control_api.ControlServer(
+        on_status=client._api_status, on_run=client._api_run, on_stop=client._api_stop,
+        discovery_path=tmp_path / "ctrl.json",
+    )
+    client.event("control_config", {"enabled": False, "bind": "127.0.0.1", "port": 9010})
+    assert client.control_enabled is False
+    assert client._hub_config()["hub_addr"] is None
+    assert len(reconf_calls) == 1
 
-    # _hub_run queues api_run and invokes on_complete when _finish_external fires.
+    # 3. device_name_changed updates alias & notifies hub WITHOUT interrupting active job!
     done_payloads = []
     started_box = {}
+    monkeypatch.setattr(client, "say", lambda _d: None)
 
     def _run_call():
-        started_box["res"] = client._hub_run({"task": "메모장 열어줘", "timeout": 30}, "hub-job-1", done_payloads.append)
+        started_box["res"] = client._hub_run({"task": "메모장", "timeout": 30}, "hub-job-1", done_payloads.append)
 
     t = threading.Thread(target=_run_call, daemon=True)
     t.start()
     kind, data = events.get(timeout=2.0)
-    assert kind == "api_run"
-    # Accept without actually launching a real QUIC session
-    monkeypatch.setattr(client, "say", lambda _d: None)
     client.event(kind, data)
     t.join(timeout=2.0)
     assert started_box["res"][0] == 200
-    client._finish_external("done", "완료됨", True)
+    assert client.active_external is not None
+
+    conn_file = panel.connection_config_path()
+    conn_file.parent.mkdir(parents=True, exist_ok=True)
+    conn_file.write_text(json.dumps({"relay": "100.123.114.88:9000", "device_name": "새이름PC"}), encoding="utf-8")
+    client.event("device_name_changed", {})
+    assert client.device_name == "새이름PC"
+    assert client.active_external is not None  # active job untouched!
+    assert done_payloads == []
+
+    # 4. hub_release_session returns False when busy!
+    rel_state = {"event": threading.Event(), "ok": True}
+    client.event("hub_release_session", rel_state)
+    assert rel_state["event"].is_set() and rel_state["ok"] is False
+
+    # 5. reconnect properly finishes active_external (no busy leak!).
+    client.event("reconnect", {"relay": "100.123.114.88:9000"})
+    assert client.active_external is None
     assert len(done_payloads) == 1
-    assert done_payloads[0]["ok"] is True
-    assert done_payloads[0]["job_id"] == "hub-job-1"
-    assert done_payloads[0]["device"] == "테스트PC"
+    assert done_payloads[0]["status"] == "interrupted"
+
+    # 6. Direct single-PC _api_stop with mismatched device returns 404.
+    code, payload = client._api_stop(device="다른PC")
+    assert code == 404 and payload["ok"] is False

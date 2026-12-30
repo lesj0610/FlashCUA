@@ -98,6 +98,7 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
 
     hub_srv = None
     raw_hub_port = os.environ.get("LIVE_HUB_PORT", "").strip()
+    hub_auto = os.environ.get("LIVE_HUB_AUTO", "").strip().lower() in ("1", "true", "yes")
     if raw_hub_port and raw_hub_port != "0":
         try:
             hub_port = int(raw_hub_port)
@@ -115,18 +116,25 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                 hub_api_port = int(raw_api_port)
             except ValueError:
                 sys.exit(f"invalid LIVE_HUB_API_PORT: {raw_api_port!r}")
-            hub_srv = hub_mod.HubServer(
-                agent_bind=hub_bind,
-                agent_port=hub_port,
-                live_key=live_key,
-                api_port=hub_api_port,
-            )
-            hub_srv.start()
-            print(
-                f"hub ready: agents on {hub_mod.format_host_port(hub_srv.agent_bind, hub_srv.agent_port)}, "
-                f"control API on {hub_srv.api_url}",
-                flush=True,
-            )
+            try:
+                hub_srv = hub_mod.HubServer(
+                    agent_bind=hub_bind,
+                    agent_port=hub_port,
+                    live_key=live_key,
+                    api_port=hub_api_port,
+                )
+                hub_srv.start()
+                print(
+                    f"hub ready: agents on {hub_mod.format_host_port(hub_srv.agent_bind, hub_srv.agent_port)}, "
+                    f"control API on {hub_srv.api_url}",
+                    flush=True,
+                )
+            except (OSError, ValueError) as exc:
+                hub_srv = None
+                if hub_auto:
+                    print(f"WARNING: reverse hub not started ({exc}); continuing relay only", flush=True)
+                else:
+                    sys.exit(f"failed to start reverse hub: {exc}")
 
     def _stop_hub():
         if hub_srv is not None:

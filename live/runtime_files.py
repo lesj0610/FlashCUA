@@ -29,7 +29,7 @@ def source(root, name):
 
 def mount(image, compact=False, *, rgb=False):
     root = Path(__file__).resolve().parent
-    for name in ("server.py", "runtime_files.py", "backends/__init__.py", *reload_files(compact)):
+    for name in ("server.py", "runtime_files.py", "control_api.py", "hub.py", "backends/__init__.py", *reload_files(compact)):
         image = image.add_local_file(str(source(root, name)), "/live/" + name)
     if rgb:
         image = image.add_local_file(str(root / "backends/rgb.py"), "/live/backends/rgb.py")

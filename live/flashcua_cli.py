@@ -67,7 +67,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "image_quality": 85,
     "live_bind": "127.0.0.1",
     "live_port": 9000,
-    "hub_port": None,
+    "hub_port": 0,
     "hub_api_port": 9010,
     "live_options": {},
     "venv_dir": "",
@@ -284,13 +284,15 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
     if not (1 <= port <= 65535):
         raise ValueError("live_port must be between 1 and 65535")
     cfg["live_port"] = port
-    raw_hub = cfg.get("hub_port", None)
+    raw_hub = cfg.get("hub_port", 0)
     if raw_hub is None or raw_hub == "":
-        cfg["hub_port"] = None
+        cfg["hub_port"] = 0
+    elif isinstance(raw_hub, str) and raw_hub.strip().lower() == "auto":
+        cfg["hub_port"] = "auto"
     else:
         hp = _parse_int_field(raw_hub, "hub_port")
         if not (0 <= hp <= 65535):
-            raise ValueError("hub_port must be between 0 (disabled) and 65535")
+            raise ValueError("hub_port must be 'auto' or between 0 (disabled) and 65535")
         cfg["hub_port"] = hp
     hub_api_port = _parse_int_field(cfg.get("hub_api_port", 9010), "hub_api_port")
     if not (1 <= hub_api_port <= 65535):
@@ -566,10 +568,12 @@ class ServerManager:
         return True
 
     def effective_hub_port(self, cfg: dict[str, Any]) -> int:
-        hp = cfg.get("hub_port")
-        if hp is None:
+        hp = cfg.get("hub_port", 0)
+        if hp == "auto":
             lp = int(cfg["live_port"])
             return lp + 1 if lp < 65535 else 0
+        if not hp:
+            return 0
         return int(hp)
 
     def build_env(self, cfg: dict[str, Any], live_key: str) -> dict[str, str]:
@@ -583,8 +587,13 @@ class ServerManager:
             env["LIVE_HUB_BIND"] = str(cfg["live_bind"])
             env["LIVE_HUB_PORT"] = str(hub_port)
             env["LIVE_HUB_API_PORT"] = str(cfg.get("hub_api_port", 9010))
+            if cfg.get("hub_port") == "auto":
+                env["LIVE_HUB_AUTO"] = "1"
+            else:
+                env.pop("LIVE_HUB_AUTO", None)
         else:
             env["LIVE_HUB_PORT"] = "0"
+            env.pop("LIVE_HUB_AUTO", None)
         env["LIVENET"] = str(self.livenet_path())
         env["OPENAI_BASE_URL"] = str(cfg["base_url"])
         env["OPENAI_MODEL"] = str(cfg["model"])
@@ -1115,9 +1124,11 @@ class InteractiveCLI:
         return True
 
     def _cmd_hub(self, args: list[str]) -> None:
-        raw = (args[0] if args else self._ask("Reverse hub port (auto / off / 1..65535)", "auto" if self.cfg["hub_port"] is None else str(self.cfg["hub_port"]))).strip().lower()
+        cur = self.cfg.get("hub_port", 0)
+        cur_str = "auto" if cur == "auto" else ("off" if not cur else str(cur))
+        raw = (args[0] if args else self._ask("Reverse hub port (auto / off / 1..65535)", cur_str)).strip().lower()
         if raw in ("auto", "default"):
-            self.cfg["hub_port"] = None
+            self.cfg["hub_port"] = "auto"
             self._save()
             return
         if raw in ("off", "none", "0", "false"):

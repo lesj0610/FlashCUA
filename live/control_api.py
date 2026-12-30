@@ -18,6 +18,7 @@ import base64
 import ctypes as C
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import ipaddress
 import json
 import math
@@ -358,6 +359,23 @@ class _DualStackHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def _accepted_stop_kwargs(fn) -> set[str]:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return set()
+    accepted: set[str] = set()
+    for name, param in sig.parameters.items():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return {"job_id", "device"}
+        if name in ("job_id", "device") and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            accepted.add(name)
+    return accepted
+
+
 class ControlServer:
     """Thread-safe local/remote HTTP control bridge for a running FlashCUA panel."""
 
@@ -367,6 +385,7 @@ class ControlServer:
         self._on_stop = on_stop
         self._on_job = on_job
         self._on_devices = on_devices
+        self._stop_params = _accepted_stop_kwargs(on_stop)
         self._discovery_path = discovery_path or control_discovery_path()
         self._lock = threading.Lock()
         self._httpd: _DualStackHTTPServer | None = None
@@ -590,14 +609,17 @@ class ControlServer:
                         self._send_json(400, {"ok": False, "error": "device exceeds maximum length (128)"})
                         return
                     try:
-                        try:
-                            res = server_ref._on_stop(job_id=job_id, device=device)
-                        except TypeError:
-                            try:
-                                res = server_ref._on_stop(job_id=job_id)
-                            except TypeError:
-                                res = server_ref._on_stop()
-                        self._send_json(200, {"ok": True, **(res or {})})
+                        stop_kw = {}
+                        if "job_id" in server_ref._stop_params:
+                            stop_kw["job_id"] = job_id
+                        if "device" in server_ref._stop_params:
+                            stop_kw["device"] = device
+                        res = server_ref._on_stop(**stop_kw)
+                        if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], int):
+                            code, payload = res
+                            self._send_json(code, payload if isinstance(payload, dict) else {"ok": code < 400})
+                        else:
+                            self._send_json(200, {"ok": True, **(res or {})})
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": str(exc)})
                     return

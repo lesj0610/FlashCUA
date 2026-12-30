@@ -11,17 +11,23 @@ hosted orchestrator (such as Hermes Agent) can inspect all connected PCs and
 dispatch tasks to any specific PC without opening inbound ports on Windows.
 
 Security properties (100% Python stdlib):
+  - Plaintext TCP hub connections are restricted strictly to loopback and
+    private LAN/VPN/WireGuard/Tailscale interfaces (blocks 0.0.0.0 and public IPs).
   - Mutual HMAC-SHA256 challenge-response authentication derived from LIVE_KEY
     (prevents both unauthenticated clients and spoofed hub servers).
+  - All routing metadata (device name, hostname, screens, busy state) is sent
+    and registered ONLY inside the authenticated signed channel after handshake.
   - Session-keyed per-message HMAC-SHA256 with strict directional monotonic
     sequence numbers (prevents replay, reflection, and mid-stream injection).
-  - Bounded line framing (256 KiB hard cap) and strict handshake timeouts.
+  - Total handshake deadline, small pre-auth line cap (4 KiB), per-IP handshake
+    concurrency cap, and 256 KiB post-auth line cap.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -35,12 +41,17 @@ import control_api
 
 
 PROTOCOL_VERSION = 1
+HANDSHAKE_MAX_LINE_BYTES = 4096
 MAX_LINE_BYTES = 262144
 HANDSHAKE_TIMEOUT_S = 5.0
 HEARTBEAT_INTERVAL_S = 15.0
 HEARTBEAT_TIMEOUT_S = 45.0
+RUN_ACK_TIMEOUT_S = 8.0
+CLIENT_ACCEPT_TIMEOUT_S = 4.5
+RELEASE_ACK_TIMEOUT_S = 2.5
 MAX_DEVICES = 64
 MAX_UNAUTH_CONNS = 16
+MAX_UNAUTH_PER_IP = 4
 MAX_JOBS = 128
 RECONNECT_MIN_S = 1.0
 RECONNECT_MAX_S = 15.0
@@ -51,7 +62,7 @@ class ProtocolError(RuntimeError):
 
 
 def _canonical_json(obj: dict[str, Any]) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def _hmac_hex(key: bytes, payload: bytes) -> str:
@@ -80,6 +91,20 @@ def _clean_screens(raw: Any) -> list[str]:
     return out
 
 
+def is_allowed_hub_host(host: str) -> bool:
+    """Allow plaintext hub connections only to localhost or explicit numeric private/VPN IPs."""
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return control_api.is_allowed_plaintext_bind(str(ip))
+
+
 def parse_host_port(addr: str | None) -> tuple[str, int] | None:
     """Parse 'host:port' or '[ipv6]:port' (stripping optional http/https scheme)."""
     text = str(addr or "").strip()
@@ -104,7 +129,6 @@ def parse_host_port(addr: str | None) -> tuple[str, int] | None:
         host = host.strip()
         port_raw = port_raw.strip()
         if ":" in host:
-            # Bare IPv6 without brackets is ambiguous.
             return None
     if not host:
         return None
@@ -155,19 +179,23 @@ def _derive_session_key(key: bytes, nonce_s: str, nonce_c: str, device_id: str) 
 
 
 class _LineReader:
-    """Bounded newline-delimited JSON reader (prevents unbounded-line memory DoS)."""
+    """Bounded newline-delimited JSON reader with optional total monotonic deadline."""
 
     def __init__(self, sock: socket.socket, max_bytes: int = MAX_LINE_BYTES):
         self._sock = sock
-        self._max_bytes = max_bytes
+        self.max_bytes = max_bytes
         self._buf = bytearray()
 
-    def recv_json(self, timeout: float | None = None) -> dict[str, Any] | None:
-        self._sock.settimeout(timeout)
+    def recv_json(
+        self,
+        timeout: float | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any] | None:
         while True:
             nl = self._buf.find(b"\n")
             if nl >= 0:
-                if nl > self._max_bytes:
+                if nl > self.max_bytes:
                     raise ProtocolError("Hub frame exceeded maximum size")
                 line = bytes(self._buf[:nl])
                 del self._buf[: nl + 1]
@@ -178,9 +206,17 @@ class _LineReader:
                 if not isinstance(parsed, dict):
                     raise ProtocolError("Hub frame must be a JSON object")
                 return parsed
-            if len(self._buf) > self._max_bytes:
+            if len(self._buf) > self.max_bytes:
                 raise ProtocolError("Hub frame exceeded maximum size")
-            chunk = self._sock.recv(min(16384, self._max_bytes + 1 - len(self._buf)))
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("Hub frame deadline exceeded")
+                eff_timeout = rem if timeout is None else min(timeout, rem)
+            else:
+                eff_timeout = timeout
+            self._sock.settimeout(eff_timeout)
+            chunk = self._sock.recv(min(16384, self.max_bytes + 1 - len(self._buf)))
             if not chunk:
                 if self._buf:
                     raise ProtocolError("Truncated frame before EOF")
@@ -188,10 +224,15 @@ class _LineReader:
             self._buf.extend(chunk)
 
 
-def _send_raw_json(sock: socket.socket, obj: dict[str, Any]) -> None:
-    raw = (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-    if len(raw) > MAX_LINE_BYTES:
+def _encode_json_line(obj: dict[str, Any], *, max_bytes: int = MAX_LINE_BYTES) -> bytes:
+    raw = (json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    if len(raw) > max_bytes:
         raise ProtocolError("Outbound hub frame exceeded maximum size")
+    return raw
+
+
+def _send_raw_json(sock: socket.socket, obj: dict[str, Any], *, max_bytes: int = MAX_LINE_BYTES) -> None:
+    raw = _encode_json_line(obj, max_bytes=max_bytes)
     sock.sendall(raw)
 
 
@@ -221,15 +262,24 @@ class _SignedChannel:
         with self._tx_lock:
             if self._closed:
                 raise OSError("Channel is closed")
-            self._tx_seq += 1
-            seq = self._tx_seq
+            next_seq = self._tx_seq + 1
+            # Serialize and validate frame size BEFORE committing sequence number.
             body = _canonical_json(msg)
-            mac = _hmac_hex(self._key, f"{self._tx_dir}:{seq}:{body}".encode("utf-8"))
-            env = {"seq": seq, "msg": msg, "mac": mac}
-            _send_raw_json(self.sock, env)
+            mac = _hmac_hex(self._key, f"{self._tx_dir}:{next_seq}:{body}".encode("utf-8"))
+            raw = _encode_json_line({"seq": next_seq, "msg": msg, "mac": mac})
+            try:
+                self.sock.sendall(raw)
+            except OSError:
+                self._closed = True
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                raise
+            self._tx_seq = next_seq
 
-    def recv(self, timeout: float | None = None) -> dict[str, Any] | None:
-        env = self._reader.recv_json(timeout=timeout)
+    def recv(self, timeout: float | None = None, *, deadline: float | None = None) -> dict[str, Any] | None:
+        env = self._reader.recv_json(timeout=timeout, deadline=deadline)
         if env is None:
             return None
         seq = env.get("seq")
@@ -327,10 +377,12 @@ class HubServer:
         discovery_path: Path | None = None,
         heartbeat_interval: float = HEARTBEAT_INTERVAL_S,
         heartbeat_timeout: float = HEARTBEAT_TIMEOUT_S,
+        handshake_timeout: float = HANDSHAKE_TIMEOUT_S,
+        run_ack_timeout: float = RUN_ACK_TIMEOUT_S,
     ):
         if not live_key or not str(live_key).strip():
             raise ValueError("HubServer requires a non-empty live_key")
-        self.agent_bind = str(agent_bind or "127.0.0.1").strip() or "127.0.0.1"
+        self.agent_bind = control_api.validate_bind_host(agent_bind, strict=True)
         self.agent_port = int(agent_port)
         self._key = str(live_key).strip().encode("utf-8")
         self.api_bind = control_api.validate_bind_host(api_bind, strict=True)
@@ -339,11 +391,14 @@ class HubServer:
         self._discovery_path = discovery_path or control_api.control_discovery_path()
         self._heartbeat_interval = max(0.2, float(heartbeat_interval))
         self._heartbeat_timeout = max(self._heartbeat_interval * 2.0, float(heartbeat_timeout))
+        self._handshake_timeout = max(0.5, float(handshake_timeout))
+        self._run_ack_timeout = max(0.5, float(run_ack_timeout))
 
         self._lock = threading.Lock()
         self._devices: dict[str, _ConnectedDevice] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
-        self._unauth_sem = threading.BoundedSemaphore(MAX_UNAUTH_CONNS)
+        self._unauth_total = 0
+        self._unauth_by_ip: dict[str, int] = {}
         self._stop_ev = threading.Event()
         self._sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
@@ -431,6 +486,27 @@ class HubServer:
             devs = sorted(self._devices.values(), key=lambda d: (d.name.lower(), d.device_id))
             return [d.summary() for d in devs]
 
+    def _acquire_unauth_slot(self, ip: str) -> bool:
+        with self._lock:
+            if self._unauth_total >= MAX_UNAUTH_CONNS:
+                return False
+            cur_ip = self._unauth_by_ip.get(ip, 0)
+            if cur_ip >= MAX_UNAUTH_PER_IP:
+                return False
+            self._unauth_total += 1
+            self._unauth_by_ip[ip] = cur_ip + 1
+            return True
+
+    def _release_unauth_slot(self, ip: str) -> None:
+        with self._lock:
+            if self._unauth_total > 0:
+                self._unauth_total -= 1
+            cur_ip = self._unauth_by_ip.get(ip, 0)
+            if cur_ip <= 1:
+                self._unauth_by_ip.pop(ip, None)
+            else:
+                self._unauth_by_ip[ip] = cur_ip - 1
+
     def _accept_loop(self) -> None:
         while not self._stop_ev.is_set():
             srv = self._sock
@@ -441,78 +517,96 @@ class HubServer:
             except socket.timeout:
                 continue
             except OSError:
-                break
-            if not self._unauth_sem.acquire(blocking=False):
+                if self._stop_ev.is_set() or self._sock is None:
+                    break
+                time.sleep(0.1)
+                continue
+            peer_ip = str(addr[0]) if isinstance(addr, tuple) and len(addr) >= 1 else "unknown"
+            peer = f"{addr[0]}:{addr[1]}" if isinstance(addr, tuple) and len(addr) >= 2 else str(addr)
+            if not self._acquire_unauth_slot(peer_ip):
                 try:
                     conn.close()
                 except OSError:
                     pass
                 continue
-            peer = f"{addr[0]}:{addr[1]}" if isinstance(addr, tuple) and len(addr) >= 2 else str(addr)
             t = threading.Thread(
                 target=self._handle_conn,
-                args=(conn, peer),
+                args=(conn, peer, peer_ip),
                 name=f"FlashCUA hub peer {peer}",
                 daemon=True,
             )
             t.start()
 
-    def _handle_conn(self, conn: socket.socket, peer: str) -> None:
+    def _handle_conn(self, conn: socket.socket, peer: str, peer_ip: str) -> None:
         dev: _ConnectedDevice | None = None
-        sem_held = True
+        slot_held = True
+        channel: _SignedChannel | None = None
         try:
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
-            reader = _LineReader(conn)
+            hs_deadline = time.monotonic() + self._handshake_timeout
+            reader = _LineReader(conn, max_bytes=HANDSHAKE_MAX_LINE_BYTES)
             nonce_s = secrets.token_hex(16)
-            conn.settimeout(HANDSHAKE_TIMEOUT_S)
-            _send_raw_json(conn, {"type": "challenge", "protocol": PROTOCOL_VERSION, "nonce": nonce_s})
-            hello = reader.recv_json(timeout=HANDSHAKE_TIMEOUT_S)
+            conn.settimeout(self._handshake_timeout)
+            _send_raw_json(
+                conn,
+                {"type": "challenge", "protocol": PROTOCOL_VERSION, "nonce": nonce_s},
+                max_bytes=HANDSHAKE_MAX_LINE_BYTES,
+            )
+            hello = reader.recv_json(deadline=hs_deadline)
             if not hello or hello.get("type") != "hello":
-                _send_raw_json(conn, {"type": "error", "error": "expected hello"})
+                _send_raw_json(conn, {"type": "error", "error": "expected hello"}, max_bytes=HANDSHAKE_MAX_LINE_BYTES)
                 return
             if hello.get("protocol") != PROTOCOL_VERSION:
-                _send_raw_json(conn, {"type": "error", "error": "unsupported protocol version"})
+                _send_raw_json(conn, {"type": "error", "error": "unsupported protocol version"}, max_bytes=HANDSHAKE_MAX_LINE_BYTES)
                 return
             device_id = _clean_text(hello.get("device_id"), 64)
             nonce_c = _clean_text(hello.get("nonce"), 64)
             auth = hello.get("auth")
             if not device_id or not nonce_c or not isinstance(auth, str):
-                _send_raw_json(conn, {"type": "error", "error": "invalid hello fields"})
+                _send_raw_json(conn, {"type": "error", "error": "invalid hello fields"}, max_bytes=HANDSHAKE_MAX_LINE_BYTES)
                 return
             expected = _client_auth_tag(self._key, nonce_s, nonce_c, device_id)
             if not hmac.compare_digest(auth.encode("ascii", errors="ignore"), expected.encode("ascii")):
-                _send_raw_json(conn, {"type": "error", "error": "unauthorized"})
+                _send_raw_json(conn, {"type": "error", "error": "unauthorized"}, max_bytes=HANDSHAKE_MAX_LINE_BYTES)
                 return
 
-            hostname = _clean_text(hello.get("hostname"), 128) or device_id
-            name = _clean_text(hello.get("name"), 128) or hostname
-            platform = _clean_text(hello.get("platform"), 32) or "unknown"
-            screens = _clean_screens(hello.get("screens"))
-            raw_sel = hello.get("selected_screen", 1)
-            selected_screen = raw_sel if isinstance(raw_sel, int) and not isinstance(raw_sel, bool) and 1 <= raw_sel <= 32 else 1
-            busy = bool(hello.get("busy", False))
-            has_session = bool(hello.get("has_session", False))
-
-            with self._lock:
-                if device_id not in self._devices and len(self._devices) >= MAX_DEVICES:
-                    _send_raw_json(conn, {"type": "error", "error": "hub device limit reached"})
-                    return
-
             srv_auth = _server_auth_tag(self._key, nonce_s, nonce_c, device_id)
-            _send_raw_json(conn, {
-                "type": "welcome",
-                "protocol": PROTOCOL_VERSION,
-                "device_id": device_id,
-                "name": name,
-                "auth": srv_auth,
-            })
+            _send_raw_json(
+                conn,
+                {
+                    "type": "welcome",
+                    "protocol": PROTOCOL_VERSION,
+                    "device_id": device_id,
+                    "auth": srv_auth,
+                },
+                max_bytes=HANDSHAKE_MAX_LINE_BYTES,
+            )
 
+            # Raise line limit only after mutual authentication succeeds.
+            reader.max_bytes = MAX_LINE_BYTES
             session_key = _derive_session_key(self._key, nonce_s, nonce_c, device_id)
             channel = _SignedChannel(conn, reader, session_key, tx_dir="s2c", rx_dir="c2s")
-            dev = _ConnectedDevice(
+
+            # Routing metadata MUST arrive inside the authenticated signed channel.
+            reg = channel.recv(deadline=hs_deadline)
+            if not reg or reg.get("type") != "register":
+                raise ProtocolError("Missing authenticated register frame")
+
+            hostname = _clean_text(reg.get("hostname"), 128) or device_id
+            name = _clean_text(reg.get("name"), 128) or hostname
+            platform = _clean_text(reg.get("platform"), 32) or "unknown"
+            screens = _clean_screens(reg.get("screens"))
+            raw_sel = reg.get("selected_screen", 1)
+            selected_screen = (
+                raw_sel if isinstance(raw_sel, int) and not isinstance(raw_sel, bool) and 1 <= raw_sel <= 32 else 1
+            )
+            busy = bool(reg.get("busy", False))
+            has_session = bool(reg.get("has_session", False))
+
+            candidate = _ConnectedDevice(
                 device_id=device_id,
                 name=name,
                 hostname=hostname,
@@ -525,13 +619,25 @@ class HubServer:
                 channel=channel,
             )
 
-            self._unauth_sem.release()
-            sem_held = False
-
             replaced: _ConnectedDevice | None = None
             with self._lock:
-                replaced = self._devices.get(device_id)
-                self._devices[device_id] = dev
+                if device_id not in self._devices and len(self._devices) >= MAX_DEVICES:
+                    rejected = True
+                else:
+                    rejected = False
+                    replaced = self._devices.get(device_id)
+                    self._devices[device_id] = candidate
+            if rejected:
+                try:
+                    channel.send({"type": "error", "error": "hub device limit reached"})
+                except OSError:
+                    pass
+                return
+
+            dev = candidate
+            self._release_unauth_slot(peer_ip)
+            slot_held = False
+
             if replaced is not None:
                 replaced.channel.close()
                 self._fail_device_pending(replaced, f"Device '{replaced.name}' reconnected")
@@ -547,11 +653,11 @@ class HubServer:
                     break
                 dev.last_rx = time.monotonic()
                 self._on_device_message(dev, msg)
-        except (OSError, ProtocolError):
+        except (OSError, ProtocolError, ValueError):
             pass
         finally:
-            if sem_held:
-                self._unauth_sem.release()
+            if slot_held:
+                self._release_unauth_slot(peer_ip)
             if dev is not None:
                 dev.channel.close()
                 removed = False
@@ -562,6 +668,8 @@ class HubServer:
                 self._fail_device_pending(dev, f"Device '{dev.name}' disconnected during task")
                 if removed:
                     print(f"hub: device disconnected name={dev.name!r} id={dev.device_id}", flush=True)
+            elif channel is not None:
+                channel.close()
             else:
                 try:
                     conn.close()
@@ -575,11 +683,18 @@ class HubServer:
             active_jid = dev.active_job_id
             dev.active_job_id = None
             dev.busy = False
-            job = self._jobs.get(active_jid) if active_jid else None
+            owned_jobs = [
+                j for j in self._jobs.values()
+                if j.get("device_ref") is dev and not j["done"].is_set()
+            ]
+            if active_jid and active_jid in self._jobs:
+                j_active = self._jobs[active_jid]
+                if j_active not in owned_jobs and not j_active["done"].is_set():
+                    owned_jobs.append(j_active)
         for r in reqs:
             r["response"] = {"code": 503, "payload": {"ok": False, "status": "error", "error": reason}}
             r["event"].set()
-        if job is not None and not job["done"].is_set():
+        for job in owned_jobs:
             elapsed = round(max(0.0, time.monotonic() - job["started"]), 2)
             job["payload"] = {
                 "ok": False,
@@ -593,36 +708,43 @@ class HubServer:
             }
             job["done"].set()
 
+    def _apply_status_fields_locked(self, dev: _ConnectedDevice, msg: dict[str, Any]) -> None:
+        if "name" in msg:
+            new_name = _clean_text(msg.get("name"), 128)
+            if new_name:
+                dev.name = new_name
+        if "screens" in msg:
+            dev.screens = _clean_screens(msg.get("screens"))
+        if "selected_screen" in msg:
+            sel = msg.get("selected_screen")
+            if isinstance(sel, int) and not isinstance(sel, bool) and 1 <= sel <= 32:
+                dev.selected_screen = sel
+        if "busy" in msg:
+            reported_busy = bool(msg.get("busy"))
+            if reported_busy:
+                dev.busy = True
+            elif dev.active_job_id is None:
+                dev.busy = False
+        if "has_session" in msg:
+            dev.has_session = bool(msg.get("has_session"))
+
     def _on_device_message(self, dev: _ConnectedDevice, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
         if mtype == "pong":
+            # Periodic heartbeat resync prevents any stale busy/screen drift.
+            if any(k in msg for k in ("busy", "has_session", "screens", "selected_screen", "name")):
+                with self._lock:
+                    self._apply_status_fields_locked(dev, msg)
             return
         if mtype == "ping":
             try:
                 dev.channel.send({"type": "pong", "ts": msg.get("ts")})
-            except OSError:
-                pass
+            except (OSError, ProtocolError, ValueError):
+                dev.channel.close()
             return
         if mtype == "status_update":
             with self._lock:
-                if "name" in msg:
-                    new_name = _clean_text(msg.get("name"), 128)
-                    if new_name:
-                        dev.name = new_name
-                if "screens" in msg:
-                    dev.screens = _clean_screens(msg.get("screens"))
-                if "selected_screen" in msg:
-                    sel = msg.get("selected_screen")
-                    if isinstance(sel, int) and not isinstance(sel, bool) and 1 <= sel <= 32:
-                        dev.selected_screen = sel
-                if "busy" in msg:
-                    reported_busy = bool(msg.get("busy"))
-                    if reported_busy:
-                        dev.busy = True
-                    elif dev.active_job_id is None:
-                        dev.busy = False
-                if "has_session" in msg:
-                    dev.has_session = bool(msg.get("has_session"))
+                self._apply_status_fields_locked(dev, msg)
             return
         if mtype in ("run_ack", "release_ack", "stop_ack"):
             req_id = msg.get("req_id")
@@ -640,16 +762,18 @@ class HubServer:
                 return
             with self._lock:
                 job = self._jobs.get(job_id)
+                if job is None or job.get("device_ref") is not dev:
+                    return
                 if dev.active_job_id == job_id:
                     dev.active_job_id = None
                     dev.busy = False
-            if job is not None and not job["done"].is_set():
-                merged = dict(payload)
-                merged.setdefault("job_id", job_id)
-                merged.setdefault("device", dev.name)
-                merged.setdefault("device_id", dev.device_id)
-                job["payload"] = merged
-                job["done"].set()
+                if not job["done"].is_set():
+                    merged = dict(payload)
+                    merged.setdefault("job_id", job_id)
+                    merged.setdefault("device", dev.name)
+                    merged.setdefault("device_id", dev.device_id)
+                    job["payload"] = merged
+                    job["done"].set()
 
     def _heartbeat_loop(self) -> None:
         while not self._stop_ev.wait(self._heartbeat_interval):
@@ -662,7 +786,7 @@ class HubServer:
                     continue
                 try:
                     dev.channel.send({"type": "ping", "ts": round(now, 3)})
-                except OSError:
+                except (OSError, ProtocolError, ValueError):
                     dev.channel.close()
 
     def _send_and_wait(self, dev: _ConnectedDevice, msg: dict[str, Any], timeout: float = 5.0) -> dict[str, Any] | None:
@@ -673,7 +797,7 @@ class HubServer:
             dev.pending_reqs[req_id] = holder
         try:
             dev.channel.send(payload)
-        except OSError:
+        except (OSError, ProtocolError, ValueError):
             with self._lock:
                 dev.pending_reqs.pop(req_id, None)
             dev.channel.close()
@@ -684,7 +808,11 @@ class HubServer:
             return None
         return holder["response"]
 
-    def _resolve_device_locked(self, selector: str | None) -> tuple[_ConnectedDevice | None, tuple[int, dict[str, Any]] | None]:
+    def _resolve_device_locked(
+        self,
+        selector: str | None,
+    ) -> tuple[_ConnectedDevice | None, tuple[int, dict[str, Any]] | None]:
+        """Resolve a connected PC strictly by exact device_id, name, or hostname (no fuzzy guessing)."""
         devs = sorted(self._devices.values(), key=lambda d: (d.name.lower(), d.device_id))
         summaries = [d.summary() for d in devs]
         if not devs:
@@ -740,19 +868,6 @@ class HubServer:
                     "devices": [d.summary() for d in exact_host],
                 },
             )
-        partial = [d for d in devs if needle in d.name.lower() or needle in d.hostname.lower()]
-        if len(partial) == 1:
-            return partial[0], None
-        if len(partial) > 1:
-            return None, (
-                400,
-                {
-                    "ok": False,
-                    "status": "error",
-                    "error": f"Ambiguous device {selector!r}; matches multiple PCs.",
-                    "devices": [d.summary() for d in partial],
-                },
-            )
         return None, (
             404,
             {
@@ -780,6 +895,16 @@ class HubServer:
         devs = self.devices_snapshot()
         return {"mode": "hub", "device_count": len(devs), "devices": devs}
 
+    def _rollback_reservation(self, target: _ConnectedDevice, job_id: str, *, remove_job: bool) -> None:
+        with self._lock:
+            if target.active_job_id == job_id:
+                target.active_job_id = None
+                target.busy = False
+            if remove_job:
+                job = self._jobs.get(job_id)
+                if job is not None and not job["done"].is_set():
+                    del self._jobs[job_id]
+
     def _api_run(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         try:
             clean = control_api.validate_run_payload(body)
@@ -787,6 +912,11 @@ class HubServer:
             return 400, {"ok": False, "status": "error", "error": str(exc)}
 
         selector = clean.get("device")
+        job_id = f"hub-{time.time_ns()}-{secrets.token_hex(3)}"
+        timeout = float(clean["timeout"])
+        wait_s = clean["wait_s"]
+        started = time.monotonic()
+
         others_to_release: list[_ConnectedDevice] = []
         with self._lock:
             target, err = self._resolve_device_locked(selector)
@@ -815,34 +945,25 @@ class HubServer:
                 if other.has_session:
                     others_to_release.append(other)
 
-        for other in others_to_release:
-            self._send_and_wait(other, {"type": "release_session"}, timeout=2.0)
-
-        job_id = f"hub-{time.time_ns()}-{secrets.token_hex(3)}"
-        timeout = float(clean["timeout"])
-        wait_s = clean["wait_s"]
-        started = time.monotonic()
-        job: dict[str, Any] = {
-            "job_id": job_id,
-            "device_id": target.device_id,
-            "device_name": target.name,
-            "done": threading.Event(),
-            "started": started,
-            "deadline": started + timeout,
-            "payload": {
-                "ok": False,
+            # Atomically reserve target BEFORE releasing other idle sessions so no concurrent
+            # /v1/run can race into the relay slot during session switch.
+            job: dict[str, Any] = {
                 "job_id": job_id,
-                "status": "error",
-                "error": "Task did not complete",
-                "device": target.name,
                 "device_id": target.device_id,
-            },
-        }
-        with self._lock:
-            if self._devices.get(target.device_id) is not target:
-                return 503, {"ok": False, "status": "error", "error": f"Device '{target.name}' disconnected"}
-            if target.busy or any(d.busy for d in self._devices.values() if d is not target):
-                return 409, {"ok": False, "status": "busy", "error": "Another task just started"}
+                "device_name": target.name,
+                "device_ref": target,
+                "done": threading.Event(),
+                "started": started,
+                "deadline": started + timeout,
+                "payload": {
+                    "ok": False,
+                    "job_id": job_id,
+                    "status": "error",
+                    "error": "Task did not complete",
+                    "device": target.name,
+                    "device_id": target.device_id,
+                },
+            }
             target.busy = True
             target.active_job_id = job_id
             self._jobs[job_id] = job
@@ -853,30 +974,72 @@ class HubServer:
                         if len(self._jobs) <= MAX_JOBS:
                             break
 
-        fwd_payload = {k: v for k, v in clean.items() if k not in ("device", "wait_s")}
-        ack = self._send_and_wait(target, {"type": "run", "job_id": job_id, "payload": fwd_payload}, timeout=5.0)
-        if ack is None:
+        for other in others_to_release:
+            rel_ack = self._send_and_wait(other, {"type": "release_session"}, timeout=RELEASE_ACK_TIMEOUT_S)
+            still_connected = False
             with self._lock:
-                if target.active_job_id == job_id:
-                    target.active_job_id = None
-                    target.busy = False
-                self._jobs.pop(job_id, None)
+                still_connected = self._devices.get(other.device_id) is other
+            if still_connected and (not isinstance(rel_ack, dict) or rel_ack.get("ok") is not True):
+                self._rollback_reservation(target, job_id, remove_job=True)
+                return 409, {
+                    "ok": False,
+                    "status": "busy",
+                    "error": f"Previous device '{other.name}' did not release its relay session cleanly",
+                    "device": other.name,
+                    "device_id": other.device_id,
+                }
+            with self._lock:
+                if self._devices.get(other.device_id) is other:
+                    other.has_session = False
+
+        with self._lock:
+            if self._devices.get(target.device_id) is not target:
+                self._rollback_reservation(target, job_id, remove_job=True)
+                return 503, {"ok": False, "status": "error", "error": f"Device '{target.name}' disconnected"}
+
+        fwd_payload = {k: v for k, v in clean.items() if k not in ("device", "wait_s")}
+        ack = self._send_and_wait(
+            target,
+            {
+                "type": "run",
+                "job_id": job_id,
+                "accept_timeout_s": CLIENT_ACCEPT_TIMEOUT_S,
+                "payload": fwd_payload,
+            },
+            timeout=self._run_ack_timeout,
+        )
+        if ack is None:
+            # If job_done already arrived before run_ack, preserve and return the completed result.
+            if job["done"].is_set():
+                return 200, job["payload"]
+            # Otherwise send stop(job_id) and keep job_id queryable/stoppable instead of deleting it.
+            try:
+                target.channel.send({"type": "stop", "job_id": job_id})
+            except (OSError, ProtocolError, ValueError):
+                target.channel.close()
             return 503, {
                 "ok": False,
                 "job_id": job_id,
                 "status": "error",
-                "error": f"Device '{target.name}' did not acknowledge task",
+                "error": f"Device '{target.name}' did not acknowledge task in time; stop requested",
                 "device": target.name,
                 "device_id": target.device_id,
             }
-        ack_code = int(ack.get("code", 500))
+
+        try:
+            ack_code = int(ack.get("code", 500))
+        except (TypeError, ValueError):
+            ack_code = 500
+
         if ack_code != 200:
-            with self._lock:
-                if target.active_job_id == job_id:
-                    target.active_job_id = None
-                    target.busy = False
-                self._jobs.pop(job_id, None)
-            ack_payload = ack.get("payload") if isinstance(ack.get("payload"), dict) else {"ok": False, "error": "Device rejected task"}
+            if job["done"].is_set():
+                return 200, job["payload"]
+            self._rollback_reservation(target, job_id, remove_job=True)
+            ack_payload = (
+                dict(ack["payload"])
+                if isinstance(ack.get("payload"), dict)
+                else {"ok": False, "status": "error", "error": "Device rejected task"}
+            )
             ack_payload.setdefault("device", target.name)
             ack_payload.setdefault("device_id", target.device_id)
             return ack_code, ack_payload
@@ -945,32 +1108,60 @@ class HubServer:
             "elapsed_s": elapsed,
         }
 
-    def _api_stop(self, job_id: str | None = None, device: str | None = None) -> dict[str, Any]:
+    def _api_stop(self, job_id: str | None = None, device: str | None = None) -> tuple[int, dict[str, Any]]:
         targets: list[_ConnectedDevice] = []
         with self._lock:
             if job_id:
                 job = self._jobs.get(job_id)
-                if job is not None:
-                    d = self._devices.get(job["device_id"])
-                    if d is not None:
-                        targets.append(d)
+                if job is None:
+                    return 404, {"ok": False, "error": f"Unknown job_id: {job_id}"}
+                d = self._devices.get(job["device_id"])
+                if d is None or d is not job.get("device_ref"):
+                    return 503, {
+                        "ok": False,
+                        "error": f"Device '{job['device_name']}' for job {job_id} is not connected",
+                        "job_id": job_id,
+                    }
+                targets.append(d)
             elif device:
-                d, _err = self._resolve_device_locked(device)
-                if d is not None:
-                    targets.append(d)
+                d, err = self._resolve_device_locked(device)
+                if err is not None:
+                    return err
+                assert d is not None
+                targets.append(d)
             else:
+                if not self._devices:
+                    return 503, {
+                        "ok": False,
+                        "error": "No FlashCUA desktop devices are connected to the hub.",
+                        "devices": [],
+                    }
                 busy_devs = [d for d in self._devices.values() if d.busy]
-                targets = busy_devs or list(self._devices.values())
+                if not busy_devs:
+                    return 200, {"ok": True, "status": "idle", "devices": []}
+                targets = busy_devs
+
         stopped: list[str] = []
+        failed: list[str] = []
         for d in targets:
             try:
                 d.channel.send({"type": "stop", **({"job_id": job_id} if job_id else {})})
                 stopped.append(d.name)
-            except OSError:
+            except (OSError, ProtocolError, ValueError):
                 d.channel.close()
-        return {
+                failed.append(d.name)
+        if failed and not stopped:
+            return 503, {
+                "ok": False,
+                "error": f"Failed to deliver stop command to {', '.join(failed)}",
+                "devices": [],
+                **({"job_id": job_id} if job_id else {}),
+            }
+        return 200, {
+            "ok": True,
             "status": "stopping",
             "devices": stopped,
+            **({"failed": failed} if failed else {}),
             **({"job_id": job_id} if job_id else {}),
         }
 
@@ -987,8 +1178,8 @@ class HubClient:
         get_config: Callable[[], dict[str, Any]],
         on_status: Callable[[], dict[str, Any]],
         on_run: Callable[[dict[str, Any], str, Callable[[dict[str, Any]], None]], tuple[int, dict[str, Any]]],
-        on_stop: Callable[[str | None], dict[str, Any]],
-        on_release_session: Callable[[], None],
+        on_stop: Callable[[str | None], Any],
+        on_release_session: Callable[[], bool],
         on_state_change: Callable[[dict[str, Any]], None] | None = None,
         reconnect_min: float = RECONNECT_MIN_S,
         reconnect_max: float = RECONNECT_MAX_S,
@@ -1005,9 +1196,11 @@ class HubClient:
         self._heartbeat_timeout = max(1.0, float(heartbeat_timeout))
 
         self._lock = threading.Lock()
+        self._status_lock = threading.Lock()
         self._stop_ev = threading.Event()
         self._wake_ev = threading.Event()
         self._channel: _SignedChannel | None = None
+        self._owned_jobs: set[str] = set()
         self._thread: threading.Thread | None = None
         self._state: dict[str, Any] = {
             "connected": False,
@@ -1041,7 +1234,7 @@ class HubClient:
             self._channel = None
 
     def reconfigure(self) -> None:
-        """Reconnect immediately after relay, LIVE_KEY, or device_name changes."""
+        """Reconnect immediately after relay, LIVE_KEY, enabled toggle, or hub override changes."""
         self._wake_ev.set()
         with self._lock:
             ch = self._channel
@@ -1052,26 +1245,51 @@ class HubClient:
         with self._lock:
             return dict(self._state)
 
+    def _status_payload(self) -> dict[str, Any]:
+        cfg = self._get_config()
+        st = self._on_status()
+        return {
+            "name": _clean_text(cfg.get("device_name"), 128) or _clean_text(cfg.get("hostname"), 128),
+            "hostname": _clean_text(cfg.get("hostname"), 128),
+            "platform": _clean_text(cfg.get("platform"), 32) or "unknown",
+            "screens": _clean_screens(st.get("screens")),
+            "selected_screen": int(st.get("selected_screen", 1) or 1),
+            "busy": bool(st.get("busy", False)),
+            "has_session": bool(st.get("has_session", False)),
+        }
+
     def notify_status(self) -> None:
+        # Take status snapshot AND send under _status_lock so concurrent UI/hub threads
+        # cannot deliver an older busy=True after a newer busy=False.
+        with self._status_lock:
+            with self._lock:
+                ch = self._channel
+            if ch is None:
+                return
+            try:
+                snap = self._status_payload()
+                ch.send({
+                    "type": "status_update",
+                    "name": snap["name"],
+                    "screens": snap["screens"],
+                    "selected_screen": snap["selected_screen"],
+                    "busy": snap["busy"],
+                    "has_session": snap["has_session"],
+                })
+            except (OSError, ProtocolError, ValueError):
+                ch.close()
+            except Exception:
+                pass
+
+    def _cancel_owned_jobs(self) -> None:
         with self._lock:
-            ch = self._channel
-        if ch is None:
-            return
-        try:
-            cfg = self._get_config()
-            st = self._on_status()
-            ch.send({
-                "type": "status_update",
-                "name": _clean_text(cfg.get("device_name"), 128),
-                "screens": _clean_screens(st.get("screens")),
-                "selected_screen": int(st.get("selected_screen", 1) or 1),
-                "busy": bool(st.get("busy", False)),
-                "has_session": bool(st.get("has_session", False)),
-            })
-        except OSError:
-            ch.close()
-        except Exception:
-            pass
+            jids = list(self._owned_jobs)
+            self._owned_jobs.clear()
+        for jid in jids:
+            try:
+                self._on_stop(jid)
+            except Exception:
+                pass
 
     def _set_state(self, *, connected: bool, endpoint: str, device_id: str, device_name: str, error: str = "") -> None:
         new_state = {
@@ -1107,8 +1325,6 @@ class HubClient:
             live_key = str(cfg.get("live_key") or "").strip()
             device_id = _clean_text(cfg.get("device_id"), 64)
             device_name = _clean_text(cfg.get("device_name"), 128) or _clean_text(cfg.get("hostname"), 128) or device_id
-            hostname = _clean_text(cfg.get("hostname"), 128) or device_name
-            platform = _clean_text(cfg.get("platform"), 32) or "unknown"
 
             if not hub_addr or not live_key or not device_id:
                 self._set_state(connected=False, endpoint="", device_id=device_id, device_name=device_name, error="")
@@ -1118,16 +1334,28 @@ class HubClient:
 
             host, port = hub_addr
             endpoint = format_host_port(host, port)
+            if not is_allowed_hub_host(host):
+                self._set_state(
+                    connected=False,
+                    endpoint=endpoint,
+                    device_id=device_id,
+                    device_name=device_name,
+                    error="Refused plaintext hub connection to non-private host (use LAN/WireGuard/Tailscale IP)",
+                )
+                self._wake_ev.wait(timeout=5.0)
+                continue
+
             sock: socket.socket | None = None
             channel: _SignedChannel | None = None
             try:
+                hs_deadline = time.monotonic() + HANDSHAKE_TIMEOUT_S
                 sock = socket.create_connection((host, port), timeout=HANDSHAKE_TIMEOUT_S)
                 try:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
                     pass
-                reader = _LineReader(sock)
-                challenge = reader.recv_json(timeout=HANDSHAKE_TIMEOUT_S)
+                reader = _LineReader(sock, max_bytes=HANDSHAKE_MAX_LINE_BYTES)
+                challenge = reader.recv_json(deadline=hs_deadline)
                 if not challenge or challenge.get("type") != "challenge":
                     raise ProtocolError("Missing hub challenge")
                 nonce_s = _clean_text(challenge.get("nonce"), 64)
@@ -1137,22 +1365,18 @@ class HubClient:
                 key_bytes = live_key.encode("utf-8")
                 nonce_c = secrets.token_hex(16)
                 auth = _client_auth_tag(key_bytes, nonce_s, nonce_c, device_id)
-                st = self._on_status()
-                _send_raw_json(sock, {
-                    "type": "hello",
-                    "protocol": PROTOCOL_VERSION,
-                    "device_id": device_id,
-                    "name": device_name,
-                    "hostname": hostname,
-                    "platform": platform,
-                    "screens": _clean_screens(st.get("screens")),
-                    "selected_screen": int(st.get("selected_screen", 1) or 1),
-                    "busy": bool(st.get("busy", False)),
-                    "has_session": bool(st.get("has_session", False)),
-                    "nonce": nonce_c,
-                    "auth": auth,
-                })
-                welcome = reader.recv_json(timeout=HANDSHAKE_TIMEOUT_S)
+                _send_raw_json(
+                    sock,
+                    {
+                        "type": "hello",
+                        "protocol": PROTOCOL_VERSION,
+                        "device_id": device_id,
+                        "nonce": nonce_c,
+                        "auth": auth,
+                    },
+                    max_bytes=HANDSHAKE_MAX_LINE_BYTES,
+                )
+                welcome = reader.recv_json(deadline=hs_deadline)
                 if not welcome or welcome.get("type") != "welcome":
                     err_msg = str((welcome or {}).get("error") or "hub rejected hello")
                     raise ProtocolError(err_msg)
@@ -1163,13 +1387,20 @@ class HubClient:
                 ):
                     raise ProtocolError("Hub server authentication failed")
 
+                reader.max_bytes = MAX_LINE_BYTES
                 session_key = _derive_session_key(key_bytes, nonce_s, nonce_c, device_id)
                 channel = _SignedChannel(sock, reader, session_key, tx_dir="c2s", rx_dir="s2c")
-                sock = None  # Owned by channel now
-                with self._lock:
-                    self._channel = channel
+                sock = None
+
+                # Send routing metadata ONLY over the verified signed channel.
+                with self._status_lock:
+                    snap = self._status_payload()
+                    channel.send({"type": "register", **snap})
+                    with self._lock:
+                        self._channel = channel
+
                 backoff = self._reconnect_min
-                self._set_state(connected=True, endpoint=endpoint, device_id=device_id, device_name=device_name, error="")
+                self._set_state(connected=True, endpoint=endpoint, device_id=device_id, device_name=snap["name"] or device_name, error="")
 
                 last_rx = time.monotonic()
                 while not self._stop_ev.is_set() and not self._wake_ev.is_set():
@@ -1205,6 +1436,8 @@ class HubClient:
                         sock.close()
                     except OSError:
                         pass
+                # Never leave an unmonitored hub-dispatched GUI task running after link loss.
+                self._cancel_owned_jobs()
 
             if self._stop_ev.is_set():
                 break
@@ -1217,18 +1450,29 @@ class HubClient:
     def _handle_server_message(self, channel: _SignedChannel, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
         if mtype == "ping":
-            channel.send({"type": "pong", "ts": msg.get("ts")})
+            with self._status_lock:
+                snap = self._status_payload()
+                channel.send({
+                    "type": "pong",
+                    "ts": msg.get("ts"),
+                    "name": snap["name"],
+                    "screens": snap["screens"],
+                    "selected_screen": snap["selected_screen"],
+                    "busy": snap["busy"],
+                    "has_session": snap["has_session"],
+                })
             return
         if mtype == "pong":
             return
         if mtype == "release_session":
             req_id = msg.get("req_id")
+            released = False
             try:
-                self._on_release_session()
+                released = bool(self._on_release_session())
             except Exception:
-                pass
+                released = False
             if isinstance(req_id, str):
-                channel.send({"type": "release_ack", "req_id": req_id, "ok": True})
+                channel.send({"type": "release_ack", "req_id": req_id, "ok": released})
             return
         if mtype == "stop":
             job_id = msg.get("job_id")
@@ -1245,15 +1489,22 @@ class HubClient:
                 return
 
             def _on_done(final_payload: dict[str, Any]) -> None:
+                with self._lock:
+                    self._owned_jobs.discard(job_id)
                 try:
                     channel.send({"type": "job_done", "job_id": job_id, "payload": final_payload})
-                except OSError:
-                    pass
+                except (OSError, ProtocolError, ValueError):
+                    channel.close()
                 self.notify_status()
 
+            with self._lock:
+                self._owned_jobs.add(job_id)
             try:
                 code, res = self._on_run(payload, job_id, _on_done)
             except Exception as exc:
                 code, res = 500, {"ok": False, "status": "error", "error": str(exc)}
+            if code != 200:
+                with self._lock:
+                    self._owned_jobs.discard(job_id)
             channel.send({"type": "run_ack", "req_id": req_id, "job_id": job_id, "code": code, "payload": res})
             self.notify_status()

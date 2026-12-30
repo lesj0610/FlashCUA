@@ -675,13 +675,30 @@ namespace FlashCUA {
 
         void OpenRelayDialog() {
             RestoreFromTray(focus: false);
+            string prevRelay = connCfg.relay ?? "";
+            string prevKey = connCfg.key_dpapi ?? "";
+            string prevHub = connCfg.hub ?? "";
+            string prevName = connCfg.device_name ?? "";
             if (SettingsDialogs.ShowRelayDialog(window, Ko, connCfg, activeRelay, envHasKey)) {
-                activeRelay = connCfg.relay;
-                Send(new { kind = "reconnect", relay = connCfg.relay });
-                SyncMenuChecks();
-                Chip(string.IsNullOrWhiteSpace(connCfg.relay)
-                    ? T("릴레이 설정 초기화됨", "Relay setting cleared")
-                    : T("릴레이 적용됨: ", "Relay applied: ") + connCfg.relay, "", 4);
+                bool connChanged =
+                    !string.Equals(prevRelay, connCfg.relay ?? "", StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(prevKey, connCfg.key_dpapi ?? "", StringComparison.Ordinal) ||
+                    !string.Equals(prevHub, connCfg.hub ?? "", StringComparison.OrdinalIgnoreCase);
+                bool nameChanged = !string.Equals(prevName, connCfg.device_name ?? "", StringComparison.Ordinal);
+                if (connChanged) {
+                    activeRelay = connCfg.relay;
+                    Send(new { kind = "reconnect", relay = connCfg.relay });
+                    SyncMenuChecks();
+                    Chip(string.IsNullOrWhiteSpace(connCfg.relay)
+                        ? T("릴레이 설정 초기화됨", "Relay setting cleared")
+                        : T("릴레이 적용됨: ", "Relay applied: ") + connCfg.relay, "", 4);
+                } else if (nameChanged) {
+                    deviceName = connCfg.device_name ?? "";
+                    Send(new { kind = "device_name_changed" });
+                    SyncMenuChecks();
+                    Chip(T("PC 이름 변경됨: ", "PC name updated: ") +
+                        (string.IsNullOrWhiteSpace(deviceName) ? Environment.MachineName : deviceName), "", 4);
+                }
             }
         }
 
@@ -1160,9 +1177,14 @@ namespace FlashCUA {
             }
             if (hubStatusItem != null) {
                 string dn = !string.IsNullOrWhiteSpace(deviceName) ? deviceName : Environment.MachineName;
-                if (hubConnected && !string.IsNullOrWhiteSpace(hubEndpoint))
+                if (!controlEnabled)
+                    hubStatusItem.Header = T("허브: 비활성 (에이전트 연동 꺼짐)", "Hub: Off (agent integration disabled)");
+                else if (hubConnected && !string.IsNullOrWhiteSpace(hubEndpoint))
                     hubStatusItem.Header = T("허브 연결됨: ", "Hub connected: ") + dn + " (" + hubEndpoint + ")";
-                else if (!string.IsNullOrWhiteSpace(hubEndpoint))
+                else if (!string.IsNullOrWhiteSpace(hubError)) {
+                    string shortErr = hubError.Length > 48 ? hubError.Substring(0, 48) + "…" : hubError;
+                    hubStatusItem.Header = T("허브 오류: ", "Hub error: ") + shortErr;
+                } else if (!string.IsNullOrWhiteSpace(hubEndpoint))
                     hubStatusItem.Header = T("허브 대기 중: ", "Hub waiting: ") + hubEndpoint;
                 else
                     hubStatusItem.Header = T("허브: 미연결", "Hub: Not connected");
