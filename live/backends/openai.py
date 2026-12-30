@@ -38,7 +38,7 @@ DEFAULTS = {
     "shrink_ahead": False,
     "settle_ms": 40,
     "keep": [12, 24],
-    "max_tokens": 512,
+    "max_tokens": 1024,
 }
 MIN_CONTEXT = 8192
 DEFAULT_CONTEXT = 131072
@@ -772,7 +772,7 @@ class Session(session.Session):
     def _settings(self):
         super()._settings()
         self.link.send(wire.LOG, wire.ctrl(units=self.units, after_input_ms=self.settle))
-        self.history_room = max(2048, self.engine.context - int(self.o.get("max_tokens", 512)) - 2500)
+        self.history_room = max(2048, self.engine.context - int(self.o.get("max_tokens", 1024)) - 2500)
         self.full = min(self.full, self.history_room)
 
     def _control(self, t, m, **options):
