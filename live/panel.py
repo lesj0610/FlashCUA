@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import queue
+import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -17,6 +19,7 @@ from PIL import Image, ImageDraw
 import cli
 import control_api
 import hermes_install
+import hub
 import win32desk as win
 
 
@@ -103,18 +106,44 @@ def load_matching_run_key(relay):
     return False
 
 
+def device_identity_path():
+    return control_api.config_dir() / "device.json"
+
+
+def ensure_device_id():
+    """Return a stable per-PC device_id stored in %APPDATA%\\FlashCUA\\device.json."""
+    path = device_identity_path()
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                existing = str(data.get("device_id") or "").strip()
+                if existing:
+                    return existing
+    except Exception:
+        pass
+    new_id = secrets.token_hex(6)
+    try:
+        control_api._write_private_json(path, {"device_id": new_id})
+    except OSError:
+        pass
+    return new_id
+
+
 def load_saved_connection():
-    """Load saved relay address and DPAPI-decrypted LIVE_KEY from %APPDATA%\\FlashCUA\\connection.json."""
+    """Load saved relay address, PC alias, and DPAPI-decrypted LIVE_KEY from connection.json."""
     path = connection_config_path()
     try:
         if not path.is_file():
             return {}
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
             return {}
         relay = str(data.get("relay") or "").strip()
         key = dpapi_unprotect(str(data.get("key_dpapi") or ""))
-        return {"relay": relay, "key": key}
+        device_name = str(data.get("device_name") or "").strip()
+        hub_override = str(data.get("hub") or "").strip()
+        return {"relay": relay, "key": key, "device_name": device_name, "hub": hub_override}
     except Exception:
         return {}
 
@@ -422,7 +451,12 @@ class Client:
         self.last_selected_screen = 1
         self.cli_capture_size = _valid_capture_size(getattr(args, "size", None)) or "1280x736"
         self.last_capture_size = self.cli_capture_size
+        self.device_id = ensure_device_id()
+        self.hostname = socket.gethostname() or self.device_id
+        self.device_name = self.hostname
+        self.hub_override = ""
         self.control_server = None
+        self.hub_client = None
         self.apply_saved_connection(override_relay=False)
 
     def start_control_server(self):
@@ -434,6 +468,7 @@ class Client:
                 on_run=self._api_run,
                 on_stop=self._api_stop,
                 on_job=self._api_job,
+                on_devices=self._api_devices,
             )
         self.control_server.start(
             enabled=cfg["enabled"],
@@ -441,16 +476,60 @@ class Client:
             port=cfg["port"],
             token=cfg["token"],
         )
+        if self.hub_client is None:
+            self.hub_client = hub.HubClient(
+                get_config=self._hub_config,
+                on_status=self._api_status,
+                on_run=self._hub_run,
+                on_stop=self._api_stop,
+                on_release_session=self._hub_release_session,
+                on_state_change=lambda st: self.events.put(("hub_state", st)),
+            )
+            self.hub_client.start()
         self.emit_control_info()
 
     def stop_control_server(self):
+        if self.hub_client is not None:
+            self.hub_client.stop()
+            self.hub_client = None
         if self.control_server is not None:
             self.control_server.stop()
+
+    def _hub_config(self):
+        with self._api_lock:
+            local_mode = bool(self.local or self.loading)
+            relay = self.args.relay or ""
+            hub_override = os.getenv("LIVE_HUB", "").strip() or self.hub_override
+            dev_name = self.device_name or self.hostname
+        if local_mode:
+            hub_addr = None
+        else:
+            hub_addr = hub.derive_hub_address(relay, hub_override)
+        key = os.environ.get("LIVE_KEY", "").strip()
+        if not key and relay:
+            load_matching_run_key(relay)
+            key = os.environ.get("LIVE_KEY", "").strip()
+        return {
+            "hub_addr": hub_addr,
+            "live_key": key,
+            "device_id": self.device_id,
+            "device_name": dev_name,
+            "hostname": self.hostname,
+            "platform": sys.platform,
+        }
+
+    def _notify_hub_status(self):
+        hc = self.hub_client
+        if hc is not None:
+            hc.notify_status()
 
     def emit_control_info(self):
         info = self.control_server.info() if self.control_server is not None else {
             "enabled": False, "running": False, "bind": control_api.DEFAULT_BIND,
             "port": control_api.DEFAULT_PORT, "url": "", "token": "", "error": "",
+        }
+        hstate = self.hub_client.state() if self.hub_client is not None else {
+            "connected": False, "endpoint": "", "error": "",
         }
         installed, target = hermes_install.is_hermes_plugin_installed()
         self.emit(
@@ -464,6 +543,11 @@ class Client:
             error=info["error"],
             hermes_installed=installed,
             hermes_target=str(target),
+            hub_connected=bool(hstate.get("connected", False)),
+            hub_endpoint=str(hstate.get("endpoint") or ""),
+            hub_error=str(hstate.get("error") or ""),
+            device_id=self.device_id,
+            device_name=self.device_name or self.hostname,
         )
 
     def _is_busy(self):
@@ -475,6 +559,8 @@ class Client:
         )
 
     def _finish_external(self, status, text, ok, *, serial=None, action_required=None):
+        on_complete = None
+        payload = None
         with self._api_lock:
             holder = self.active_external
             if holder is None:
@@ -489,48 +575,95 @@ class Client:
                 "status": status,
                 "text": text,
                 "elapsed_s": elapsed,
+                "device": self.device_name or self.hostname,
+                "device_id": self.device_id,
             }
             if self.report:
                 payload["report_path"] = str(self.report)
             if action_required:
                 payload["action_required"] = action_required
             holder["payload"] = payload
+            on_complete = holder.pop("on_complete", None)
             holder["done"].set()
+        if on_complete is not None and payload is not None:
+            try:
+                on_complete(dict(payload))
+            except Exception:
+                pass
+        self._notify_hub_status()
+
+    def _matches_self_device(self, selector):
+        if not selector:
+            return True
+        needle = str(selector).strip().lower()
+        return needle in {
+            self.device_id.lower(),
+            (self.device_name or "").lower(),
+            (self.hostname or "").lower(),
+        }
 
     def _api_status(self):
         with self._api_lock:
             busy = self._is_busy()
+            has_session = self.run is not None
             screens = list(self.last_screens)
             selected = self.last_selected_screen
             relay = self.args.relay or ""
             local_mode = bool(self.local or self.loading)
+            dev_name = self.device_name or self.hostname
+        hstate = self.hub_client.state() if self.hub_client is not None else {}
         return {
+            "mode": "single",
             "busy": busy,
+            "has_session": has_session,
             "relay": relay,
             "local_mode": local_mode,
             "screens": screens,
             "selected_screen": selected,
+            "device_id": self.device_id,
+            "device_name": dev_name,
+            "hostname": self.hostname,
+            "hub_connected": bool(hstate.get("connected", False)),
+            "hub_endpoint": str(hstate.get("endpoint") or ""),
             "pid": os.getpid(),
         }
 
-    def _api_run(self, body):
+    def _api_devices(self):
+        st = self._api_status()
+        return {
+            "mode": "single",
+            "device_count": 1,
+            "devices": [{
+                "device_id": self.device_id,
+                "name": st["device_name"],
+                "hostname": self.hostname,
+                "platform": sys.platform,
+                "busy": st["busy"],
+                "screens": st["screens"],
+                "selected_screen": st["selected_screen"],
+            }],
+        }
+
+    def _start_external_job(self, body, *, job_id=None, on_complete=None):
         try:
             clean = control_api.validate_run_payload(body)
         except ValueError as exc:
-            return 400, {"ok": False, "status": "error", "error": str(exc)}
+            return 400, {"ok": False, "status": "error", "error": str(exc)}, None
+        if clean.get("device") and not self._matches_self_device(clean["device"]):
+            return 404, {"ok": False, "status": "error", "error": f"Device {clean['device']!r} does not match this PC ({self.device_name or self.hostname})"}, None
         timeout = clean["timeout"]
-        wait_s = clean["wait_s"]
-        job_id = f"job-{time.time_ns()}"
+        jid = job_id or f"job-{time.time_ns()}"
         holder = {
-            "job_id": job_id,
+            "job_id": jid,
             "accepted": threading.Event(),
             "done": threading.Event(),
             "cancelled": False,
             "code": 500,
-            "payload": {"ok": False, "job_id": job_id, "status": "error", "text": "Control request not processed"},
+            "payload": {"ok": False, "job_id": jid, "status": "error", "text": "Control request not processed"},
             "serial": 0,
             "started": time.monotonic(),
             "deadline": time.monotonic() + timeout,
+            "on_complete": on_complete,
         }
         self.events.put(("api_run", (clean, holder, timeout)))
         if not holder["accepted"].wait(timeout=5.0):
@@ -538,11 +671,32 @@ class Client:
                 if not holder["accepted"].is_set():
                     holder["cancelled"] = True
                     holder["code"] = 503
-                    holder["payload"] = {"ok": False, "job_id": job_id, "status": "error", "error": "FlashCUA UI loop did not respond"}
+                    holder["payload"] = {"ok": False, "job_id": jid, "status": "error", "error": "FlashCUA UI loop did not respond"}
+                    holder["on_complete"] = None
                     holder["done"].set()
-                    return 503, holder["payload"]
+                    return 503, holder["payload"], None
         if holder["code"] != 200:
-            return holder["code"], holder["payload"]
+            holder["on_complete"] = None
+            return holder["code"], holder["payload"], None
+        return 200, {"ok": True, "job_id": jid, "status": "running"}, holder
+
+    def _hub_run(self, body, job_id, on_done):
+        code, payload, _holder = self._start_external_job(body, job_id=job_id, on_complete=on_done)
+        return code, payload
+
+    def _hub_release_session(self):
+        ev = threading.Event()
+        self.events.put(("hub_release_session", ev))
+        ev.wait(timeout=1.5)
+
+    def _api_run(self, body):
+        code, init_payload, holder = self._start_external_job(body)
+        if code != 200 or holder is None:
+            return code, init_payload
+        clean = control_api.validate_run_payload(body)
+        timeout = clean["timeout"]
+        wait_s = clean["wait_s"]
+        job_id = holder["job_id"]
         if wait_s is not None:
             if holder["done"].wait(timeout=wait_s):
                 return 200, holder["payload"]
@@ -577,14 +731,25 @@ class Client:
         elapsed = round(max(0.0, time.monotonic() - holder["started"]), 2)
         return 202, {"ok": True, "job_id": job_id, "status": "running", "elapsed_s": elapsed}
 
-    def _api_stop(self, job_id=None):
+    def _api_stop(self, job_id=None, device=None):
+        if device and not self._matches_self_device(device):
+            return {"status": "ignored", "reason": "device mismatch"}
         payload = {"job_id": job_id} if job_id else {}
         self.events.put(("api_stop", payload))
         return {"status": "stopping", **({"job_id": job_id} if job_id else {})}
 
     def apply_saved_connection(self, override_relay=False, explicit_relay=None):
+        prev_conn = (
+            _norm_relay(self.args.relay),
+            os.environ.get("LIVE_KEY", ""),
+            self.hub_override,
+        )
+        prev_name = self.device_name
         saved = load_saved_connection()
         saved_relay = _norm_relay(saved.get("relay"))
+        with self._api_lock:
+            self.device_name = saved.get("device_name") or self.hostname
+            self.hub_override = saved.get("hub") or ""
         if explicit_relay is not None:
             self.args.relay = str(explicit_relay).strip() or None
         elif override_relay:
@@ -605,6 +770,16 @@ class Client:
             elif override_relay and self.external_key and active_relay != self.initial_relay:
                 os.environ.pop("LIVE_KEY", None)
                 self.external_key = False
+        new_conn = (
+            _norm_relay(self.args.relay),
+            os.environ.get("LIVE_KEY", ""),
+            self.hub_override,
+        )
+        if self.hub_client is not None:
+            if new_conn != prev_conn:
+                self.hub_client.reconfigure()
+            elif self.device_name != prev_name:
+                self.hub_client.notify_status()
 
     def emit_init(self):
         launcher = sys.executable if getattr(sys, "frozen", False) else ""
@@ -626,6 +801,7 @@ class Client:
             self.last_screens = labels
             self.last_selected_screen = selected
         self.emit("screens", screens=labels, selected=selected)
+        self._notify_hub_status()
 
     def arm(self):
         if self.scope:
@@ -710,6 +886,7 @@ class Client:
             if self.run.say(text, self.serial):
                 self.queued.clear()
                 self.emit("working", text=text, serial=self.serial)
+                self._notify_hub_status()
             return
         # An interrupted session may still be closing its link. Never overlap
         # its input worker with a new one, or replay the cancelled instruction.
@@ -741,6 +918,7 @@ class Client:
             run.finish("interrupted")
         self.queued.clear()
         self.emit("working", text=text, serial=self.serial)
+        self._notify_hub_status()
 
         def work():
             try:
@@ -782,6 +960,7 @@ class Client:
             self._finish_external("error" if failed else "done", message, not failed, serial=serial)
             self.emit("error" if failed else "result", text=message, serial=serial)
             self.emit("report")
+            self._notify_hub_status()
         elif kind == "closed":
             run, result = data
             self.worker = None
@@ -792,6 +971,7 @@ class Client:
                 self.pending_reconnect = None
                 self.apply_saved_connection(override_relay=True, explicit_relay=explicit)
                 self.emit_init()
+                self.emit_control_info()
             if run is self.run:
                 self.run = None
                 if not self.queued:
@@ -803,11 +983,13 @@ class Client:
                         err_text = result.get("text") or result["status"]
                         self._finish_external("error", err_text, False)
                         self.emit("error", text=err_text, serial=self.serial)
+            self._notify_hub_status()
             self.submit()
         elif kind == "escape" and data is self.cancelled:
             self.finish()
             self._finish_external("interrupted", "Stopped by user (Esc)", False)
             self.emit("stopped", serial=self.serial)
+            self._notify_hub_status()
         elif kind == "say":
             self.say(data)
         elif kind == "api_run":
@@ -909,6 +1091,17 @@ class Client:
             self.emit_control_info()
         elif kind == "screens":
             self.screens()
+        elif kind == "hub_state":
+            self.emit_control_info()
+        elif kind == "hub_release_session":
+            if self.run is not None and not self._is_busy():
+                worker = self.worker
+                self.finish(interrupted=False)
+                if worker is not None and worker.is_alive():
+                    worker.join(timeout=1.5)
+            if isinstance(data, threading.Event):
+                data.set()
+            self._notify_hub_status()
         elif kind == "reconnect":
             self.finish()
             explicit = data.get("relay") if isinstance(data, dict) and "relay" in data else None
@@ -919,6 +1112,7 @@ class Client:
             self.pending_reconnect = None
             self.apply_saved_connection(override_relay=True, explicit_relay=explicit)
             self.emit_init()
+            self.emit_control_info()
         elif kind == "report":
             if self.run and self.run.last and not self.run.active.is_set() and not self.run.over.is_set():
                 # Snapshot a completed request without ending the conversation.

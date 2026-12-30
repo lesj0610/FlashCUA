@@ -221,11 +221,12 @@ def _not_configured_error(source: str) -> str:
 FLASHCUA_RUN_SCHEMA = {
     "name": "flashcua_run",
     "description": (
-        "Delegate a desktop GUI task to the running FlashCUA live agent (real-time 10 FPS visual "
+        "Delegate a desktop GUI task to a connected FlashCUA live agent (real-time 10 FPS visual "
         "control on the user's desktop). Use this for native desktop apps, browsers, spreadsheets, "
         "or visual UI workflows that cannot be done purely through CLI/file tools. Describe the "
         "concrete end goal clearly in one instruction; FlashCUA executes multi-step clicks/typing "
-        "autonomously and returns the final result."
+        "autonomously and returns the final result. When multiple PCs are connected to a FlashCUA "
+        "hub, call flashcua_status first to see PC names and pass 'device'."
     ),
     "parameters": {
         "type": "object",
@@ -233,6 +234,13 @@ FLASHCUA_RUN_SCHEMA = {
             "task": {
                 "type": "string",
                 "description": "Clear natural-language goal for the desktop GUI task.",
+            },
+            "device": {
+                "type": "string",
+                "description": (
+                    "Optional target PC name, hostname, or device_id when multiple PCs are connected "
+                    "to a FlashCUA hub. Omit when only one PC is connected."
+                ),
             },
             "display": {
                 "type": "integer",
@@ -250,8 +258,9 @@ FLASHCUA_RUN_SCHEMA = {
 FLASHCUA_STATUS_SCHEMA = {
     "name": "flashcua_status",
     "description": (
-        "Check whether FlashCUA is running and reachable, whether a GUI task is currently active, "
-        "and which monitors are available."
+        "Check whether FlashCUA is running and reachable, list all connected desktop PCs "
+        "(name, hostname, device_id, busy state, monitors) in multi-PC hub mode, and see "
+        "whether a GUI task is currently active."
     ),
     "parameters": {
         "type": "object",
@@ -264,7 +273,12 @@ FLASHCUA_STOP_SCHEMA = {
     "description": "Immediately stop/interrupt any currently running FlashCUA desktop GUI task.",
     "parameters": {
         "type": "object",
-        "properties": {},
+        "properties": {
+            "device": {
+                "type": "string",
+                "description": "Optional target PC name, hostname, or device_id to stop in multi-PC hub mode.",
+            },
+        },
     },
 }
 
@@ -288,6 +302,10 @@ def register(ctx) -> None:
             except (TypeError, ValueError):
                 pass
         payload = {"task": task, "timeout": timeout, "wait_s": _LONG_POLL_SEC}
+        if (args or {}).get("device") is not None:
+            dev = str(args["device"]).strip()
+            if dev:
+                payload["device"] = dev
         if (args or {}).get("display") is not None:
             try:
                 payload["display"] = int(args["display"])
@@ -330,11 +348,16 @@ def register(ctx) -> None:
         res.setdefault("source", source)
         return json.dumps(res, ensure_ascii=False)
 
-    def _handle_stop(_args=None, **_kw) -> str:
+    def _handle_stop(args=None, **_kw) -> str:
         url, token, source = _resolve_endpoint(ctx)
         if not url:
             return _not_configured_error(source)
-        res = _api_request(url, token, "POST", "/v1/stop", payload={}, timeout=5.0)
+        payload = {}
+        if isinstance(args, dict) and args.get("device") is not None:
+            dev = str(args["device"]).strip()
+            if dev:
+                payload["device"] = dev
+        res = _api_request(url, token, "POST", "/v1/stop", payload=payload, timeout=5.0)
         return json.dumps(res, ensure_ascii=False)
 
     ctx.register_tool(
@@ -365,6 +388,7 @@ def register(ctx) -> None:
     def _setup_cli(parser) -> None:
         sub = parser.add_subparsers(dest="flashcua_cmd")
         sub.add_parser("status", help="Show FlashCUA control endpoint and live status")
+        sub.add_parser("devices", help="List desktop PCs connected to the FlashCUA hub")
 
         conn = sub.add_parser("connect", help="Configure a remote FlashCUA control URL and Bearer token")
         conn.add_argument("url", help="Control API base URL (e.g. http://192.168.1.50:9010 or https://host)")
@@ -374,6 +398,16 @@ def register(ctx) -> None:
 
     def _handle_cli(parsed) -> int:
         cmd = getattr(parsed, "flashcua_cmd", None) or "status"
+        if cmd == "devices":
+            url, token, source = _resolve_endpoint(ctx)
+            if not url:
+                print(f"FlashCUA not configured or not running ({source}).")
+                return 1
+            res = _api_request(url, token, "GET", "/v1/devices", timeout=5.0)
+            if not res.get("ok") and res.get("http_status") == 404:
+                res = _api_request(url, token, "GET", "/v1/status", timeout=5.0)
+            print(json.dumps({"endpoint": url, "source": source, **res}, indent=2, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
         if cmd == "connect":
             try:
                 clean_url = _validate_url(parsed.url.strip())

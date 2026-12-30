@@ -1,9 +1,9 @@
 name: flashcua
-version: "1.0.0"
+version: "1.1.0"
 description: >-
   Native FlashCUA desktop control tools (flashcua_run, flashcua_status, flashcua_stop).
-  Auto-discovers a local FlashCUA instance on the same machine or connects to any remote
-  FlashCUA control endpoint over HTTP/HTTPS (LAN, VPN, WireGuard, Tailscale, SSH tunnel, or public IP).
+  Supports both single-PC local auto-discovery (control.json) and multi-PC reverse hubs
+  running on a FlashCUA relay server, letting Hermes target any connected desktop PC by name.
 author: lesj0610
 provides_tools:
   - flashcua_run

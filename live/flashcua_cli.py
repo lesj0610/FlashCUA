@@ -67,6 +67,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "image_quality": 85,
     "live_bind": "127.0.0.1",
     "live_port": 9000,
+    "hub_port": None,
+    "hub_api_port": 9010,
     "live_options": {},
     "venv_dir": "",
     "run_dir": "",
@@ -79,6 +81,8 @@ COMMANDS = (
     "/key",
     "/bind",
     "/port",
+    "/hub",
+    "/devices",
     "/edge",
     "/effort",
     "/profile",
@@ -280,6 +284,18 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
     if not (1 <= port <= 65535):
         raise ValueError("live_port must be between 1 and 65535")
     cfg["live_port"] = port
+    raw_hub = cfg.get("hub_port", None)
+    if raw_hub is None or raw_hub == "":
+        cfg["hub_port"] = None
+    else:
+        hp = _parse_int_field(raw_hub, "hub_port")
+        if not (0 <= hp <= 65535):
+            raise ValueError("hub_port must be between 0 (disabled) and 65535")
+        cfg["hub_port"] = hp
+    hub_api_port = _parse_int_field(cfg.get("hub_api_port", 9010), "hub_api_port")
+    if not (1 <= hub_api_port <= 65535):
+        raise ValueError("hub_api_port must be between 1 and 65535")
+    cfg["hub_api_port"] = hub_api_port
     opts = cfg.get("live_options", {})
     if opts is None:
         opts = {}
@@ -549,12 +565,26 @@ class ServerManager:
             return False
         return True
 
+    def effective_hub_port(self, cfg: dict[str, Any]) -> int:
+        hp = cfg.get("hub_port")
+        if hp is None:
+            lp = int(cfg["live_port"])
+            return lp + 1 if lp < 65535 else 0
+        return int(hp)
+
     def build_env(self, cfg: dict[str, Any], live_key: str) -> dict[str, str]:
         env = os.environ.copy()
         env["LIVE_ENGINE"] = "openai"
         env["LIVE_BIND"] = str(cfg["live_bind"])
         env["LIVE_PORT"] = str(cfg["live_port"])
         env["LIVE_KEY"] = live_key
+        hub_port = self.effective_hub_port(cfg)
+        if hub_port > 0:
+            env["LIVE_HUB_BIND"] = str(cfg["live_bind"])
+            env["LIVE_HUB_PORT"] = str(hub_port)
+            env["LIVE_HUB_API_PORT"] = str(cfg.get("hub_api_port", 9010))
+        else:
+            env["LIVE_HUB_PORT"] = "0"
         env["LIVENET"] = str(self.livenet_path())
         env["OPENAI_BASE_URL"] = str(cfg["base_url"])
         env["OPENAI_MODEL"] = str(cfg["model"])
@@ -754,6 +784,12 @@ class InteractiveCLI:
         )
         venv_dir = self.manager.resolved_venv_dir(self.cfg)
         venv_state = "ready" if venv_python_path(venv_dir).is_file() else "not created (run /setup)"
+        hub_port = self.manager.effective_hub_port(self.cfg)
+        hub_label = (
+            f"{self.cfg['live_bind']}:{hub_port} (local API 127.0.0.1:{self.cfg['hub_api_port']})"
+            if hub_port > 0
+            else "disabled"
+        )
         rows = [
             ("Server state", state),
             ("Config file", str(self.config_path)),
@@ -767,6 +803,7 @@ class InteractiveCLI:
                 f"max_edge={edge_label}, {self.cfg['image_format']} q={self.cfg['image_quality']}",
             ),
             ("Relay listen", f"{self.cfg['live_bind']}:{self.cfg['live_port']}"),
+            ("Reverse hub", hub_label),
             ("Options", json.dumps(self.cfg["live_options"], ensure_ascii=False)),
         ]
         self.out("=" * 64)
@@ -793,6 +830,8 @@ class InteractiveCLI:
                     "  /key [clear]            Set API key via hidden prompt (or clear it)",
                     "  /bind [IP]              Pick or set relay bind IP (e.g. 127.0.0.1, 0.0.0.0)",
                     "  /port [PORT]            Set relay port (1..65535)",
+                    "  /hub [PORT|auto|off]    Set reverse hub port for multi-PC agents (default live_port+1)",
+                    "  /devices                List desktop PCs currently connected to the reverse hub",
                     "  /edge [PX]              Set max image long edge (0 = original resolution)",
                     "  /effort [LEVEL]         Set reasoning effort (low|medium|high|max|off|none)",
                     "  /profile [NAME]         Set prompt/coordinate profile (mistral|qwen4|...)",
@@ -1075,6 +1114,64 @@ class InteractiveCLI:
                 self.out(f"  context length: {m['max_model_len']}")
         return True
 
+    def _cmd_hub(self, args: list[str]) -> None:
+        raw = (args[0] if args else self._ask("Reverse hub port (auto / off / 1..65535)", "auto" if self.cfg["hub_port"] is None else str(self.cfg["hub_port"]))).strip().lower()
+        if raw in ("auto", "default"):
+            self.cfg["hub_port"] = None
+            self._save()
+            return
+        if raw in ("off", "none", "0", "false"):
+            self.cfg["hub_port"] = 0
+            self._save()
+            return
+        try:
+            val = int(raw)
+        except ValueError:
+            self.out("Error: hub port must be 'auto', 'off', or 1..65535.")
+            return
+        if not (1 <= val <= 65535):
+            self.out("Error: hub port must be between 1 and 65535.")
+            return
+        self.cfg["hub_port"] = val
+        self._save()
+
+    def _cmd_devices(self) -> None:
+        ctrl_file = (
+            Path(os.environ["APPDATA"]) / "FlashCUA" / "control.json"
+            if WINDOWS and os.environ.get("APPDATA")
+            else Path.home() / ".config" / "flashcua" / "control.json"
+        )
+        if not ctrl_file.is_file():
+            self.out("Hub control API is not active (run /start first).")
+            return
+        try:
+            info = json.loads(ctrl_file.read_text(encoding="utf-8-sig"))
+            url = str(info.get("url") or "").rstrip("/")
+            token = str(info.get("token") or "")
+            if not url:
+                self.out("Hub control API URL is missing in control.json.")
+                return
+            req = urllib.request.Request(
+                url + "/v1/devices",
+                headers={"Accept": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})},
+                method="GET",
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
+            with opener.open(req, timeout=5.0) as resp:
+                data = json.loads(resp.read(262144).decode("utf-8"))
+        except Exception as err:
+            self.out(f"Could not query hub devices: {err}")
+            return
+        devs = data.get("devices") or []
+        if not devs:
+            self.out("No FlashCUA desktop PCs connected yet.")
+            return
+        self.out(f"Connected PCs ({len(devs)}):")
+        for d in devs:
+            state = "BUSY" if d.get("busy") else "idle"
+            screens = len(d.get("screens") or [])
+            self.out(f"  - {d.get('name')} [id={d.get('device_id')}, {state}, {screens} screen(s)]")
+
     def _cmd_client(self, args: list[str]) -> None:
         show_key = "--show-key" in args
         key_file, key = self.manager.ensure_live_key(self.cfg)
@@ -1143,6 +1240,10 @@ class InteractiveCLI:
             self._cmd_bind(args)
         elif cmd == "/port":
             self._cmd_int_field("live_port", "Relay port", args, 1, 65535)
+        elif cmd == "/hub":
+            self._cmd_hub(args)
+        elif cmd == "/devices":
+            self._cmd_devices()
         elif cmd == "/edge":
             self._cmd_int_field("max_image_edge", "Max image edge (0=original)", args, 0, None)
         elif cmd == "/effort":

@@ -129,7 +129,7 @@ namespace FlashCUA {
         readonly List<string> commandHistory = new List<string>();
 
         MenuItem pauseItem, reportItem, saveItem, screensMenu, clearItem, recentMenu;
-        MenuItem relayStatusItem, controlStatusItem, hermesInstallItem, hotkeySubmenu, startupItem;
+        MenuItem relayStatusItem, controlStatusItem, hubStatusItem, hermesInstallItem, hotkeySubmenu, startupItem;
         readonly Dictionary<string, MenuItem> modeItems = new Dictionary<string, MenuItem>();
         readonly Dictionary<int, MenuItem> opacityItems = new Dictionary<int, MenuItem>();
         readonly Dictionary<string, MenuItem> dockItems = new Dictionary<string, MenuItem>();
@@ -160,8 +160,9 @@ namespace FlashCUA {
         bool hovering, menuOpen, menuOpenedExpanded, autoHidden, inTray, hotkeyRegistered, compactCollapsed;
         bool envHasKey, localMode;
         string activeRelay = "", launcherPath = "";
-        bool controlEnabled = true, controlRunning, hermesInstalled;
+        bool controlEnabled = true, controlRunning, hermesInstalled, hubConnected;
         string controlBind = "127.0.0.1", controlUrl = "", controlToken = "", controlError = "";
+        string hubEndpoint = "", hubError = "", deviceName = "";
         int controlPort = 9010;
         int historyIndex = -1;
         DateTime autoHideLeaveAt = DateTime.MinValue;
@@ -699,7 +700,8 @@ namespace FlashCUA {
         void OpenControlDialog() {
             RestoreFromTray(focus: false);
             var res = SettingsDialogs.ShowControlDialog(
-                window, Ko, controlEnabled, controlBind, controlPort, controlUrl, controlToken, controlError);
+                window, Ko, controlEnabled, controlBind, controlPort, controlUrl, controlToken, controlError,
+                hubConnected, hubEndpoint, deviceName, hubError);
             if (res.saved) {
                 Send(new {
                     kind = "control_config",
@@ -930,11 +932,13 @@ namespace FlashCUA {
             connMenu.Items.Add(cfgRelayItem);
 
             var agentMenu = new MenuItem { Header = T("에이전트 연동 (Hermes)", "Agent integration (Hermes)") };
+            hubStatusItem = new MenuItem { IsEnabled = false };
             controlStatusItem = new MenuItem { IsEnabled = false };
             var cfgControlItem = new MenuItem { Header = T("제어 API / 원격 바인드 설정…", "Configure control API & remote bind…") };
             cfgControlItem.Click += delegate { OpenControlDialog(); };
             hermesInstallItem = new MenuItem { Header = T("헤르메스 플러그인 자동 설치 / 업데이트", "Install / update Hermes plugin") };
             hermesInstallItem.Click += delegate { Send(new { kind = "install_hermes_plugin" }); };
+            agentMenu.Items.Add(hubStatusItem);
             agentMenu.Items.Add(controlStatusItem);
             agentMenu.Items.Add(cfgControlItem);
             agentMenu.Items.Add(new Separator());
@@ -1153,6 +1157,15 @@ namespace FlashCUA {
                 if (localMode) relayStatusItem.Header = T("모드: 로컬 서버", "Mode: Local server");
                 else if (!string.IsNullOrWhiteSpace(shown)) relayStatusItem.Header = T("릴레이: ", "Relay: ") + shown;
                 else relayStatusItem.Header = T("릴레이: 미설정", "Relay: Not configured");
+            }
+            if (hubStatusItem != null) {
+                string dn = !string.IsNullOrWhiteSpace(deviceName) ? deviceName : Environment.MachineName;
+                if (hubConnected && !string.IsNullOrWhiteSpace(hubEndpoint))
+                    hubStatusItem.Header = T("허브 연결됨: ", "Hub connected: ") + dn + " (" + hubEndpoint + ")";
+                else if (!string.IsNullOrWhiteSpace(hubEndpoint))
+                    hubStatusItem.Header = T("허브 대기 중: ", "Hub waiting: ") + hubEndpoint;
+                else
+                    hubStatusItem.Header = T("허브: 미연결", "Hub: Not connected");
             }
             if (controlStatusItem != null) {
                 if (!controlEnabled) controlStatusItem.Header = T("제어 API: 꺼짐", "Control API: Off");
@@ -1693,6 +1706,10 @@ namespace FlashCUA {
                     controlToken = d.ContainsKey("token") && d["token"] != null ? d["token"].ToString() : "";
                     controlError = d.ContainsKey("error") && d["error"] != null ? d["error"].ToString() : "";
                     hermesInstalled = d.ContainsKey("hermes_installed") && d["hermes_installed"] is bool && (bool)d["hermes_installed"];
+                    hubConnected = d.ContainsKey("hub_connected") && d["hub_connected"] is bool && (bool)d["hub_connected"];
+                    hubEndpoint = d.ContainsKey("hub_endpoint") && d["hub_endpoint"] != null ? d["hub_endpoint"].ToString() : "";
+                    hubError = d.ContainsKey("hub_error") && d["hub_error"] != null ? d["hub_error"].ToString() : "";
+                    deviceName = d.ContainsKey("device_name") && d["device_name"] != null ? d["device_name"].ToString() : "";
                     SyncMenuChecks();
                     break;
                 case "hermes_install_result":

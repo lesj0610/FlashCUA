@@ -86,6 +86,8 @@ namespace FlashCUA {
     internal sealed class ConnectionConfig {
         public string relay = "";
         public string key_dpapi = "";
+        public string device_name = "";
+        public string hub = "";
         public string stt_url = "";
         public string stt_model = "cohere-transcribe-2.0";
         public string stt_lang = "ko";
@@ -349,6 +351,13 @@ namespace FlashCUA {
             var relayBox = InputBox(currentRelay);
             root.Children.Add(relayBox);
 
+            root.Children.Add(Label(L10n.T(
+                ko,
+                "이 PC 이름 / 별칭 (멀티 PC 구분용 — 비우면 " + Environment.MachineName + ")",
+                "PC name / alias (for multi-PC hub — blank uses " + Environment.MachineName + ")")));
+            var deviceNameBox = InputBox(cfg.device_name ?? "");
+            root.Children.Add(deviceNameBox);
+
             bool hasSavedKey = !string.IsNullOrWhiteSpace(cfg.key_dpapi);
             string keyHint = hasSavedKey
                 ? L10n.T(ko, "LIVE_KEY (DPAPI 암호화 저장됨 — 변경 시에만 입력)", "LIVE_KEY (saved with DPAPI — leave blank to keep)")
@@ -412,6 +421,7 @@ namespace FlashCUA {
                     nextKeyDpapi = "";
                 }
                 cfg.relay = relay;
+                cfg.device_name = deviceNameBox.Text.Trim();
                 cfg.key_dpapi = nextKeyDpapi;
                 ConfigStore.SaveConnection(cfg);
                 saved = true;
@@ -628,7 +638,8 @@ namespace FlashCUA {
         }
 
         public static ControlDialogResult ShowControlDialog(
-            Window owner, bool ko, bool enabled, string bind, int port, string activeUrl, string token, string lastError) {
+            Window owner, bool ko, bool enabled, string bind, int port, string activeUrl, string token, string lastError,
+            bool hubConnected = false, string hubEndpoint = "", string deviceName = "", string hubError = "") {
             var res = new ControlDialogResult {
                 saved = false,
                 enabled = enabled,
@@ -637,13 +648,44 @@ namespace FlashCUA {
                 rotateToken = false
             };
 
-            var dlg = MakeDialog(owner, L10n.T(ko, "에이전트 연동 (제어 API 설정)", "Agent Integration (Control API)"), 470);
+            var dlg = MakeDialog(owner, L10n.T(ko, "에이전트 연동 (제어 API / 멀티 PC 허브)", "Agent Integration (Control API / Multi-PC Hub)"), 480);
             var root = new StackPanel { Margin = new Thickness(18) };
+
+            string shownDev = string.IsNullOrWhiteSpace(deviceName) ? Environment.MachineName : deviceName;
+            string hubSummary;
+            Brush hubBrush;
+            if (hubConnected && !string.IsNullOrWhiteSpace(hubEndpoint)) {
+                hubSummary = L10n.T(
+                    ko,
+                    "✓ 멀티 PC 역방향 허브 연결됨: " + shownDev + " → " + hubEndpoint + " (방화벽·포트 설정 불필요)",
+                    "✓ Multi-PC reverse hub connected: " + shownDev + " → " + hubEndpoint + " (no inbound firewall/port needed)");
+                hubBrush = Brushes.LightGreen;
+            } else if (!string.IsNullOrWhiteSpace(hubEndpoint)) {
+                hubSummary = L10n.T(
+                    ko,
+                    "멀티 PC 허브 대기 중 (" + shownDev + " → " + hubEndpoint + ")" + (string.IsNullOrWhiteSpace(hubError) ? "" : ": " + hubError),
+                    "Multi-PC hub reconnecting (" + shownDev + " → " + hubEndpoint + ")" + (string.IsNullOrWhiteSpace(hubError) ? "" : ": " + hubError));
+                hubBrush = Brushes.PeachPuff;
+            } else {
+                hubSummary = L10n.T(
+                    ko,
+                    "멀티 PC 허브: 릴레이 서버 연결 시 자동 등록됨 (PC 이름은 '연결 설정 → 릴레이 서버'에서 변경)",
+                    "Multi-PC hub: auto-registers when relay is configured (rename PC in Connection -> Relay)");
+                hubBrush = new SolidColorBrush(Color.FromRgb(168, 176, 192));
+            }
+            root.Children.Add(new TextBlock {
+                Text = hubSummary,
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = hubBrush,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
 
             root.Children.Add(new TextBlock {
                 Text = L10n.T(ko,
-                    "같은 PC의 헤르메스는 127.0.0.1로 자동 연결됨. 다른 PC는 사설 LAN·WireGuard·Tailscale·VPN IP를 선택하고, 공인 인터넷 노출은 127.0.0.1 바인드 후 HTTPS 리버스 프록시(TLS)를 경유함.",
-                    "Same-PC Hermes connects automatically on 127.0.0.1. For remote hosts, pick a private LAN/WireGuard/Tailscale/VPN IP; for public internet access, bind 127.0.0.1 behind an HTTPS/TLS reverse proxy."),
+                    "같은 PC의 헤르메스는 127.0.0.1로 자동 연결됨. 원격 서버(Ubuntu) 헤르메스는 위 멀티 PC 역방향 허브를 통해 방화벽 없이 자동 연동됨.",
+                    "Same-PC Hermes connects automatically on 127.0.0.1. A remote server Hermes connects automatically via the multi-PC reverse hub above with no inbound firewall rules."),
                 TextWrapping = TextWrapping.Wrap,
                 Foreground = new SolidColorBrush(Color.FromRgb(168, 176, 192)),
                 FontSize = 12,

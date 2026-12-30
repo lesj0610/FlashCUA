@@ -259,6 +259,17 @@ def validate_run_payload(body: dict) -> dict:
             raise ValueError("typing_ms must be between 0.5 and 200")
         typing_ms = tp_val
 
+    device = None
+    raw_device = body.get("device")
+    if raw_device is not None:
+        if not isinstance(raw_device, str):
+            raise ValueError("device must be a string")
+        d_val = raw_device.strip()
+        if len(d_val) > 128:
+            raise ValueError("device exceeds maximum length (128)")
+        if d_val:
+            device = d_val
+
     return {
         "task": task,
         "display": display,
@@ -266,6 +277,7 @@ def validate_run_payload(body: dict) -> dict:
         "wait_s": wait_s,
         "action_delay_ms": action_delay_ms,
         "typing_ms": typing_ms,
+        "device": device,
     }
 
 
@@ -349,11 +361,12 @@ class _DualStackHTTPServer(ThreadingHTTPServer):
 class ControlServer:
     """Thread-safe local/remote HTTP control bridge for a running FlashCUA panel."""
 
-    def __init__(self, *, on_status, on_run, on_stop, on_job=None, discovery_path: Path | None = None):
+    def __init__(self, *, on_status, on_run, on_stop, on_job=None, on_devices=None, discovery_path: Path | None = None):
         self._on_status = on_status
         self._on_run = on_run
         self._on_stop = on_stop
         self._on_job = on_job
+        self._on_devices = on_devices
         self._discovery_path = discovery_path or control_discovery_path()
         self._lock = threading.Lock()
         self._httpd: _DualStackHTTPServer | None = None
@@ -531,6 +544,13 @@ class ControlServer:
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": str(exc)})
                     return
+                if path == "/v1/devices" and server_ref._on_devices is not None:
+                    try:
+                        info = server_ref._on_devices()
+                        self._send_json(200, {"ok": True, **info})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
                 if path.startswith("/v1/jobs/") and server_ref._on_job is not None:
                     job_id = path[len("/v1/jobs/"):].strip("/")
                     wait_s = 0.0
@@ -561,11 +581,22 @@ class ControlServer:
                         self._send_json(400, {"ok": False, "error": "job_id must be a string"})
                         return
                     job_id = raw_jid.strip() if isinstance(raw_jid, str) and raw_jid.strip() else None
+                    raw_dev = body.get("device")
+                    if raw_dev is not None and not isinstance(raw_dev, str):
+                        self._send_json(400, {"ok": False, "error": "device must be a string"})
+                        return
+                    device = raw_dev.strip() if isinstance(raw_dev, str) and raw_dev.strip() else None
+                    if device and len(device) > 128:
+                        self._send_json(400, {"ok": False, "error": "device exceeds maximum length (128)"})
+                        return
                     try:
                         try:
-                            res = server_ref._on_stop(job_id=job_id)
+                            res = server_ref._on_stop(job_id=job_id, device=device)
                         except TypeError:
-                            res = server_ref._on_stop()
+                            try:
+                                res = server_ref._on_stop(job_id=job_id)
+                            except TypeError:
+                                res = server_ref._on_stop()
                         self._send_json(200, {"ok": True, **(res or {})})
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": str(exc)})
