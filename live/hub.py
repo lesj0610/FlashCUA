@@ -1038,7 +1038,7 @@ class HubServer:
         others_to_release: list[_ConnectedDevice] = []
         stale_unreleased: list[tuple[str, int | None]] = []
         initial_epoch: int | None = None
-        stale_rel_ops: list[tuple[str, str, Any]] = []
+        stale_rel_ops: list[tuple[str, int | None, str, Any]] = []
         with self._lock:
             target, err = self._resolve_device_locked(selector)
             if err is not None:
