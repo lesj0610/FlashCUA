@@ -1071,3 +1071,66 @@ def test_hub_r3_regressions_reserved_expiry_unreleased_retry_and_server_release(
         c2.close()
     finally:
         srv_c.stop()
+
+    # Part D: Two-phase epoch-bound begin/wait release:
+    # - initial_epoch=0 followed by replacement_epoch=1 must NOT close the replacement session.
+    # - per-session closed_ok=False must remain 409 on retry.
+    rec_state = {"epoch": 0, "closed_epochs": [], "records": {}}
+
+    def _begin_rel(expected_epoch: int):
+        cur = rec_state["epoch"]
+        if expected_epoch == 0:
+            return ("ok", None) if cur == 0 else ("mismatch", None)
+        rec = rec_state["records"].get(expected_epoch)
+        if rec is None:
+            return ("ok", None) if cur == 0 else ("mismatch", None)
+        if rec["closed_ev"].is_set():
+            return ("ok" if rec["closed_ok"] else "failed", None)
+        if cur != expected_epoch:
+            return ("mismatch", None)
+        rec_state["closed_epochs"].append(expected_epoch)
+        return ("wait", rec)
+
+    def _wait_rel(rec):
+        if not rec["closed_ev"].wait(timeout=1.0):
+            return False
+        return bool(rec["closed_ok"])
+
+    srv_d = hub.HubServer(
+        agent_bind="127.0.0.1",
+        agent_port=0,
+        live_key=key,
+        api_port=0,
+        api_token="tok",
+        discovery_path=tmp_path / "control_d.json",
+        get_relay_epoch=lambda: rec_state["epoch"],
+        begin_release_relay=_begin_rel,
+        wait_release_relay=_wait_rel,
+    )
+    srv_d.start()
+    try:
+        c1 = _connect_raw(srv_d.agent_port, "d1", "PC1", has_session=True)
+        c2 = _connect_raw(srv_d.agent_port, "d2", "PC2", has_session=False)
+        assert _wait_until(lambda: len(srv_d.devices_snapshot()) == 2, timeout=3.0)
+
+        # 1. initial_epoch=0, then replacement_epoch=1 opens before PC1 drops -> MUST NOT close epoch 1 (returns 409).
+        box_d1 = {}
+        td1 = threading.Thread(target=lambda: box_d1.setdefault("r", srv_d._api_run({"task": "d1", "device": "PC2", "timeout": 15})), daemon=True)
+        td1.start()
+        rel_d1 = c1.recv(timeout=2.0)
+        assert rel_d1["type"] == "release_session"
+        rec_state["epoch"] = 1
+        rec_state["records"][1] = {"closed_ev": threading.Event(), "closed_ok": False}
+        c1.close()
+        td1.join(timeout=3.0)
+        assert box_d1["r"][0] == 409
+        assert rec_state["closed_epochs"] == []
+
+        # 2. Failed link.close() (closed_ok=False) on epoch 1 -> retry MUST still return 409!
+        rec_state["records"][1]["closed_ok"] = False
+        rec_state["records"][1]["closed_ev"].set()
+        code_d2, _ = srv_d._api_run({"task": "d2", "device": "PC2", "timeout": 15})
+        assert code_d2 == 409
+        c2.close()
+    finally:
+        srv_d.stop()

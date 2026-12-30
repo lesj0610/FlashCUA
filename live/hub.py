@@ -381,7 +381,9 @@ class HubServer:
         handshake_timeout: float = HANDSHAKE_TIMEOUT_S,
         run_ack_timeout: float = RUN_ACK_TIMEOUT_S,
         on_release_relay: Callable[..., bool] | None = None,
-        get_relay_epoch: Callable[[], int | None] | None = None,
+        get_relay_epoch: Callable[[], int] | None = None,
+        begin_release_relay: Callable[[int], tuple[str, Any]] | None = None,
+        wait_release_relay: Callable[[Any], bool] | None = None,
     ):
         if not live_key or not str(live_key).strip():
             raise ValueError("HubServer requires a non-empty live_key")
@@ -398,6 +400,8 @@ class HubServer:
         self._run_ack_timeout = max(0.5, float(run_ack_timeout))
         self._on_release_relay = on_release_relay
         self._get_relay_epoch = get_relay_epoch
+        self._begin_release_relay = begin_release_relay
+        self._wait_release_relay = wait_release_relay
 
         self._lock = threading.Lock()
         self._devices: dict[str, _ConnectedDevice] = {}
@@ -982,21 +986,39 @@ class HubServer:
         with self._lock:
             self._rollback_reservation_locked(target, job_id, remove_job=remove_job)
 
-    def _call_release_relay(self, expected_epoch: int | None) -> bool:
-        fn = self._on_release_relay
-        if fn is None:
-            return False
-        try:
-            if expected_epoch is not None and self._get_relay_epoch is not None:
-                return bool(fn(expected_epoch))
-            return bool(fn())
-        except TypeError:
+    def _begin_relay_release_locked(self, expected_epoch: int | None) -> tuple[str, Any]:
+        """Register relay session close atomically under self._lock (non-blocking)."""
+        if self._begin_release_relay is not None and expected_epoch is not None:
             try:
-                return bool(fn())
+                return self._begin_release_relay(expected_epoch)
+            except Exception:
+                return ("failed", None)
+        if self._on_release_relay is not None:
+            return ("legacy", expected_epoch)
+        return ("none", None)
+
+    def _finish_relay_release(self, status: str, handle: Any) -> bool:
+        if status == "ok":
+            return True
+        if status == "wait" and self._wait_release_relay is not None:
+            try:
+                return bool(self._wait_release_relay(handle))
             except Exception:
                 return False
-        except Exception:
-            return False
+        if status == "legacy" and self._on_release_relay is not None:
+            fn = self._on_release_relay
+            try:
+                if handle is not None and self._get_relay_epoch is not None:
+                    return bool(fn(handle))
+                return bool(fn())
+            except TypeError:
+                try:
+                    return bool(fn())
+                except Exception:
+                    return False
+            except Exception:
+                return False
+        return False
 
     def _api_run(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         try:
@@ -1012,7 +1034,8 @@ class HubServer:
 
         others_to_release: list[_ConnectedDevice] = []
         stale_unreleased: list[str] = []
-        target_has_session = False
+        initial_epoch: int | None = None
+        stale_rel_op: tuple[str, Any] = ("none", None)
         with self._lock:
             target, err = self._resolve_device_locked(selector)
             if err is not None:
@@ -1050,6 +1073,11 @@ class HubServer:
                     self._unreleased_relay_devices.discard(did)
                 stale_unreleased = []
 
+            # Capture relay session epoch atomically under self._lock (0 = no active session).
+            if self._get_relay_epoch is not None:
+                ep = self._get_relay_epoch()
+                initial_epoch = 0 if ep is None else int(ep)
+
             # Atomically reserve target BEFORE releasing other idle sessions so no concurrent
             # /v1/run can race into the relay slot during session switch.
             job: dict[str, Any] = {
@@ -1080,21 +1108,18 @@ class HubServer:
                         del self._jobs[old_id]
                         if len(self._jobs) <= MAX_JOBS:
                             break
-
-        initial_epoch = self._get_relay_epoch() if self._get_relay_epoch is not None else None
+            if stale_unreleased:
+                stale_rel_op = self._begin_relay_release_locked(initial_epoch)
 
         if stale_unreleased:
-            with self._lock:
-                if job["cancelled"] or job["done"].is_set() or target.active_job_id != job_id:
-                    return 200, job["payload"]
-            server_cleared = self._call_release_relay(initial_epoch)
+            server_cleared = self._finish_relay_release(*stale_rel_op)
             if server_cleared:
                 with self._lock:
                     for did in stale_unreleased:
                         self._unreleased_relay_devices.discard(did)
             else:
                 with self._lock:
-                    if job["cancelled"] or job["done"].is_set():
+                    if job["cancelled"] or job["done"].is_set() or target.active_job_id != job_id:
                         return 200, job["payload"]
                     self._rollback_reservation_locked(target, job_id, remove_job=True)
                 return 409, {
@@ -1111,6 +1136,8 @@ class HubServer:
             released_ok = isinstance(rel_ack, dict) and rel_ack.get("ok") is True
             explicitly_refused = isinstance(rel_ack, dict) and rel_ack.get("ok") is False
 
+            # Check cancellation/ownership AND initiate epoch-bound server close atomically under self._lock.
+            rel_op: tuple[str, Any] = ("none", None)
             with self._lock:
                 if released_ok:
                     self._unreleased_relay_devices.discard(other.device_id)
@@ -1123,12 +1150,11 @@ class HubServer:
                     return 200, job["payload"]
                 other_still_connected = self._devices.get(other.device_id) is other
                 another_busy = any(d.busy for d in self._devices.values() if d is not target)
+                if not released_ok and not explicitly_refused and not other_still_connected and not another_busy:
+                    rel_op = self._begin_relay_release_locked(initial_epoch)
 
-            # Never force-close a relay session if this job was cancelled, if the other device
-            # explicitly refused (e.g. busy), or if the other device is still connected;
-            # server-side relay teardown is strictly for disconnected/unresponsive peers.
-            if not released_ok and not explicitly_refused and not other_still_connected and not another_busy:
-                released_ok = self._call_release_relay(initial_epoch)
+            if not released_ok and rel_op[0] != "none":
+                released_ok = self._finish_relay_release(*rel_op)
 
             if not released_ok:
                 with self._lock:

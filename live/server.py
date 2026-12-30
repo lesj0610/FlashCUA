@@ -97,23 +97,29 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
         sys.exit(f"cannot listen on port {os.environ.get('LIVE_PORT', '9000')}")
 
     relay_lock = threading.Lock()
-    active_relay = {"session": None, "epoch": 0, "closed_ev": None, "closed_ok": False}
+    active_relay = {"session": None, "epoch": 0, "record": None}
+    relay_records: dict[int, dict] = {}
     main_loop = asyncio.get_running_loop()
 
-    def _get_relay_epoch() -> int | None:
+    def _get_relay_epoch() -> int:
         with relay_lock:
-            return active_relay["epoch"] if active_relay["session"] is not None else None
+            return int(active_relay["epoch"]) if active_relay["session"] is not None else 0
 
-    def _close_active_relay(expected_epoch: int | None = None) -> bool:
+    def _begin_close_relay(expected_epoch: int) -> tuple[str, object]:
         with relay_lock:
-            sess = active_relay["session"]
-            ev = active_relay["closed_ev"]
+            cur_sess = active_relay["session"]
             cur_epoch = active_relay["epoch"]
-        if sess is None:
-            return True
-        if expected_epoch is not None and cur_epoch != expected_epoch:
-            # A newer replacement session is now active; never terminate it.
-            return False
+            if expected_epoch == 0:
+                # No session was active when snapshot was taken; never touch a newly opened session.
+                return ("ok", None) if cur_sess is None else ("mismatch", None)
+            rec = relay_records.get(expected_epoch)
+            if rec is None:
+                return ("ok", None) if cur_sess is None else ("mismatch", None)
+            if rec["closed_ev"].is_set():
+                return ("ok" if rec["closed_ok"] else "failed", None)
+            if cur_sess is not rec["session"] or cur_epoch != expected_epoch:
+                return ("mismatch", None)
+            sess = rec["session"]
 
         def _wake():
             sess.closed = True
@@ -122,11 +128,15 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
         try:
             main_loop.call_soon_threadsafe(_wake)
         except RuntimeError:
+            return ("failed", None)
+        return ("wait", rec)
+
+    def _wait_close_relay(rec) -> bool:
+        if not isinstance(rec, dict):
             return False
-        if ev is not None and not ev.wait(timeout=2.0):
+        if not rec["closed_ev"].wait(timeout=2.0):
             return False
-        with relay_lock:
-            return bool(active_relay["session"] is not sess and active_relay["closed_ok"])
+        return bool(rec["closed_ok"])
 
     hub_srv = None
     raw_hub_port = os.environ.get("LIVE_HUB_PORT", "").strip()
@@ -154,8 +164,9 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                     agent_port=hub_port,
                     live_key=live_key,
                     api_port=hub_api_port,
-                    on_release_relay=_close_active_relay,
                     get_relay_epoch=_get_relay_epoch,
+                    begin_release_relay=_begin_close_relay,
+                    wait_release_relay=_wait_close_relay,
                 )
                 hub_srv.start()
                 print(
@@ -259,12 +270,16 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                 print(f"session {k}: round trip {link.rtt():.1f} ms, options {o}", flush=True)
                 cls, frames = backend.bind(engine, o, frames)
                 s = cls(engine, link, frames, o)
-                sess_closed = threading.Event()
+                sess_rec = {"session": s, "epoch": k, "closed_ev": threading.Event(), "closed_ok": False}
                 with relay_lock:
                     active_relay["session"] = s
                     active_relay["epoch"] = k
-                    active_relay["closed_ev"] = sess_closed
-                    active_relay["closed_ok"] = False
+                    active_relay["record"] = sess_rec
+                    relay_records[k] = sess_rec
+                    if len(relay_records) > 32:
+                        for old_k in sorted(relay_records)[:-32]:
+                            if relay_records[old_k]["closed_ev"].is_set():
+                                del relay_records[old_k]
                 link_closed_ok = False
                 try:
                     try:
@@ -312,11 +327,11 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                     except Exception:
                         link_closed_ok = False
                     with relay_lock:
+                        sess_rec["closed_ok"] = link_closed_ok
                         if active_relay["session"] is s:
                             active_relay["session"] = None
-                            active_relay["closed_ev"] = None
-                            active_relay["closed_ok"] = link_closed_ok
-                    sess_closed.set()
+                            active_relay["record"] = None
+                    sess_rec["closed_ev"].set()
     finally:
         _stop_hub()
         if prev_sigterm is not None:
