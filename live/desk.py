@@ -237,7 +237,7 @@ class Actions:
         elif n == "keyup": self._keyup(a)
         elif n == "zoom":
             if self.on_zoom:
-                self.on_zoom(step, self.units)
+                self.on_zoom(("event", n, a, held), self.units)
         elif n in ("done", "fail"): self._let_go()
         # noop, pause, answer, and the drawings for a user (point, note, mark, arrow, clear): nothing for the hands
 

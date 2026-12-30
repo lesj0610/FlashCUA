@@ -630,12 +630,22 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
         import cli
         import ril
 
-        # 1. RIL parsing & validation for zoom!X1,Y1,X2,Y2
+        # 1. RIL parsing & validation for zoom!X1,Y1,X2,Y2 + Actions.perform dispatch
+        import desk as desk_mod
         steps = ril.Reader().feed("«zoom!820,860,999,999»")
         self.assertEqual(steps, [("event", "zoom", ["820", "860", "999", "999"], [])])
         self.assertIsNone(ril.problem(steps[0]))
         bad = ril.Reader().feed("«zoom!10,20»")[0]
         self.assertIsNotNone(ril.problem(bad))
+
+        zoom_calls = []
+
+        class FakeActions(desk_mod.Actions):
+            def __init__(self, d):
+                self.desk = d
+                self.units = (999.0, 999.0)
+                self.held_keys, self.held_mods, self.mouse_held = [], [], False
+                self.on_zoom = lambda s, u: zoom_calls.append((s, u))
 
         # 2. Native-pixel crop rendering on a 4K monitor with outer full-screen rulers
         class FakeDesk:
@@ -646,6 +656,8 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return Image.new("RGB", (x2 - x1, y2 - y1), (250, 210, 0))
 
         desk = FakeDesk()
+        FakeActions(desk).perform(steps[0])
+        self.assertEqual(zoom_calls, [(steps[0], (999.0, 999.0))])
         payload = cli.render_zoom_crop(desk, ["820", "860", "999", "999"], (999, 999))
         self.assertEqual(payload["x1"], 820)
         self.assertEqual(payload["y1"], 860)
