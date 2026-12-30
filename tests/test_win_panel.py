@@ -374,10 +374,15 @@ def test_panel_preserves_custom_cli_capture_size_and_preset_toggling(monkeypatch
     client = panel.Client(args, lambda *a, **kw: None, queue.SimpleQueue(), loading=False)
     assert client.cli_capture_size == "1024x768"
     assert client.last_capture_size == "1024x768"
-    # Empty capture_size from WPF default preserves CLI --size; switching 1920x1088 -> 1280x736 applies 1280x736.
-    for req_raw, expected in (("", "1024x768"), ("1920x1088", "1920x1088"), ("1280x736", "1280x736")):
-        if req_raw is not None and str(req_raw).strip():
-            client.last_capture_size = panel._valid_capture_size(req_raw) or client.last_capture_size
+    # Exercise real Client._resolve_capture_size(): '' resets to CLI --size, None keeps current, presets switch cleanly.
+    for req_raw, expected in (
+        ("", "1024x768"),
+        ("1920x1088", "1920x1088"),
+        (None, "1920x1088"),
+        ("1280x736", "1280x736"),
+        ("", "1024x768"),
+    ):
+        client.last_capture_size = client._resolve_capture_size(req_raw)
         assert client.last_capture_size == expected
 
 

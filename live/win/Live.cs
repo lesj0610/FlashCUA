@@ -800,7 +800,8 @@ namespace FlashCUA {
             var controlMenu = new MenuItem { Header = T("제어 및 안전", "Control & safety") };
             var captureSizeMenu = new MenuItem { Header = T("캡처 해상도", "Capture resolution") };
             foreach (var pair in new[] {
-                Tuple.Create(T("빠름 (1280×736, 기본)", "Fast (1280×736, default)"), "1280x736"),
+                Tuple.Create(T("기본값 (CLI / 1280×736)", "Default (CLI / 1280×736)"), ""),
+                Tuple.Create(T("빠름 (1280×736)", "Fast (1280×736)"), "1280x736"),
                 Tuple.Create(T("균형 (1536×864)", "Balanced (1536×864)"), "1536x864"),
                 Tuple.Create(T("고화질 (1920×1088)", "High detail (1920×1088)"), "1920x1088")
             }) {
@@ -1113,8 +1114,7 @@ namespace FlashCUA {
             foreach (var kv in speedItems) kv.Value.IsChecked = kv.Key == prefs.actionDelayMs;
             foreach (var kv in typingItems) kv.Value.IsChecked = kv.Key == prefs.typingMs;
             foreach (var kv in timeoutItems) kv.Value.IsChecked = kv.Key == prefs.timeoutSec;
-            string checkedCaptureSize = string.IsNullOrEmpty(prefs.captureSize) ? "1280x736" : prefs.captureSize;
-            foreach (var kv in captureSizeItems) kv.Value.IsChecked = kv.Key == checkedCaptureSize;
+            foreach (var kv in captureSizeItems) kv.Value.IsChecked = kv.Key == prefs.captureSize;
             foreach (var kv in hotkeyItems) kv.Value.IsChecked = kv.Key == prefs.hotkeyPreset;
             foreach (var kv in voiceEngineItems) kv.Value.IsChecked = kv.Key == prefs.voiceEngine;
             foreach (var kv in langItems) kv.Value.IsChecked = kv.Key == prefs.language;

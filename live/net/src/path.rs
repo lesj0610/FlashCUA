@@ -169,14 +169,17 @@ fn forced_way() -> Option<Option<std::ops::RangeInclusive<u32>>> {
 }
 
 /// How to open, per attempt.
-/// Default schedule: Attempt 0 is direct-first (no STUN, immediate probe on the TCP interface);
+/// Attempt 0 is always direct-first on both client and server (no STUN, immediate probe on the TCP interface).
 /// Attempts 1..WAYS fall back to IPv4 STUN + local backup with NAT traversal.
-/// LIVE_WAY preserves upstream's exact 0..4 index mapping: [None, 2..=8, None, 2..=4, 4..=12].
-fn ways() -> (Vec<Option<std::ops::RangeInclusive<u32>>>, bool) {
+/// LIVE_WAY preserves upstream's exact 0..4 index mapping ([None, 2..=8, None, 2..=4, 4..=12]) on Attempts 1..4
+/// without changing the wire handshake or causing Attempt 0 address-family mismatches.
+fn ways() -> Vec<Option<std::ops::RangeInclusive<u32>>> {
     if let Some(chosen) = forced_way() {
-        return (vec![chosen; WAYS], true);
+        let mut v = vec![chosen; WAYS];
+        v[0] = None;
+        return v;
     }
-    (vec![None, None, Some(2..=8), Some(2..=4), Some(4..=12)], false)
+    vec![None, None, Some(2..=8), Some(2..=4), Some(4..=12)]
 }
 
 /// Client: meet the server behind `relay` ("host:port") and open the path. -> (relay connection, socket, the server's address)
@@ -187,12 +190,11 @@ fn meet(relay: &str, what: &str) -> Result<(BufReader<TcpStream>, UdpSocket, Soc
     t.set_read_timeout(Some(Duration::from_secs(15))).ok();
     let mut w = t.try_clone().map_err(|e| e.to_string())?;
     let mut r = BufReader::new(t);
-    let (schedule, forced_nat) = ways();
-    writeln!(w, "{what}:{}{}", key(), if forced_nat { " nat" } else { "" }).map_err(|e| e.to_string())?;
+    writeln!(w, "{what}:{}", key()).map_err(|e| e.to_string())?;
     let scope_id = local_v6_scope_id(&w);
     let mut seen = vec![];
-    for (attempt, way) in schedule.into_iter().enumerate() {
-        let direct_only = attempt == 0 && !forced_nat;
+    for (attempt, way) in ways().into_iter().enumerate() {
+        let direct_only = attempt == 0;
         let u = udp_for_attempt(&w, direct_only)?;
         let mine = candidates(&w, &u, direct_only);
         let theirs = addrs(&line(&mut r)?);
@@ -289,19 +291,15 @@ impl Listener {
         let mut w = t.try_clone().map_err(|e| e.to_string())?;
         let mut r = BufReader::new(t);
         let raw = line(&mut r)?;
-        // Accept optional " nat" (client forced LIVE_WAY) or legacy " near" suffix without IP-range heuristics.
-        let (what, client_nat) = match raw.strip_suffix(" nat") {
-            Some(w) => (w, true),
-            None => (raw.strip_suffix(" near").unwrap_or(&raw), false),
-        };
+        // Accept optional legacy " near" suffix from older clients without IP-range heuristics.
+        let what = raw.strip_suffix(" near").unwrap_or(&raw);
         let (what, k) = what.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((what.to_string(), String::new()));
         if k != key() { return Err("wrong key".into()) }
         if what != "probe" && what != "session" { return Err("not one of ours".into()) }
         let scope_id = local_v6_scope_id(&w);
         let mut open = None;
-        let force_nat = client_nat || forced_way().is_some();
         for attempt in 0..WAYS {
-            let direct_only = attempt == 0 && !force_nat;
+            let direct_only = attempt == 0;
             let u = udp_for_attempt(&w, direct_only)?;
             let mine = candidates(&w, &u, direct_only);
             writeln!(w, "at {}", join(&mine)).map_err(|e| e.to_string())?;

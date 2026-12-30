@@ -478,24 +478,21 @@ class Desk(Screen):
         return Image.frombuffer("RGB", s.size, s.raw, "raw", "BGRX", 0, 1)
 
     def grab_crop(self, x1, y1, x2, y2):
-        """Thread-safe native-pixel sub-rectangle grab (excludes Live panel if overlapping)."""
+        """Thread-safe native-pixel sub-rectangle grab (excludes all Live UI windows via WindowFilter)."""
         self.check()
         vx, vy = self.left + int(x1), self.top + int(y1)
         width, height = max(1, int(x2 - x1)), max(1, int(y2 - y1))
         if self.panel:
-            win_rect = api("GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
-            pr = W.RECT()
-            if win_rect(self.panel, C.byref(pr)):
-                overlaps = pr.right > vx and pr.left < vx + width and pr.bottom > vy and pr.top < vy + height
-                if overlaps:
-                    with contextlib.ExitStack() as cleanup:
-                        wf = WindowFilter(self.panel, (vx, vy, width, height))
-                        cleanup.callback(wf.close)
-                        sc = ScaledCapture((width, height))
-                        cleanup.callback(sc.close)
-                        img = sc.grab((vx, vy, width, height), wf)
-                        self.check()
-                        return img
+            # Always route panel sessions through WindowFilter so every UI-thread window
+            # (bar, click ring, marks, popups) is excluded whenever it overlaps the crop.
+            with contextlib.ExitStack() as cleanup:
+                wf = WindowFilter(self.panel, (vx, vy, width, height))
+                cleanup.callback(wf.close)
+                sc = ScaledCapture((width, height))
+                cleanup.callback(sc.close)
+                img = sc.grab((vx, vy, width, height), wf)
+                self.check()
+                return img
         import mss
         with mss.MSS() as sct:
             s = sct.grab(dict(left=vx, top=vy, width=width, height=height))

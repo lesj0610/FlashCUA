@@ -48,8 +48,14 @@ class Desk(Screen):
         return Image.frombuffer("RGB", s.size, s.bgra, "raw", "BGRX", 0, 1)
 
     def pointer(self):
-        """Where the pointer is, in pixels of the screen."""
-        p = self.root.query_pointer(); return p.root_x, p.root_y
+        """Where the pointer is, in pixels of the screen (thread-local Xlib connection)."""
+        from Xlib import display as xd
+        dpy = getattr(self.local, "x", None)
+        if dpy is None:
+            dpy = self.local.x = xd.Display(self.name)
+            self.local.root = dpy.screen().root
+        p = self.local.root.query_pointer()
+        return p.root_x, p.root_y
 
 
 class Cancelled(Exception):

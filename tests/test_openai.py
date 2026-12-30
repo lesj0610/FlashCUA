@@ -817,6 +817,119 @@ class OpenAIBackendIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await s.turn(make_frame(3, 640, 360, color=(70, 80, 90)))
                 self.assertIsNone(s.ctx.turns[1].zoom)
 
+    async def test_run_waits_for_pending_zoom_even_when_new_say_arrives(self):
+        import cli
+        from PIL import Image
+
+        class FakeDesk:
+            W, H = 1920, 1080
+            def grab_crop(self, x1, y1, x2, y2):
+                return Image.new("RGB", (x2 - x1, y2 - y1), (20, 80, 140))
+
+        payload = cli.render_zoom_crop(FakeDesk(), ["800", "900", "999", "999"], (999, 999))
+        replies = [
+            [sse_chunk(content="«zoom!800,900,999,999»", finish_reason="stop"), b"data: [DONE]\n\n"],
+            [sse_chunk(content='«done!"ok"»', finish_reason="stop"), b"data: [DONE]\n\n"],
+        ]
+        self.server.script = lambda idx, body: replies[idx]
+
+        async with openai_backend.Engine(self.base, "Mistral-5-Nano", "test-secret") as eng:
+            await eng.check()
+            cls, frames = openai_backend.bind(eng, {})
+            link = Link()
+            with patch.object(session.Session, "_receive", lambda s: None):
+                s = cls(eng, link, frames, {"dump": False, "zoom": True, "settle_ms": 0})
+                s.latest = make_frame(1, 640, 360)
+                s._say(0, 0, "Inspect tray")
+                runner = asyncio.create_task(s.run())
+                try:
+                    # Wait for Turn 1 (zoom!) to complete.
+                    for _ in range(100):
+                        if len(s.log) >= 1:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(len(s.log), 1)
+                    self.assertEqual(s._zoom_expect_act, 1)
+
+                    # New user utterance arrives BEFORE the zoom crop; _select_turn must wait for zoom.
+                    s._say(0, 0, "also check right side")
+                    await asyncio.sleep(0.04)
+                    self.assertEqual(len(s.log), 1, "run() must not fire a turn before pending zoom arrives")
+
+                    # Now zoom crop + post-action frame arrive; Turn 2 receives BOTH the crop and the new say.
+                    s._control(0, {"zoom": {**payload, "act": 1}})
+                    f2 = make_frame(2, 640, 360, color=(90, 90, 90))
+                    f2.acted = 1
+                    s.latest = f2
+                    s.wake.set()
+                    for _ in range(100):
+                        if len(s.log) >= 2:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(len(s.log), 2)
+                finally:
+                    s.closed = True
+                    s.wake.set()
+                    await runner
+
+        req2_user = [m for m in self.server.requests[1]["messages"] if m["role"] == "user"][-1]
+        img_parts = [p for p in req2_user["content"] if p.get("type") == "image_url"]
+        txt_parts = "\n".join(p["text"] for p in req2_user["content"] if p.get("type") == "text")
+        self.assertEqual(len(img_parts), 2)
+        self.assertIn("also check right side", txt_parts)
+
+    def test_linux_desk_pointer_uses_thread_local_xlib_display(self):
+        import sys
+        import threading
+        import types
+        import desk as desk_mod
+
+        created_displays = []
+
+        class FakeRoot:
+            def __init__(self, owner_tid):
+                self.owner_tid = owner_tid
+            def query_pointer(self):
+                assert threading.get_ident() == self.owner_tid, "Xlib Display shared across threads!"
+                return types.SimpleNamespace(root_x=123, root_y=456)
+
+        class FakeDisplay:
+            def __init__(self, name):
+                self.tid = threading.get_ident()
+                created_displays.append(self.tid)
+                self._root = FakeRoot(self.tid)
+            def screen(self):
+                return types.SimpleNamespace(root=self._root)
+
+        fake_xlib = types.ModuleType("Xlib")
+        fake_disp_mod = types.ModuleType("Xlib.display")
+        fake_disp_mod.Display = FakeDisplay
+        fake_xlib.display = fake_disp_mod
+
+        d = object.__new__(desk_mod.Desk)
+        d.name = ":99"
+        d.local = threading.local()
+
+        errors = []
+        barrier = threading.Barrier(2)
+
+        def call_many():
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(50):
+                    assert d.pointer() == (123, 456)
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch.dict(sys.modules, {"Xlib": fake_xlib, "Xlib.display": fake_disp_mod}):
+            t1 = threading.Thread(target=call_many)
+            t2 = threading.Thread(target=call_many)
+            t1.start(); t2.start()
+            t1.join(timeout=5); t2.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(created_displays)), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

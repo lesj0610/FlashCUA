@@ -667,6 +667,15 @@ class Client:
         if not self.loading:
             self.submit()
 
+    def _resolve_capture_size(self, req_raw):
+        """Resolve capture size: None keeps current, '' resets to CLI --size, valid WxH overrides."""
+        if req_raw is None:
+            return self.last_capture_size
+        clean = str(req_raw).strip()
+        if not clean:
+            return self.cli_capture_size
+        return _valid_capture_size(clean) or self.last_capture_size
+
     def submit(self):
         if not self.queued or self.cancelled.is_set():
             return
@@ -683,12 +692,7 @@ class Client:
         action_delay_ms = max(0, min(2000, int(data.get("action_delay_ms", 0) or 0)))
         typing_ms = max(0.5, min(200.0, float(data.get("typing_ms", args.typing_ms) or args.typing_ms)))
         timeout = max(15.0, min(3600.0, float(data.get("timeout", args.timeout) or args.timeout)))
-        req_raw = data.get("capture_size")
-        # Empty/omitted capture_size preserves the CLI --size; an explicit WPF preset overrides it.
-        if req_raw is not None and str(req_raw).strip():
-            capture_size = _valid_capture_size(req_raw) or self.last_capture_size
-        else:
-            capture_size = self.last_capture_size
+        capture_size = self._resolve_capture_size(data.get("capture_size"))
         self.last_capture_size = capture_size
         args.typing_ms, args.timeout = typing_ms, timeout
 

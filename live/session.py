@@ -375,13 +375,22 @@ class Session:
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
         self.wake.set()
 
+    def _waiting_for_zoom(self):
+        return (
+            self.supports_zoom
+            and self._zoom_expect_act is not None
+            and self._pending_zoom is None
+            and self._zoom_expect_act not in self.errors
+            and now() - self.need_at <= 1500
+        )
+
     # ---- the loop
     def fresh(self, f):
         """Is there a frame to act on: one not used yet, and taken after the last action was carried out?"""
-        return f is not None and f.n > self.used and (not self.after or f.acted >= self.need or now() - self.need_at > 1500)
+        return f is not None and f.n > self.used and not self._waiting_for_zoom() and (not self.after or f.acted >= self.need or now() - self.need_at > 1500)
 
     def _select_turn(self, f, t, fresh):
-        if f is None or (self.resting and not self.said) or (not fresh and not self.said) or (t < self.hold and not self.said):
+        if f is None or self._waiting_for_zoom() or (self.resting and not self.said) or (not fresh and not self.said) or (t < self.hold and not self.said):
             return False, None
         return True, f if fresh else None
 
@@ -392,7 +401,12 @@ class Session:
             ready, frame = self._select_turn(f, t, fresh)
             if not ready:
                 self.wake.clear()
-                try: await asyncio.wait_for(self.wake.wait(), max(.001, (self.hold - t) / 1e3) if t < self.hold and fresh and not self.resting else .5)
+                wait_s = .5
+                if self._waiting_for_zoom():
+                    wait_s = min(wait_s, max(.005, (self.need_at + 1500 - t) / 1e3))
+                elif t < self.hold and fresh and not self.resting:
+                    wait_s = max(.001, (self.hold - t) / 1e3)
+                try: await asyncio.wait_for(self.wake.wait(), wait_s)
                 except asyncio.TimeoutError: pass
                 continue
             self.busy = True

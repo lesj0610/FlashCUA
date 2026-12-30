@@ -846,14 +846,6 @@ class Session(session.Session):
     def fresh(self, f):
         if not super().fresh(f):
             return False
-        if (
-            self.supports_zoom
-            and self._zoom_expect_act is not None
-            and self._pending_zoom is None
-            and self._zoom_expect_act not in self.errors
-            and now() - self.need_at <= 1500
-        ):
-            return False
         done = self.done_at.get(self.need)
         return not self.after or done is None or f.t >= done + self.settle - 1
 
