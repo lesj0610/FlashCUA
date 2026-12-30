@@ -344,6 +344,7 @@ class _ConnectedDevice:
         self.last_rx = now
         self.active_job_id: str | None = None
         self.pending_reqs: dict[str, dict[str, Any]] = {}
+        self.cmd_lock = threading.Lock()
 
     def summary(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -748,12 +749,39 @@ class HubServer:
             return
         if mtype in ("run_ack", "release_ack", "stop_ack"):
             req_id = msg.get("req_id")
+            holder = None
             if isinstance(req_id, str):
                 with self._lock:
                     holder = dev.pending_reqs.pop(req_id, None)
-                if holder is not None:
-                    holder["response"] = msg
-                    holder["event"].set()
+            if holder is not None:
+                holder["response"] = msg
+                holder["event"].set()
+            elif mtype == "run_ack":
+                # Late non-200 run_ack arriving after server ack timeout must still release
+                # the reserved job/busy state so the hub never stays stuck in 409.
+                job_id = msg.get("job_id")
+                try:
+                    code = int(msg.get("code", 500))
+                except (TypeError, ValueError):
+                    code = 500
+                if isinstance(job_id, str) and code != 200:
+                    with self._lock:
+                        job = self._jobs.get(job_id)
+                        if job is not None and job.get("device_ref") is dev and not job["done"].is_set():
+                            if dev.active_job_id == job_id:
+                                dev.active_job_id = None
+                                dev.busy = False
+                            pay = (
+                                dict(msg["payload"])
+                                if isinstance(msg.get("payload"), dict)
+                                else {"ok": False, "status": "error", "error": f"Device rejected task (HTTP {code})"}
+                            )
+                            pay.setdefault("ok", False)
+                            pay.setdefault("job_id", job_id)
+                            pay.setdefault("device", dev.name)
+                            pay.setdefault("device_id", dev.device_id)
+                            job["payload"] = pay
+                            job["done"].set()
             return
         if mtype == "job_done":
             job_id = msg.get("job_id")
@@ -778,8 +806,35 @@ class HubServer:
     def _heartbeat_loop(self) -> None:
         while not self._stop_ev.wait(self._heartbeat_interval):
             now = time.monotonic()
+            expired_stops: list[tuple[_ConnectedDevice, str]] = []
             with self._lock:
                 devs = list(self._devices.values())
+                for dev in devs:
+                    jid = dev.active_job_id
+                    if jid and jid in self._jobs:
+                        job = self._jobs[jid]
+                        if not job["done"].is_set() and now > job["deadline"] + 15.0:
+                            elapsed = round(max(0.0, now - job["started"]), 2)
+                            job["payload"] = {
+                                "ok": False,
+                                "job_id": jid,
+                                "status": "timeout",
+                                "text": "Task timed out (hub deadline cleanup)",
+                                "error": "Task timed out (hub deadline cleanup)",
+                                "device": dev.name,
+                                "device_id": dev.device_id,
+                                "elapsed_s": elapsed,
+                            }
+                            job["done"].set()
+                            dev.active_job_id = None
+                            dev.busy = False
+                            expired_stops.append((dev, jid))
+            for dev, jid in expired_stops:
+                try:
+                    with dev.cmd_lock:
+                        dev.channel.send({"type": "stop", "job_id": jid})
+                except (OSError, ProtocolError, ValueError):
+                    dev.channel.close()
             for dev in devs:
                 if now - dev.last_rx > self._heartbeat_timeout:
                     dev.channel.close()
@@ -895,15 +950,18 @@ class HubServer:
         devs = self.devices_snapshot()
         return {"mode": "hub", "device_count": len(devs), "devices": devs}
 
+    def _rollback_reservation_locked(self, target: _ConnectedDevice, job_id: str, *, remove_job: bool) -> None:
+        if target.active_job_id == job_id:
+            target.active_job_id = None
+            target.busy = False
+        if remove_job:
+            job = self._jobs.get(job_id)
+            if job is not None and not job["done"].is_set():
+                del self._jobs[job_id]
+
     def _rollback_reservation(self, target: _ConnectedDevice, job_id: str, *, remove_job: bool) -> None:
         with self._lock:
-            if target.active_job_id == job_id:
-                target.active_job_id = None
-                target.busy = False
-            if remove_job:
-                job = self._jobs.get(job_id)
-                if job is not None and not job["done"].is_set():
-                    del self._jobs[job_id]
+            self._rollback_reservation_locked(target, job_id, remove_job=remove_job)
 
     def _api_run(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         try:
@@ -952,6 +1010,8 @@ class HubServer:
                 "device_id": target.device_id,
                 "device_name": target.name,
                 "device_ref": target,
+                "cancelled": False,
+                "dispatched": False,
                 "done": threading.Event(),
                 "started": started,
                 "deadline": started + timeout,
@@ -975,16 +1035,20 @@ class HubServer:
                             break
 
         for other in others_to_release:
-            rel_ack = self._send_and_wait(other, {"type": "release_session"}, timeout=RELEASE_ACK_TIMEOUT_S)
-            still_connected = False
             with self._lock:
-                still_connected = self._devices.get(other.device_id) is other
-            if still_connected and (not isinstance(rel_ack, dict) or rel_ack.get("ok") is not True):
-                self._rollback_reservation(target, job_id, remove_job=True)
+                if job["cancelled"]:
+                    return 200, job["payload"]
+            rel_ack = self._send_and_wait(other, {"type": "release_session"}, timeout=RELEASE_ACK_TIMEOUT_S)
+            # Unconditionally require confirmed ok=True before launching another PC's relay session.
+            if not isinstance(rel_ack, dict) or rel_ack.get("ok") is not True:
+                with self._lock:
+                    if job["cancelled"]:
+                        return 200, job["payload"]
+                    self._rollback_reservation_locked(target, job_id, remove_job=True)
                 return 409, {
                     "ok": False,
                     "status": "busy",
-                    "error": f"Previous device '{other.name}' did not release its relay session cleanly",
+                    "error": f"Previous device '{other.name}' did not confirm relay session release",
                     "device": other.name,
                     "device_id": other.device_id,
                 }
@@ -992,29 +1056,56 @@ class HubServer:
                 if self._devices.get(other.device_id) is other:
                     other.has_session = False
 
-        with self._lock:
-            if self._devices.get(target.device_id) is not target:
-                self._rollback_reservation(target, job_id, remove_job=True)
-                return 503, {"ok": False, "status": "error", "error": f"Device '{target.name}' disconnected"}
-
+        # Serialize cancellation check + dispatch with /v1/stop so 'stop' can never overtake 'run'.
         fwd_payload = {k: v for k, v in clean.items() if k not in ("device", "wait_s")}
-        ack = self._send_and_wait(
-            target,
-            {
-                "type": "run",
-                "job_id": job_id,
-                "accept_timeout_s": CLIENT_ACCEPT_TIMEOUT_S,
-                "payload": fwd_payload,
-            },
-            timeout=self._run_ack_timeout,
-        )
+        req_id = f"req-{secrets.token_hex(8)}"
+        ack_holder: dict[str, Any] = {"event": threading.Event(), "response": None}
+        with target.cmd_lock:
+            with self._lock:
+                if job["cancelled"]:
+                    return 200, job["payload"]
+                if self._devices.get(target.device_id) is not target:
+                    self._rollback_reservation_locked(target, job_id, remove_job=True)
+                    return 503, {"ok": False, "status": "error", "error": f"Device '{target.name}' disconnected"}
+                job["dispatched"] = True
+                target.pending_reqs[req_id] = ack_holder
+            try:
+                target.channel.send({
+                    "type": "run",
+                    "req_id": req_id,
+                    "job_id": job_id,
+                    "accept_timeout_s": CLIENT_ACCEPT_TIMEOUT_S,
+                    "payload": fwd_payload,
+                })
+            except (OSError, ProtocolError, ValueError):
+                with self._lock:
+                    target.pending_reqs.pop(req_id, None)
+                    self._rollback_reservation_locked(target, job_id, remove_job=True)
+                target.channel.close()
+                return 503, {
+                    "ok": False,
+                    "job_id": job_id,
+                    "status": "error",
+                    "error": f"Device '{target.name}' disconnected while sending task",
+                    "device": target.name,
+                    "device_id": target.device_id,
+                }
+
+        if not ack_holder["event"].wait(timeout=self._run_ack_timeout):
+            with self._lock:
+                target.pending_reqs.pop(req_id, None)
+            ack = None
+        else:
+            ack = ack_holder["response"]
+
         if ack is None:
             # If job_done already arrived before run_ack, preserve and return the completed result.
             if job["done"].is_set():
                 return 200, job["payload"]
             # Otherwise send stop(job_id) and keep job_id queryable/stoppable instead of deleting it.
             try:
-                target.channel.send({"type": "stop", "job_id": job_id})
+                with target.cmd_lock:
+                    target.channel.send({"type": "stop", "job_id": job_id})
             except (OSError, ProtocolError, ValueError):
                 target.channel.close()
             return 503, {
@@ -1108,13 +1199,34 @@ class HubServer:
             "elapsed_s": elapsed,
         }
 
+    def _cancel_reserved_job_locked(self, dev: _ConnectedDevice, job: dict[str, Any]) -> None:
+        job["cancelled"] = True
+        elapsed = round(max(0.0, time.monotonic() - job["started"]), 2)
+        if not job["done"].is_set():
+            job["payload"] = {
+                "ok": False,
+                "job_id": job["job_id"],
+                "status": "interrupted",
+                "text": "Stopped before dispatch",
+                "device": dev.name,
+                "device_id": dev.device_id,
+                "elapsed_s": elapsed,
+            }
+            job["done"].set()
+        if dev.active_job_id == job["job_id"]:
+            dev.active_job_id = None
+            dev.busy = False
+
     def _api_stop(self, job_id: str | None = None, device: str | None = None) -> tuple[int, dict[str, Any]]:
-        targets: list[_ConnectedDevice] = []
+        targets: list[tuple[_ConnectedDevice, str | None]] = []
+        cancelled_local: list[str] = []
         with self._lock:
             if job_id:
                 job = self._jobs.get(job_id)
                 if job is None:
                     return 404, {"ok": False, "error": f"Unknown job_id: {job_id}"}
+                if job["done"].is_set():
+                    return 200, {"ok": True, "status": "already_finished", "job_id": job_id, "devices": []}
                 d = self._devices.get(job["device_id"])
                 if d is None or d is not job.get("device_ref"):
                     return 503, {
@@ -1122,13 +1234,25 @@ class HubServer:
                         "error": f"Device '{job['device_name']}' for job {job_id} is not connected",
                         "job_id": job_id,
                     }
-                targets.append(d)
+                if not job.get("dispatched"):
+                    self._cancel_reserved_job_locked(d, job)
+                    return 200, {"ok": True, "status": "stopped", "devices": [d.name], "job_id": job_id}
+                targets.append((d, job_id))
             elif device:
                 d, err = self._resolve_device_locked(device)
                 if err is not None:
                     return err
                 assert d is not None
-                targets.append(d)
+                if d.active_job_id and d.active_job_id in self._jobs:
+                    active_job = self._jobs[d.active_job_id]
+                    if not active_job.get("dispatched"):
+                        self._cancel_reserved_job_locked(d, active_job)
+                        return 200, {"ok": True, "status": "stopped", "devices": [d.name], "job_id": active_job["job_id"]}
+                    targets.append((d, active_job["job_id"]))
+                elif not d.busy:
+                    return 200, {"ok": True, "status": "idle", "devices": []}
+                else:
+                    targets.append((d, None))
             else:
                 if not self._devices:
                     return 503, {
@@ -1139,13 +1263,23 @@ class HubServer:
                 busy_devs = [d for d in self._devices.values() if d.busy]
                 if not busy_devs:
                     return 200, {"ok": True, "status": "idle", "devices": []}
-                targets = busy_devs
+                for d in busy_devs:
+                    if d.active_job_id and d.active_job_id in self._jobs:
+                        active_job = self._jobs[d.active_job_id]
+                        if not active_job.get("dispatched"):
+                            self._cancel_reserved_job_locked(d, active_job)
+                            cancelled_local.append(d.name)
+                            continue
+                        targets.append((d, active_job["job_id"]))
+                    else:
+                        targets.append((d, None))
 
-        stopped: list[str] = []
+        stopped: list[str] = list(cancelled_local)
         failed: list[str] = []
-        for d in targets:
+        for d, target_jid in targets:
             try:
-                d.channel.send({"type": "stop", **({"job_id": job_id} if job_id else {})})
+                with d.cmd_lock:
+                    d.channel.send({"type": "stop", **({"job_id": target_jid} if target_jid else {})})
                 stopped.append(d.name)
             except (OSError, ProtocolError, ValueError):
                 d.channel.close()
@@ -1159,7 +1293,7 @@ class HubServer:
             }
         return 200, {
             "ok": True,
-            "status": "stopping",
+            "status": "stopping" if targets else "stopped",
             "devices": stopped,
             **({"failed": failed} if failed else {}),
             **({"job_id": job_id} if job_id else {}),
@@ -1436,8 +1570,14 @@ class HubClient:
                         sock.close()
                     except OSError:
                         pass
-                # Never leave an unmonitored hub-dispatched GUI task running after link loss.
+                # Never leave an unmonitored hub-dispatched GUI task running after link loss,
+                # and release any idle relay session so another PC can switch cleanly.
                 self._cancel_owned_jobs()
+                if channel is not None:
+                    try:
+                        self._on_release_session()
+                    except Exception:
+                        pass
 
             if self._stop_ev.is_set():
                 break

@@ -124,7 +124,7 @@ def device_identity_path():
 
 
 def ensure_device_id():
-    """Return a stable per-PC device_id stored in %APPDATA%\\FlashCUA\\device.json."""
+    """Return a stable per-PC device_id stored in %LOCALAPPDATA%\\FlashCUA\\device.json (or POSIX config dir)."""
     path = device_identity_path()
     try:
         if path.is_file():
@@ -623,7 +623,7 @@ class Client:
     def _api_status(self):
         with self._api_lock:
             busy = self._is_busy()
-            has_session = self.run is not None
+            has_session = (self.run is not None) or (self.worker is not None and self.worker.is_alive())
             screens = list(self.last_screens)
             selected = self.last_selected_screen
             relay = self.args.relay or ""
@@ -763,12 +763,10 @@ class Client:
         self.events.put(("api_stop", payload))
         return 200, {"ok": True, "status": "stopping", **({"job_id": job_id} if job_id else {})}
 
-    def apply_saved_connection(self, override_relay=False, explicit_relay=None):
-        prev_conn = (
-            _norm_relay(self.args.relay),
-            os.environ.get("LIVE_KEY", ""),
-            self.hub_override,
-        )
+    def apply_saved_connection(self, override_relay=False, explicit_relay=None, *, notify_hub=True):
+        prev_relay = _norm_relay(self.args.relay)
+        prev_eff_key = os.environ.get("LIVE_KEY", "").strip() or (read_matching_run_key(self.args.relay) if self.args.relay else "")
+        prev_conn = (prev_relay, prev_eff_key, self.hub_override)
         prev_name = self.device_name
         saved = load_saved_connection()
         saved_relay = _norm_relay(saved.get("relay"))
@@ -795,12 +793,9 @@ class Client:
             elif override_relay and self.external_key and active_relay != self.initial_relay:
                 os.environ.pop("LIVE_KEY", None)
                 self.external_key = False
-        new_conn = (
-            _norm_relay(self.args.relay),
-            os.environ.get("LIVE_KEY", ""),
-            self.hub_override,
-        )
-        if self.hub_client is not None:
+        new_eff_key = os.environ.get("LIVE_KEY", "").strip() or (read_matching_run_key(self.args.relay) if self.args.relay else "")
+        new_conn = (_norm_relay(self.args.relay), new_eff_key, self.hub_override)
+        if notify_hub and self.hub_client is not None:
             if new_conn != prev_conn:
                 self.hub_client.reconfigure()
             elif self.device_name != prev_name:
@@ -918,7 +913,7 @@ class Client:
         if self.worker:
             return
         if not self.local:
-            self.apply_saved_connection(override_relay=False)
+            self.apply_saved_connection(override_relay=False, notify_hub=False)
             if not args.relay:
                 raise NoRelayError("No relay server configured. Open Settings (⚙) -> Connection.")
             if load_matching_run_key(args.relay):

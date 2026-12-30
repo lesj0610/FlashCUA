@@ -691,3 +691,159 @@ def test_panel_client_hub_enabled_toggle_alias_change_reconnect_and_release(monk
     # 6. Direct single-PC _api_stop with mismatched device returns 404.
     code, payload = client._api_stop(device="다른PC")
     assert code == 404 and payload["ok"] is False
+
+    # 7. Run-dir key loaded on first session must NOT trigger hub reconfigure on second session.
+    assert panel.load_matching_run_key("100.123.114.88:9000") is True
+    client.saved_key_loaded = True
+    before_reconf = len(reconf_calls)
+    client.apply_saved_connection(override_relay=False)
+    assert len(reconf_calls) == before_reconf
+
+    # 8. has_session remains True while worker thread is still alive even after self.run is cleared.
+    gate = threading.Event()
+    w = threading.Thread(target=lambda: gate.wait(timeout=5.0), daemon=True)
+    w.start()
+    try:
+        client.run = None
+        client.worker = w
+        assert client._api_status()["has_session"] is True
+    finally:
+        gate.set()
+        w.join(timeout=2.0)
+    assert client._api_status()["has_session"] is False
+
+
+def test_hub_r2_regressions_deadlock_unconfirmed_release_stop_during_switch_and_late_reject(tmp_path):
+    key = "r2-regression-key"
+    srv = hub.HubServer(
+        agent_bind="127.0.0.1",
+        agent_port=0,
+        live_key=key,
+        api_port=0,
+        api_token="tok",
+        discovery_path=tmp_path / "control.json",
+        run_ack_timeout=0.35,
+    )
+    srv.start()
+
+    def _connect_raw(dev_id, name, *, has_session=False):
+        s = socket.create_connection(("127.0.0.1", srv.agent_port), timeout=2.0)
+        r = hub._LineReader(s)
+        ch = r.recv_json(timeout=2.0)
+        nonce_c = "aabbccdd"
+        k = key.encode("utf-8")
+        hub._send_raw_json(s, {
+            "type": "hello",
+            "protocol": 1,
+            "device_id": dev_id,
+            "nonce": nonce_c,
+            "auth": hub._client_auth_tag(k, ch["nonce"], nonce_c, dev_id),
+        })
+        w = r.recv_json(timeout=2.0)
+        assert w["type"] == "welcome"
+        sk = hub._derive_session_key(k, ch["nonce"], nonce_c, dev_id)
+        chan = hub._SignedChannel(s, r, sk, tx_dir="c2s", rx_dir="s2c")
+        chan.send({
+            "type": "register",
+            "name": name,
+            "hostname": name,
+            "platform": "win32",
+            "screens": ["Screen 1"],
+            "selected_screen": 1,
+            "busy": False,
+            "has_session": has_session,
+        })
+        return chan
+
+    try:
+        # 1. Deadlock regression: target disconnects while waiting for previous PC's release_ack.
+        c1 = _connect_raw("d1", "PC1", has_session=True)
+        c2 = _connect_raw("d2", "PC2", has_session=False)
+        assert _wait_until(lambda: len(srv.devices_snapshot()) == 2, timeout=3.0)
+        box1 = {}
+        t1 = threading.Thread(target=lambda: box1.setdefault("r", srv._api_run({"task": "x", "device": "PC2", "timeout": 30})), daemon=True)
+        t1.start()
+        rel1 = c1.recv(timeout=2.0)
+        assert rel1["type"] == "release_session"
+        c2.close()
+        assert _wait_until(lambda: len(srv.devices_snapshot()) == 1, timeout=3.0)
+        c1.send({"type": "release_ack", "req_id": rel1["req_id"], "ok": True})
+        t1.join(timeout=3.0)
+        assert not t1.is_alive(), "Hub deadlocked on target disconnect during switch"
+        assert box1["r"][0] == 503
+        # Hub lock must be free (status responds immediately).
+        assert srv._api_status()["device_count"] == 1
+        c1.close()
+        assert _wait_until(lambda: len(srv.devices_snapshot()) == 0, timeout=3.0)
+
+        # 2. Unconfirmed release: previous PC drops hub socket without release_ack -> MUST return 409, never run PC2.
+        c1 = _connect_raw("d1", "PC1", has_session=True)
+        c2 = _connect_raw("d2", "PC2", has_session=False)
+        assert _wait_until(lambda: len(srv.devices_snapshot()) == 2, timeout=3.0)
+        box2 = {}
+        t2 = threading.Thread(target=lambda: box2.setdefault("r", srv._api_run({"task": "y", "device": "PC2", "timeout": 30})), daemon=True)
+        t2.start()
+        rel2 = c1.recv(timeout=2.0)
+        assert rel2["type"] == "release_session"
+        c1.close()
+        t2.join(timeout=3.0)
+        assert box2["r"][0] == 409
+        with pytest.raises(socket.timeout):
+            c2.recv(timeout=0.2)
+        c2.close()
+        assert _wait_until(lambda: len(srv.devices_snapshot()) == 0, timeout=3.0)
+
+        # 3. /v1/stop during reservation cancels cleanly before 'run' is ever dispatched to PC2.
+        c1 = _connect_raw("d1", "PC1", has_session=True)
+        c2 = _connect_raw("d2", "PC2", has_session=False)
+        assert _wait_until(lambda: len(srv.devices_snapshot()) == 2, timeout=3.0)
+        box3 = {}
+        t3 = threading.Thread(target=lambda: box3.setdefault("r", srv._api_run({"task": "z", "device": "PC2", "timeout": 30})), daemon=True)
+        t3.start()
+        rel3 = c1.recv(timeout=2.0)
+        assert rel3["type"] == "release_session"
+        stop_code, stop_pay = srv._api_stop(device="PC2")
+        assert stop_code == 200 and stop_pay["status"] == "stopped"
+        c1.send({"type": "release_ack", "req_id": rel3["req_id"], "ok": True})
+        t3.join(timeout=3.0)
+        assert box3["r"][0] == 200 and box3["r"][1]["status"] == "interrupted"
+        with pytest.raises(socket.timeout):
+            c2.recv(timeout=0.2)
+
+        # 4. Late non-200 run_ack after timeout clears busy so subsequent runs succeed (no permanent 409).
+        box4 = {}
+        t4 = threading.Thread(target=lambda: box4.setdefault("r", srv._api_run({"task": "late", "device": "PC2", "timeout": 30})), daemon=True)
+        t4.start()
+        run_msg = c2.recv(timeout=2.0)
+        assert run_msg["type"] == "run"
+        t4.join(timeout=3.0)
+        assert box4["r"][0] == 503
+        stop_after = c2.recv(timeout=2.0)
+        assert stop_after["type"] == "stop" and stop_after["job_id"] == run_msg["job_id"]
+        # Late rejection ack arrives after timeout.
+        c2.send({
+            "type": "run_ack",
+            "req_id": run_msg["req_id"],
+            "job_id": run_msg["job_id"],
+            "code": 409,
+            "payload": {"ok": False, "status": "busy", "error": "late reject"},
+        })
+        assert _wait_until(lambda: not srv._api_status()["busy"], timeout=2.0)
+        jcode, jpay = srv._api_job(run_msg["job_id"])
+        assert jcode == 200 and jpay["ok"] is False
+
+        # Next run on PC1 succeeds (hub is NOT wedged in 409).
+        box5 = {}
+        t5 = threading.Thread(target=lambda: box5.setdefault("r", srv._api_run({"task": "after-recover", "device": "PC1", "timeout": 30})), daemon=True)
+        t5.start()
+        m5 = c1.recv(timeout=2.0)
+        assert m5["type"] == "run"
+        c1.send({"type": "run_ack", "req_id": m5["req_id"], "job_id": m5["job_id"], "code": 200, "payload": {"ok": True}})
+        c1.send({"type": "job_done", "job_id": m5["job_id"], "payload": {"ok": True, "status": "done", "text": "recovered"}})
+        t5.join(timeout=3.0)
+        assert box5["r"][0] == 200 and box5["r"][1]["text"] == "recovered"
+
+        c1.close()
+        c2.close()
+    finally:
+        srv.stop()

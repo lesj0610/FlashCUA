@@ -312,14 +312,14 @@ def register(ctx) -> None:
             except (TypeError, ValueError):
                 pass
         deadline = time.monotonic() + timeout + 10.0
-        res = _api_request(url, token, "POST", "/v1/run", payload=payload, timeout=_LONG_POLL_SEC + 10.0)
+        res = _api_request(url, token, "POST", "/v1/run", payload=payload, timeout=_LONG_POLL_SEC + 25.0)
         # Handle stale control.json from a previously exited FlashCUA.exe on the same Windows PC.
         if (not res.get("ok") and source.startswith("local:")
                 and str(res.get("error", "")).startswith("Cannot reach FlashCUA")):
             launched_url, launched_tok = _try_auto_launch_local(ctx, Path(source[len("local:"):]))
             if launched_url:
                 url, token, source = launched_url, launched_tok, "auto_launched"
-                res = _api_request(url, token, "POST", "/v1/run", payload=payload, timeout=_LONG_POLL_SEC + 10.0)
+                res = _api_request(url, token, "POST", "/v1/run", payload=payload, timeout=_LONG_POLL_SEC + 25.0)
         # Chunked long-poll loop survives reverse-proxy / NAT / firewall 30-60s idle timeouts.
         while res.get("status") == "running" and res.get("job_id"):
             remaining = deadline - time.monotonic()

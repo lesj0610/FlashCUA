@@ -839,7 +839,7 @@ class InteractiveCLI:
                     "  /key [clear]            Set API key via hidden prompt (or clear it)",
                     "  /bind [IP]              Pick or set relay bind IP (e.g. 127.0.0.1, 0.0.0.0)",
                     "  /port [PORT]            Set relay port (1..65535)",
-                    "  /hub [PORT|auto|off]    Set reverse hub port for multi-PC agents (default live_port+1)",
+                    "  /hub [PORT|auto|off]    Set reverse hub port for multi-PC agents (default off; auto=live_port+1)",
                     "  /devices                List desktop PCs currently connected to the reverse hub",
                     "  /edge [PX]              Set max image long edge (0 = original resolution)",
                     "  /effort [LEVEL]         Set reasoning effort (low|medium|high|max|off|none)",
