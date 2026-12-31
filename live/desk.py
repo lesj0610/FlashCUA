@@ -58,6 +58,10 @@ def fit_capture_size(native_w, native_h, spec="auto", *, max_tiles=None):
     """
     parsed = parse_capture_size_spec(spec)
     if isinstance(parsed, tuple):
+        if max_tiles is not None and max_tiles > 0 and (parsed[0] // 32) * (parsed[1] // 32) > max_tiles:
+            raise ValueError(
+                f"capture size {parsed[0]}x{parsed[1]} exceeds max_tiles limit ({max_tiles})"
+            )
         return parsed
     nw, nh = int(native_w or 0), int(native_h or 0)
     if nw <= 0 or nh <= 0:
@@ -75,7 +79,8 @@ def fit_capture_size(native_w, native_h, spec="auto", *, max_tiles=None):
         lo = max(32, min(limit, (int(val) // 32) * 32))
         hi = max(32, min(limit, ((int(math.ceil(val)) + 31) // 32) * 32))
         out = set()
-        for v in (lo - 64, lo - 32, lo, hi, hi + 32):
+        neighbors = (lo - 64, lo - 32, lo, hi, hi + 32) if max_tiles is not None else (lo - 32, lo, hi, hi + 32)
+        for v in neighbors:
             if 32 <= v <= limit and v % 32 == 0:
                 out.add(v)
         return sorted(out) or [max(32, min(limit, 32))]
@@ -109,11 +114,43 @@ def fit_capture_size(native_w, native_h, spec="auto", *, max_tiles=None):
     return best or (1280, 736)
 
 
+def _rect_occluded_exact(rect, occluders):
+    """Exact coordinate-compressed union coverage check when piece count exceeds fast-path limit."""
+    l0, t0, r0, b0 = rect
+    clipped = []
+    xs = {l0, r0}
+    ys = {t0, b0}
+    for ol, ot, or_, ob in occluders:
+        cl, ct, cr, cb = max(l0, ol), max(t0, ot), min(r0, or_), min(b0, ob)
+        if cr > cl and cb > ct:
+            if cl == l0 and ct == t0 and cr == r0 and cb == b0:
+                return True
+            clipped.append((cl, ct, cr, cb))
+            xs.add(cl)
+            xs.add(cr)
+            ys.add(ct)
+            ys.add(cb)
+    if not clipped:
+        return False
+    sx = sorted(xs)
+    sy = sorted(ys)
+    for i in range(len(sx) - 1):
+        x1, x2 = sx[i], sx[i + 1]
+        for j in range(len(sy) - 1):
+            y1, y2 = sy[j], sy[j + 1]
+            if not any(ol <= x1 and or_ >= x2 and ot <= y1 and ob >= y2 for ol, ot, or_, ob in clipped):
+                return False
+    return True
+
+
 def rect_occluded(rect, occluders):
     """Return True iff rect (l, t, r, b) is completely covered by the union of occluders."""
     l0, t0, r0, b0 = rect
     if r0 <= l0 or b0 <= t0:
         return True
+    for ol, ot, or_, ob in occluders:
+        if ol <= l0 and ot <= t0 and or_ >= r0 and ob >= b0:
+            return True
     pieces = [(l0, t0, r0, b0)]
     for ol, ot, or_, ob in occluders:
         if or_ <= ol or ob <= ot:
@@ -136,7 +173,7 @@ def rect_occluded(rect, occluders):
         if not pieces:
             return True
         if len(pieces) > 256:
-            return False
+            return _rect_occluded_exact(rect, occluders)
     return False
 
 SYMS = {"return": "Return", "enter": "Return", "kp_enter": "KP_Enter", "tab": "Tab", "space": "space", "backspace": "BackSpace", "delete": "Delete",

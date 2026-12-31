@@ -243,11 +243,18 @@ def test_session_flush_live_log_writes_compact_atomic_json(tmp_path):
 
 def test_fit_capture_size_max_tiles_and_rect_occluded_union():
     # 5120x2160 high with local NInfer 2048-tile cap must satisfy (w//32)*(h//32) <= 2048
-    for nw, nh in ((5120, 2160), (5120, 1440), (3840, 2160), (3440, 1440), (7680, 2160)):
+    for nw, nh in ((5120, 2160), (2560, 1080), (5120, 1440), (3840, 2160), (3440, 1440), (7680, 2160)):
         for tier in ("auto", "fast", "balanced", "high", "ultra"):
             w, h = desk.fit_capture_size(nw, nh, tier, max_tiles=2048)
             assert w % 32 == 0 and h % 32 == 0
             assert (w // 32) * (h // 32) <= 2048, f"{nw}x{nh} {tier} -> {w}x{h}"
+
+    # Explicit WxH within max_tiles succeeds; exceeding max_tiles raises ValueError
+    assert desk.fit_capture_size(3840, 2160, "1920x1088", max_tiles=2048) == (1920, 1088)
+    with pytest.raises(ValueError, match="max_tiles"):
+        desk.fit_capture_size(3840, 2160, "2560x1440", max_tiles=2048)
+    # Without max_tiles, 5120x2160 ultra keeps optimal uncapped size (2944x1248)
+    assert desk.fit_capture_size(5120, 2160, "ultra") == (2944, 1248)
 
     # Two side-by-side windows covering a background window completely -> occluded
     bg = (100, 100, 500, 400)
@@ -256,6 +263,13 @@ def test_fit_capture_size_max_tiles_and_rect_occluded_union():
     assert desk.rect_occluded(bg, [(100, 100, 299, 400), (300, 100, 500, 400)]) is False
     # Three-window L-shape + corner tile union -> occluded
     assert desk.rect_occluded(bg, [(100, 100, 500, 250), (100, 250, 300, 400), (300, 250, 500, 400)]) is True
+    # >256 fragment stress (16 vertical + 16 horizontal strips followed by full cover) stays exact
+    strips = [(100 + i * 20, 100, 110 + i * 20, 400) for i in range(16)] + [
+        (100, 100 + j * 15, 500, 108 + j * 15) for j in range(16)
+    ]
+    assert desk.rect_occluded(bg, strips) is False
+    assert desk.rect_occluded(bg, strips + [(100, 100, 500, 400)]) is True
+    assert desk.rect_occluded(bg, strips + [(100, 100, 300, 400), (300, 100, 500, 400)]) is True
 
 
 def test_win32desk_grab_crop_never_spawns_second_window_filter():
