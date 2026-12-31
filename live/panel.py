@@ -974,7 +974,7 @@ class Client:
         if not self.local:
             self.apply_saved_connection(override_relay=False, notify_hub=False)
             if not args.relay:
-                raise NoRelayError("No relay server configured. Open Settings (⚙) -> Connection.")
+                raise NoRelayError("No relay server configured. Right-click the bar (or press Ctrl+,) -> Connection.")
             if load_matching_run_key(args.relay):
                 self.saved_key_loaded = True
         relay = self.local or cli.endpoint(args)

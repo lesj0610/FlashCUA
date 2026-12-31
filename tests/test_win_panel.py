@@ -76,7 +76,7 @@ def test_xaml_valid_and_all_parts_exist():
             if k.endswith("}Name") or k == "Name":
                 names.append(v)
     assert len(names) == len(set(names)), f"Duplicate x:Name in Pill.xaml: {names}"
-    assert "Settings" in names
+    assert "Settings" not in names, "Floating bar uses right-click / Ctrl+, menu without a gear button"
     assert "Mic" in names
     assert "InputHost" in names
     assert "PillInner" in names
@@ -84,6 +84,8 @@ def test_xaml_valid_and_all_parts_exist():
     assert "Surface" in names
 
     live_cs = (WIN_DIR / "Live.cs").read_text(encoding="utf-8")
+    assert "Key.OemComma" in live_cs and "ModifierKeys.Control" in live_cs
+    assert "pill.ContextMenu = menu;" in live_cs
     referenced = set(re.findall(r'Part<[^>]+>\("([^"]+)"\)', live_cs))
     missing = referenced - set(names)
     assert not missing, f"Live.cs references missing XAML x:Name(s): {missing}"

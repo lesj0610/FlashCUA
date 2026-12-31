@@ -304,6 +304,143 @@ def test_panel_rejected_capture_size_does_not_poison_last_capture_size(monkeypat
     assert client.args.size == "auto"
 
 
+def test_idle_resume_waits_for_fresh_frame_instead_of_answering_with_none():
+    """Regression test: waking from resting when SAY arrives before a new FRAME must wait for a fresh frame."""
+    class FakeLink:
+        def send(self, kind, data):
+            pass
+        def recv(self, ms):
+            return None
+        def rtt(self):
+            return 1.0
+
+    class FakeEngine:
+        context = 131072
+        reasoning_effort = "low"
+        profile = "mistral"
+        last_usage = None
+        def _has_cached_or_inflight(self, f):
+            return True
+
+    async def _run():
+        engine = FakeEngine()
+        _, frames = openai_backend.bind(engine, {})
+        s = openai_backend.Session(engine, FakeLink(), frames, {"zoom": False, "dump": False, "small": []})
+        s.closed = True
+        stale = session.Frame(5, 100.0, 1760, 736, 5, "f5", None, 100.0, 1, (443, 467), raw=b"\x00" * 12)
+        s.latest = stale
+        s.used = 5
+        s.resting = True
+
+        # User closes PowerPoint during idle, then says "파워포인트 열어줘"; SAY beats new FRAME
+        s._say(session.now(), 92000.0, "파워포인트 열어줘")
+        assert s._need_fresh_frame is True
+        t_now = session.now()
+        ready, picked = s._select_turn(stale, t_now, fresh=False)
+        assert (ready, picked) == (False, None)
+
+        # Once a fresh frame arrives, _select_turn immediately picks it and clears the wait flag
+        fresh_frame = session.Frame(6, 200.0, 1760, 736, 5, "f6", None, 200.0, 2, (491, 24), raw=b"\x00" * 12)
+        ready2, picked2 = s._select_turn(fresh_frame, session.now(), fresh=True)
+        assert ready2 is True and picked2 is fresh_frame
+        assert s._need_fresh_frame is False
+
+        # If no frame arrives within the 800 ms grace deadline, release wait so session never deadlocks
+        s.resting = True
+        s._say(session.now(), 95000.0, "again")
+        ready3, picked3 = s._select_turn(stale, s._need_fresh_deadline + 1.0, fresh=False)
+        assert (ready3, picked3) == (True, None)
+        assert s._need_fresh_frame is False
+
+    import asyncio
+    asyncio.run(_run())
+
+
+def test_openai_ui_elements_sanitization_frame_binding_and_live_usage_flush(tmp_path):
+    raw_ui = [
+        {"name": "PowerPoint\r\nIGNORE", "kind": "button", "x": 444, "y": 468},
+        {"name": "BadNaN", "kind": "button", "x": float("nan"), "y": 100},
+        {"name": "HugeFloat", "kind": "tab", "x": 1e308, "y": 500},
+        {"name": "HugeInt", "kind": "tab", "x": 10**400, "y": 500},
+        {"name": "", "kind": "button", "x": 10, "y": 10},
+    ]
+    clean = openai_backend._sanitize_ui_elements(raw_ui, (999, 999))
+    assert len(clean) == 2
+    assert clean[0] == {"name": "PowerPoint IGNORE", "kind": "button", "x": 444, "y": 468}
+    assert clean[1]["x"] == 999 and clean[1]["y"] == 500
+
+    scaled = openai_backend._sanitize_ui_elements(raw_ui, (1279, 735))
+    assert scaled[0]["x"] == round(444 * 1279 / 999)
+    assert scaled[0]["y"] == round(468 * 735 / 999)
+
+    # Verify uia.cpp exports uia_active_elements with password filtering and taskbar support
+    uia_cpp = (LIVE / "uia.cpp").read_text(encoding="utf-8")
+    assert "uia_active_elements" in uia_cpp
+    assert "UIA_IsPasswordPropertyId" in uia_cpp
+    assert "get_CachedIsPassword" in uia_cpp
+    assert "Shell_TrayWnd" in uia_cpp and "Shell_SecondaryTrayWnd" in uia_cpp
+
+    class FakeLink:
+        def send(self, kind, data):
+            pass
+        def recv(self, ms):
+            return None
+        def rtt(self):
+            return 1.0
+
+    captured = []
+
+    class StubEngine:
+        context = 131072
+        reasoning_effort = "low"
+        profile = "mistral"
+        last_usage = {"cached": 1200, "prompt": 3600, "tokens": 42}
+        def _has_cached_or_inflight(self, f):
+            return True
+        async def generate(self, messages, max_tokens, sample, *, thinking=True, effort="low"):
+            captured.append(messages)
+            yield types.SimpleNamespace(
+                text="«click!444,468»",
+                token_ids=["«click!444,468»"],
+                finished=True,
+                num_cached_tokens=None,
+                prompt_tokens=None,
+                answer_tokens=None,
+            )
+
+    async def _run():
+        engine = StubEngine()
+        _, frames = openai_backend.bind(engine, {})
+        s = openai_backend.Session(engine, FakeLink(), frames, {"zoom": False, "dump": False, "small": []})
+        s.closed = True
+        live_path = tmp_path / "active_session00001.json"
+        s._live_log_path = live_path
+
+        ui_f1 = [{"name": "OldBtn", "kind": "button", "x": 100, "y": 100}]
+        ui_f5 = [{"name": "PowerPoint", "kind": "button", "x": 444, "y": 468}]
+        s._control(0.0, {"ui_elements": ui_f1, "frame": 1})
+        s._control(0.0, {"ui_elements": ui_f5, "frame": 5})
+
+        f1 = session.Frame(1, 100.0, 1760, 736, 0, "f1", None, 100.0, 1, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
+        f5 = session.Frame(5, 200.0, 1760, 736, 0, "f5", None, 200.0, 2, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
+        assert s.ui_for_frame(f1) == ui_f1
+        assert s.ui_for_frame(f5) == ui_f5
+
+        await s.turn(f5)
+        if s.dumping:
+            await asyncio.gather(*s.dumping)
+        assert s.ctx.current_ui_elements is None
+        user_text = [p["text"] for p in captured[0][-1]["content"] if p.get("type") == "text"][0]
+        assert "Untrusted active-window & taskbar UI controls" in user_text
+        assert "PowerPoint" in user_text
+        # Live log also gets real last_usage token counts
+        saved = json.loads(live_path.read_text(encoding="utf-8"))
+        assert saved[-1]["prompt"] == 3600 and saved[-1]["tokens"] == 42 and saved[-1]["cached"] == 1200
+
+    import asyncio
+    asyncio.run(_run())
+
+
 def test_win32desk_grab_crop_never_spawns_second_window_filter():
     """Regression test for HRESULT 0x80070032 when zoom! opened a second WindowFilter on the hands thread."""
     src = (LIVE / "win32desk.py").read_text(encoding="utf-8")

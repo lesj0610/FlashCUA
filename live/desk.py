@@ -197,6 +197,10 @@ class Screen:
         """Return compact labeled OS UI elements inside physical monitor pixels (x1, y1, x2, y2)."""
         return []
 
+    def uia_active_elements(self, ignore_pid=0, *, force=False, wait_s=0.0):
+        """Return compact normalized (0..999) interactive UIA controls for active window + taskbar."""
+        return []
+
     def window_context(self, ignore_pid=0):
         """Return compact OS window summary (active, visible on monitor, other/minimized apps) or None."""
         return None

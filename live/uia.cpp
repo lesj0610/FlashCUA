@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,26 @@ struct FoundElement {
     const char* kind;
     std::string name;
 };
+
+bool is_interactive_control(CONTROLTYPEID id) {
+    switch (id) {
+        case UIA_ButtonControlTypeId:
+        case UIA_SplitButtonControlTypeId:
+        case UIA_MenuItemControlTypeId:
+        case UIA_TabItemControlTypeId:
+        case UIA_ListItemControlTypeId:
+        case UIA_TreeItemControlTypeId:
+        case UIA_DataItemControlTypeId:
+        case UIA_EditControlTypeId:
+        case UIA_CheckBoxControlTypeId:
+        case UIA_RadioButtonControlTypeId:
+        case UIA_ComboBoxControlTypeId:
+        case UIA_HyperlinkControlTypeId:
+            return true;
+        default:
+            return false;
+    }
+}
 
 const char* control_kind(CONTROLTYPEID id) {
     switch (id) {
@@ -249,6 +270,244 @@ extern "C" __declspec(dllexport) int uia_in_rect(
                 std::memcpy(out, buf.data(), buf.size());
                 out[buf.size()] = '\0';
                 written = static_cast<int>(buf.size());
+            }
+        }
+    }
+
+    if (need_uninit) CoUninitialize();
+    return written;
+}
+
+namespace {
+
+void append_unique_element(std::vector<FoundElement>& found, FoundElement&& item) {
+    const bool dup = std::any_of(found.begin(), found.end(), [&](const FoundElement& e) {
+        return e.name == item.name &&
+               std::abs(e.left - item.left) <= 3 &&
+               std::abs(e.top - item.top) <= 3 &&
+               std::abs(e.right - item.right) <= 3 &&
+               std::abs(e.bottom - item.bottom) <= 3;
+    });
+    if (!dup) found.push_back(std::move(item));
+}
+
+void collect_bounded_bfs(
+    IUIAutomation* uia,
+    IUIAutomationElement* root,
+    IUIAutomationCondition* ctrl_cond,
+    IUIAutomationCacheRequest* cache_req,
+    LONG mon_l, LONG mon_t, LONG mon_r, LONG mon_b,
+    DWORD ignore_pid,
+    ULONGLONG deadline,
+    size_t max_found,
+    int max_depth,
+    int max_visits,
+    std::vector<FoundElement>& found
+) {
+    if (!root || found.size() >= max_found) return;
+    struct Node {
+        ComPtr<IUIAutomationElement> elem;
+        int depth;
+    };
+    std::deque<Node> q;
+    q.push_back({root, 0});
+    int visits = 0;
+
+    while (!q.empty() && found.size() < max_found && visits < max_visits) {
+        if (GetTickCount64() >= deadline) break;
+        Node cur = std::move(q.front());
+        q.pop_front();
+        ++visits;
+
+        if (cur.depth >= max_depth) continue;
+        ComPtr<IUIAutomationElementArray> children;
+        if (FAILED(cur.elem->FindAllBuildCache(TreeScope_Children, ctrl_cond, cache_req, children.GetAddressOf())) || !children) {
+            continue;
+        }
+        int len = 0;
+        if (FAILED(children->get_Length(&len)) || len <= 0) continue;
+        const int limit = std::min(len, 64);
+        for (int i = 0; i < limit && found.size() < max_found; ++i) {
+            if (GetTickCount64() >= deadline) break;
+            ComPtr<IUIAutomationElement> child;
+            if (FAILED(children->GetElement(i, child.GetAddressOf())) || !child) continue;
+
+            int pid = 0;
+            if (SUCCEEDED(child->get_CachedProcessId(&pid)) && ignore_pid != 0 && static_cast<DWORD>(pid) == ignore_pid) {
+                continue;
+            }
+            BOOL offscreen = FALSE;
+            if (SUCCEEDED(child->get_CachedIsOffscreen(&offscreen)) && offscreen) {
+                continue;
+            }
+            BOOL is_pwd = FALSE;
+            if (SUCCEEDED(child->get_CachedIsPassword(&is_pwd)) && is_pwd) {
+                continue;
+            }
+            RECT rc{};
+            const bool has_rc = SUCCEEDED(child->get_CachedBoundingRectangle(&rc)) &&
+                                rc.right > rc.left && rc.bottom > rc.top;
+            if (has_rc && !rect_intersects(rc, mon_l, mon_t, mon_r, mon_b)) {
+                continue;
+            }
+
+            CONTROLTYPEID ctype = 0;
+            child->get_CachedControlType(&ctype);
+            BOOL enabled = TRUE;
+            child->get_CachedIsEnabled(&enabled);
+
+            if (enabled && has_rc && is_interactive_control(ctype)) {
+                const LONG rw = rc.right - rc.left;
+                const LONG rh = rc.bottom - rc.top;
+                // Exclude giant container widgets while keeping real buttons, tabs, edits, menu/list items.
+                if (rw >= 6 && rh >= 6 && !(rw > 900 && rh > 420)) {
+                    BSTR bname = nullptr;
+                    std::string name;
+                    if (SUCCEEDED(child->get_CachedName(&bname)) && bname) {
+                        name = bstr_to_utf8_clean(bname);
+                        SysFreeString(bname);
+                    }
+                    if (!name.empty()) {
+                        FoundElement item{rc.left, rc.top, rc.right, rc.bottom, control_kind(ctype), std::move(name)};
+                        append_unique_element(found, std::move(item));
+                    }
+                }
+            }
+
+            if (enabled && cur.depth + 1 < max_depth && static_cast<int>(q.size()) < max_visits) {
+                q.push_back({std::move(child), cur.depth + 1});
+            }
+        }
+    }
+}
+
+}  // namespace
+
+// Collect interactive UIA controls from the foreground window (if intersecting the active monitor)
+// and from the monitor's taskbar via bounded cached BFS (<90 ms hard deadline).
+// Writes UTF-8 TSV lines: "left\ttop\tright\tbottom\tkind\tname\n".
+extern "C" __declspec(dllexport) int uia_active_elements(
+    HWND fg_hwnd,
+    LONG mon_l, LONG mon_t, LONG mon_r, LONG mon_b,
+    DWORD ignore_pid,
+    char* out, int cap
+) {
+    if (!out || cap <= 1 || mon_r <= mon_l || mon_b <= mon_t) return 0;
+    out[0] = '\0';
+
+    const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool need_uninit = SUCCEEDED(hr_com);
+    if (FAILED(hr_com) && hr_com != RPC_E_CHANGED_MODE) {
+        return 0;
+    }
+
+    int written = 0;
+    {
+        ComPtr<IUIAutomation> uia;
+        HRESULT hr_uia = CoCreateInstance(
+            __uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
+            __uuidof(IUIAutomation), reinterpret_cast<void**>(uia.GetAddressOf())
+        );
+        if (FAILED(hr_uia) || !uia) {
+            hr_uia = CoCreateInstance(
+                __uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                __uuidof(IUIAutomation), reinterpret_cast<void**>(uia.GetAddressOf())
+            );
+        }
+        if (SUCCEEDED(hr_uia) && uia) {
+            ComPtr<IUIAutomation2> uia2;
+            if (SUCCEEDED(uia.As(&uia2)) && uia2) {
+                uia2->put_ConnectionTimeout(60);
+                uia2->put_TransactionTimeout(60);
+            }
+            ComPtr<IUIAutomationCondition> ctrl_cond;
+            ComPtr<IUIAutomationCacheRequest> cache_req;
+            if (SUCCEEDED(uia->get_ControlViewCondition(ctrl_cond.GetAddressOf())) && ctrl_cond &&
+                SUCCEEDED(uia->CreateCacheRequest(cache_req.GetAddressOf())) && cache_req) {
+                cache_req->AddProperty(UIA_NamePropertyId);
+                cache_req->AddProperty(UIA_ControlTypePropertyId);
+                cache_req->AddProperty(UIA_BoundingRectanglePropertyId);
+                cache_req->AddProperty(UIA_ProcessIdPropertyId);
+                cache_req->AddProperty(UIA_IsOffscreenPropertyId);
+                cache_req->AddProperty(UIA_IsEnabledPropertyId);
+                cache_req->AddProperty(UIA_IsPasswordPropertyId);
+
+                const ULONGLONG deadline = GetTickCount64() + 90ULL;
+                std::vector<FoundElement> found;
+                found.reserve(40);
+
+                // 1. Active foreground window (strictly when it intersects the captured monitor)
+                if (fg_hwnd && IsWindowVisible(fg_hwnd) && !IsIconic(fg_hwnd)) {
+                    DWORD fg_pid = 0;
+                    GetWindowThreadProcessId(fg_hwnd, &fg_pid);
+                    RECT fg_rc{};
+                    if ((ignore_pid == 0 || fg_pid != ignore_pid) &&
+                        GetWindowRect(fg_hwnd, &fg_rc) &&
+                        rect_intersects(fg_rc, mon_l, mon_t, mon_r, mon_b)) {
+                        ComPtr<IUIAutomationElement> fg_root;
+                        if (SUCCEEDED(uia->ElementFromHandle(fg_hwnd, fg_root.GetAddressOf())) && fg_root) {
+                            collect_bounded_bfs(
+                                uia.Get(), fg_root.Get(), ctrl_cond.Get(), cache_req.Get(),
+                                mon_l, mon_t, mon_r, mon_b, ignore_pid,
+                                deadline, 28, 6, 180, found
+                            );
+                        }
+                    }
+                }
+
+                // 2. Taskbar on this monitor (Shell_TrayWnd / Shell_SecondaryTrayWnd)
+                const wchar_t* tray_classes[2] = {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
+                for (int tc = 0; tc < 2 && found.size() < 40 && GetTickCount64() < deadline; ++tc) {
+                    HWND tray = nullptr;
+                    while ((tray = FindWindowExW(nullptr, tray, tray_classes[tc], nullptr)) != nullptr &&
+                           found.size() < 40 && GetTickCount64() < deadline) {
+                        if (!IsWindowVisible(tray)) continue;
+                        RECT trc{};
+                        if (!GetWindowRect(tray, &trc) || !rect_intersects(trc, mon_l, mon_t, mon_r, mon_b)) {
+                            continue;
+                        }
+                        ComPtr<IUIAutomationElement> tray_root;
+                        if (SUCCEEDED(uia->ElementFromHandle(tray, tray_root.GetAddressOf())) && tray_root) {
+                            collect_bounded_bfs(
+                                uia.Get(), tray_root.Get(), ctrl_cond.Get(), cache_req.Get(),
+                                mon_l, mon_t, mon_r, mon_b, ignore_pid,
+                                deadline, 40, 5, 120, found
+                            );
+                        }
+                    }
+                }
+
+                std::sort(found.begin(), found.end(), [](const FoundElement& a, const FoundElement& b) {
+                    const LONG ay2 = a.top + a.bottom;
+                    const LONG by2 = b.top + b.bottom;
+                    const LONG arow = ay2 >= 0 ? (ay2 / 32) : ((ay2 - 31) / 32);
+                    const LONG brow = by2 >= 0 ? (by2 / 32) : ((by2 - 31) / 32);
+                    if (arow != brow) return arow < brow;
+                    const LONG ax2 = a.left + a.right;
+                    const LONG bx2 = b.left + b.right;
+                    if (ax2 != bx2) return ax2 < bx2;
+                    if (ay2 != by2) return ay2 < by2;
+                    if (a.left != b.left) return a.left < b.left;
+                    return a.name < b.name;
+                });
+
+                std::string buf;
+                buf.reserve(static_cast<size_t>(std::min(cap, 6144)));
+                for (const auto& e : found) {
+                    std::string line =
+                        std::to_string(e.left) + "\t" +
+                        std::to_string(e.top) + "\t" +
+                        std::to_string(e.right) + "\t" +
+                        std::to_string(e.bottom) + "\t" +
+                        e.kind + "\t" + e.name + "\n";
+                    if (static_cast<int>(buf.size() + line.size()) >= cap) break;
+                    buf += line;
+                }
+                if (!buf.empty()) {
+                    std::memcpy(out, buf.data(), buf.size());
+                    out[buf.size()] = '\0';
+                    written = static_cast<int>(buf.size());
+                }
             }
         }
     }

@@ -553,7 +553,9 @@ class Run:
         self.deadline = time.perf_counter() + timeout
         last_drawn = 0
         last_win_ctx = None
+        last_ui_els = None
         win_ctx_fn = getattr(self.desk, "window_context", None)
+        ui_els_fn = getattr(self.desk, "uia_active_elements", None)
         service_crop = getattr(self.desk, "_service_pending_crop", None)
         if self.local: self.kick.set()
         try:
@@ -583,15 +585,35 @@ class Run:
                 tc = self.ms(taken)
                 captured = self.ms()
                 if not self.capturing(): continue
-                if not self.local and callable(win_ctx_fn):
-                    try:
-                        ignore_pid = getattr(self.hands, "panel_pid", 0) or 0
-                        win_ctx = win_ctx_fn(ignore_pid=ignore_pid)
-                    except Exception:
-                        win_ctx = None
-                    if isinstance(win_ctx, dict) and win_ctx != last_win_ctx:
-                        last_win_ctx = win_ctx
-                        self.link.send(wire.CTRL, wire.ctrl(windows=win_ctx, frame=n))
+                if not self.local:
+                    ctrl_payload = {}
+                    ignore_pid = getattr(self.hands, "panel_pid", 0) or 0
+                    win_changed = False
+                    if callable(win_ctx_fn):
+                        try:
+                            win_ctx = win_ctx_fn(ignore_pid=ignore_pid)
+                        except Exception:
+                            win_ctx = None
+                        if isinstance(win_ctx, dict) and win_ctx != last_win_ctx:
+                            last_win_ctx = win_ctx
+                            ctrl_payload["windows"] = win_ctx
+                            win_changed = True
+                    if callable(ui_els_fn):
+                        try:
+                            wait_s = 0.09 if (n == 0 or win_changed) else 0.0
+                            ui_els = ui_els_fn(
+                                ignore_pid=ignore_pid,
+                                force=bool(n == 0 or win_changed or share > 0.005),
+                                wait_s=wait_s,
+                            )
+                        except Exception:
+                            ui_els = None
+                        if isinstance(ui_els, list) and ui_els != last_ui_els:
+                            last_ui_els = ui_els
+                            ctrl_payload["ui_elements"] = ui_els
+                    if ctrl_payload:
+                        ctrl_payload["frame"] = n
+                        self.link.send(wire.CTRL, wire.ctrl(**ctrl_payload))
                 if self.local:
                     payload, b, share = b"", wire.NONE, int(cur is not prev)
                 elif prev is None or self.resync: payload, b, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False

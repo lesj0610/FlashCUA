@@ -45,13 +45,12 @@
     </Style>
   </Window.Resources>
   <StackPanel x:Name="ContentArea" Margin="12,10,12,14" HorizontalAlignment="Center">
-    <Grid x:Name="Pill" HorizontalAlignment="Center" Width="284" MinHeight="40">
+    <Grid x:Name="Pill" HorizontalAlignment="Center" Width="256" MinHeight="40">
       <Border x:Name="Surface" Style="{StaticResource Glass}" CornerRadius="20"/>
       <Border x:Name="FocusRing" BorderBrush="#438EFF" BorderThickness="2" CornerRadius="20" Opacity="0" IsHitTestVisible="False"/>
       <Grid x:Name="PillInner" Margin="16,7,9,7">
         <Grid.ColumnDefinitions>
           <ColumnDefinition/>
-          <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
@@ -76,12 +75,7 @@
                   Width="16" Height="16" Margin="0,1,0,0" HorizontalAlignment="Center" VerticalAlignment="Center"/>
           </Grid>
         </Button>
-        <Button x:Name="Settings" Grid.Column="2" Margin="4,0,0,0" AutomationProperties.Name="Settings" ToolTip="Settings" VerticalAlignment="Bottom">
-          <Path Data="M 8,5.2 A 2.8,2.8 0 1 0 8,10.8 A 2.8,2.8 0 1 0 8,5.2 Z M 8,1.5 V 3.1 M 8,12.9 V 14.5 M 1.5,8 H 3.1 M 12.9,8 H 14.5 M 3.4,3.4 L 4.5,4.5 M 11.5,11.5 L 12.6,12.6 M 12.6,3.4 L 11.5,4.5 M 4.5,11.5 L 3.4,12.6"
-                Stroke="#D6D9E0" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
-                Width="16" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-        </Button>
-        <Button x:Name="Stop" Grid.Column="3" Margin="6,0,0,0" Visibility="Collapsed" Background="White" VerticalAlignment="Bottom"
+        <Button x:Name="Stop" Grid.Column="2" Margin="6,0,0,0" Visibility="Collapsed" Background="White" VerticalAlignment="Bottom"
                 AutomationProperties.Name="Stop" ToolTip="Stop (Esc)">
           <Rectangle Fill="#111319" Width="10" Height="10" RadiusX="2.5" RadiusY="2.5"/>
         </Button>

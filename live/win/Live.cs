@@ -101,7 +101,7 @@ namespace FlashCUA {
         const int WmMouseMove = 0x0200, WmLButtonDown = 0x0201, WmRButtonDown = 0x0204, WmMButtonDown = 0x0207;
         const uint ModAlt = 0x0001, ModControl = 0x0002, ModShift = 0x0004, ModNoRepeat = 0x4000, VkSpace = 0x20;
         const uint MonitorDefaultToPrimary = 1, MonitorDefaultToNearest = 2, GwHwndNext = 2;
-        const double StandardWidth = 284, EditingWidth = 456, CompactWidth = 80, AutoHideLipWidth = 96;
+        const double StandardWidth = 256, EditingWidth = 456, CompactWidth = 80, AutoHideLipWidth = 96;
         const int MaxHistory = 10;
 
         readonly uint selfPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
@@ -110,7 +110,7 @@ namespace FlashCUA {
         readonly FrameworkElement contentArea, pill, pillInner, inputHost, chip;
         readonly TextBlock hint;
         readonly Border surface, ring;
-        readonly Button stop, close, mic, settingsBtn, dismiss;
+        readonly Button stop, close, mic, dismiss;
         readonly ShapePath resultIcon, microphone;
         readonly TextBox input, message;
         readonly DispatcherTimer fade = new DispatcherTimer();
@@ -217,7 +217,6 @@ namespace FlashCUA {
             close = Part<Button>("Close");
             stop = Part<Button>("Stop");
             mic = Part<Button>("Mic");
-            settingsBtn = Part<Button>("Settings");
             dismiss = Part<Button>("Dismiss");
             microphone = Part<ShapePath>("Microphone");
             resultIcon = Part<ShapePath>("ResultIcon");
@@ -311,20 +310,6 @@ namespace FlashCUA {
                 else window.Close();
             };
             mic.Click += delegate { ToggleVoice(); };
-            settingsBtn.Click += delegate {
-                menuOpenedExpanded = pill.ActualWidth > StandardWidth + 20 ||
-                                     (window.IsActive && input.IsKeyboardFocused) ||
-                                     input.Text.Length > 0;
-                menuOpen = true;
-                menu.PlacementTarget = settingsBtn;
-                menu.Placement = PlacementMode.Bottom;
-                menu.IsOpen = true;
-                if (!menu.IsOpen) {
-                    menuOpen = false;
-                    menuOpenedExpanded = false;
-                    UpdateVisualState();
-                }
-            };
             fade.Tick += delegate { Chip(""); };
             restoreClicks.Tick += delegate { PassClick(false); };
             dismiss.Click += delegate { Chip(""); GiveBack(); };
@@ -333,11 +318,26 @@ namespace FlashCUA {
             RebuildMenu();
         }
 
+        void OpenSettingsMenu() {
+            menuOpenedExpanded = pill.ActualWidth > StandardWidth + 20 ||
+                                 (window.IsActive && input.IsKeyboardFocused) ||
+                                 input.Text.Length > 0;
+            menuOpen = true;
+            menu.PlacementTarget = pill;
+            menu.Placement = PlacementMode.Bottom;
+            menu.IsOpen = true;
+            if (!menu.IsOpen) {
+                menuOpen = false;
+                menuOpenedExpanded = false;
+                menu.PlacementTarget = null;
+                menu.Placement = PlacementMode.MousePoint;
+                UpdateVisualState();
+            }
+        }
+
         void ApplyLocalizedStaticText() {
             hint.Text = T("컴퓨터에게 지시하기", "Control computer");
             AutomationProperties.SetName(input, hint.Text);
-            settingsBtn.ToolTip = T("설정", "Settings");
-            AutomationProperties.SetName(settingsBtn, (string)settingsBtn.ToolTip);
             stop.ToolTip = T("중지 (Esc)", "Stop (Esc)");
             AutomationProperties.SetName(stop, (string)stop.ToolTip);
             dismiss.ToolTip = T("닫기", "Dismiss");
@@ -1077,7 +1077,9 @@ namespace FlashCUA {
                 menu.Items.Add(entry);
 
             window.ContextMenu = menu;
+            pill.ContextMenu = menu;
             input.ContextMenu = menu;
+            mic.ContextMenu = menu;
             SyncMenuChecks();
         }
 
@@ -1547,7 +1549,10 @@ namespace FlashCUA {
         }
 
         void KeyDown(object sender, KeyEventArgs e) {
-            if (e.Key == Key.Escape) {
+            if (e.Key == Key.OemComma && Keyboard.Modifiers == ModifierKeys.Control) {
+                e.Handled = true;
+                OpenSettingsMenu();
+            } else if (e.Key == Key.Escape) {
                 e.Handled = true;
                 if (working || listening) Stop();
                 else { Chip(""); GiveBack(); }
@@ -1701,7 +1706,7 @@ namespace FlashCUA {
                     SyncMenuChecks();
                     if (!localMode && string.IsNullOrWhiteSpace(activeRelay) && string.IsNullOrWhiteSpace(connCfg.relay)) {
                         RestoreFromTray(focus: false);
-                        Chip(T("릴레이 미설정 — ⚙ → 연결 설정에서 서버 주소를 입력함", "Relay not set — open ⚙ → Connection"), "error", 0);
+                        Chip(T("릴레이 미설정 — 바 우클릭(또는 Ctrl+,) → 연결 설정에서 서버 주소를 입력함", "Relay not set — right-click the bar (or Ctrl+,) → Connection"), "error", 0);
                     }
                     break;
                 case "screens": Screens((IList)d["screens"], (int)d["selected"]); break;
@@ -1774,7 +1779,7 @@ namespace FlashCUA {
                     {
                         string errCode = d.ContainsKey("code") && d["code"] != null ? d["code"].ToString() : "";
                         string shownErr = errCode == "no_relay"
-                            ? T("릴레이 서버가 설정되지 않음 — ⚙ → 연결 설정에서 서버 주소를 입력함.", "No relay server configured — open ⚙ → Connection.")
+                            ? T("릴레이 서버가 설정되지 않음 — 바 우클릭(또는 Ctrl+,) → 연결 설정에서 서버 주소를 입력함.", "No relay server configured — right-click the bar (or Ctrl+,) → Connection.")
                             : text;
                         Chip(shownErr, "error", failed ? 0 : prefs.resultDurationSec);
                         if (prefs.soundOnDone) SystemSounds.Exclamation.Play();

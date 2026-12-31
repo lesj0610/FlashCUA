@@ -210,6 +210,10 @@ class Session:
         self._zoom_expect_act = None
         self._windows = None
         self._windows_by_frame = OrderedDict()
+        self._ui_elements = None
+        self._ui_by_frame = OrderedDict()
+        self._need_fresh_frame = False
+        self._need_fresh_deadline = 0.0
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
@@ -342,7 +346,13 @@ class Session:
         """Backends with a separate vision pass can start it here."""
         self.held = None
 
-    def _say(self, t, t_mac, text): self.said.append(text.strip()); self.sentences.append((t, t_mac)); self.resting = False; self.hold = 0; self.wake.set()
+    def _say(self, t, t_mac, text):
+        if self.resting:
+            # Waking from idle: wait briefly for a fresh screenshot rather than answering
+            # against stale history with frame=None if SAY beats FRAME on the wire.
+            self._need_fresh_frame = True
+            self._need_fresh_deadline = now() + 800.0
+        self.said.append(text.strip()); self.sentences.append((t, t_mac)); self.resting = False; self.hold = 0; self.wake.set()
 
     def heard(self, m):
         """a sentence from ears.py"""
@@ -355,7 +365,7 @@ class Session:
         if "utc_base_ms" in m: self.utc_base_ms = m["utc_base_ms"]
         if "clock" in m: self.utc_base_ms = m["clock"]  # also sent by older clients after a ping
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
-        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None; self._zoom_expect_act = None     # (the Mac lets go of everything held and takes the drawings away)
+        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None; self._zoom_expect_act = None; self._need_fresh_frame = False     # (the Mac lets go of everything held and takes the drawings away)
         if self.supports_zoom and "zoom" in m and isinstance(m["zoom"], dict):
             z = m["zoom"]
             jpg = z.get("jpg")
@@ -377,6 +387,13 @@ class Session:
                 self._windows_by_frame[w_frame] = m["windows"]
                 while len(self._windows_by_frame) > 32:
                     self._windows_by_frame.popitem(last=False)
+        if "ui_elements" in m and isinstance(m["ui_elements"], list):
+            self._ui_elements = m["ui_elements"]
+            u_frame = m.get("frame")
+            if isinstance(u_frame, int) and not isinstance(u_frame, bool):
+                self._ui_by_frame[u_frame] = m["ui_elements"]
+                while len(self._ui_by_frame) > 32:
+                    self._ui_by_frame.popitem(last=False)
         if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
         if "clock" in m or "did" in m:
             ev = dict(m, at=now())
@@ -392,7 +409,7 @@ class Session:
                 del self.done_at[oldest]
         if "options" in m: self.o.update(m["options"]); self._settings()
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
-        if not set(m).issubset({"windows", "frame"}):
+        if not set(m).issubset({"windows", "ui_elements", "frame"}):
             self.wake.set()
 
     def windows_for_frame(self, f):
@@ -405,6 +422,17 @@ class Session:
                     best = snap
             return best
         return self._windows
+
+    def ui_for_frame(self, f):
+        if f is None:
+            return None
+        if self._ui_by_frame:
+            best = None
+            for fn, snap in self._ui_by_frame.items():
+                if fn <= f.n:
+                    best = snap
+            return best
+        return self._ui_elements
 
     def _waiting_for_zoom(self):
         return (
@@ -423,6 +451,13 @@ class Session:
     def _select_turn(self, f, t, fresh):
         if f is None or self._waiting_for_zoom() or (self.resting and not self.said) or (not fresh and not self.said) or (t < self.hold and not self.said):
             return False, None
+        if self._need_fresh_frame:
+            if fresh:
+                self._need_fresh_frame = False
+            elif t < self._need_fresh_deadline:
+                return False, None
+            else:
+                self._need_fresh_frame = False
         return True, f if fresh else None
 
     async def run(self):
@@ -435,6 +470,8 @@ class Session:
                 wait_s = .5
                 if self._waiting_for_zoom():
                     wait_s = min(wait_s, max(.005, (self.need_at + 1500 - t) / 1e3))
+                elif self._need_fresh_frame and self.said:
+                    wait_s = min(wait_s, max(.005, (self._need_fresh_deadline - t) / 1e3))
                 elif t < self.hold and fresh and not self.resting:
                     wait_s = max(.001, (self.hold - t) / 1e3)
                 try: await asyncio.wait_for(self.wake.wait(), wait_s)
@@ -553,6 +590,8 @@ class Session:
         c.pending_zoom = zoom
         if hasattr(c, "current_windows"):
             c.current_windows = self.windows_for_frame(f)
+        if hasattr(c, "current_ui_elements"):
+            c.current_ui_elements = self.ui_for_frame(f)
         try:
             while True:
                 t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp); gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
@@ -575,6 +614,8 @@ class Session:
             c.pending_zoom = None
             if hasattr(c, "current_windows"):
                 c.current_windows = None
+            if hasattr(c, "current_ui_elements"):
+                c.current_ui_elements = None
         # Only a sentence, no program: it speaks to the user. Once it may have forgotten the program, and is told so; twice in a row it means that it has finished.
         # An answer with anything like a command in it is never that: it wants to go on, and only its form was wrong.
         kind = "" if self.stopped else closing(act[3]); self.prose = self.prose + 1 if kind == "sentence" else 0

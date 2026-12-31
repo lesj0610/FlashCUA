@@ -494,6 +494,11 @@ class Desk(Screen):
         self.scaled = None
         self.direct = None
         self._uia_busy = threading.Lock()
+        self._active_uia_busy = threading.Lock()
+        self._active_uia_lock = threading.Lock()
+        self._active_uia_cache = []
+        self._active_uia_fg = 0
+        self._active_uia_ts = 0.0
         self._crop_lock = threading.Lock()
         self._pending_crop = None
         self._wake_capture = None
@@ -813,6 +818,94 @@ class Desk(Screen):
         if not done.wait(timeout=max(0.05, float(timeout_s))):
             return []
         return result
+
+    def uia_active_elements(self, ignore_pid=0, *, force=False, wait_s=0.0):
+        """Return normalized (0..999) interactive UIA control centers for active window + monitor taskbar.
+
+        Runs off the capture thread with a single non-blocking worker guard so unresponsive apps
+        never stall capture or input.
+        """
+        try:
+            fn = api(
+                "uia_active_elements",
+                C.c_int,
+                W.HWND, W.LONG, W.LONG, W.LONG, W.LONG, W.DWORD, C.c_char_p, C.c_int,
+                dll=native(),
+            )
+        except (AttributeError, OSError):
+            return []
+
+        fg = int(foreground() or 0)
+        now_s = time.monotonic()
+        with self._active_uia_lock:
+            fg_changed = fg != self._active_uia_fg
+            stale = (now_s - self._active_uia_ts) >= 0.30
+            cached = list(self._active_uia_cache)
+
+        should_refresh = fg_changed or (force and stale) or (self._active_uia_ts == 0.0)
+        done = None
+        if should_refresh and self._active_uia_busy.acquire(blocking=False):
+            done = threading.Event()
+            mon_l, mon_t = int(self.left), int(self.top)
+            mon_r, mon_b = int(self.left + self.W), int(self.top + self.H)
+            denom_x = max(1, self.W - 1)
+            denom_y = max(1, self.H - 1)
+            pid = int(ignore_pid or 0)
+
+            def worker():
+                els = []
+                try:
+                    physical_pixels()
+                    buf = C.create_string_buffer(24576)
+                    n = fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, len(buf))
+                    if n > 0:
+                        text = buf.raw[:n].decode("utf-8", errors="replace")
+                        for line in text.splitlines():
+                            parts = line.split("\t", 5)
+                            if len(parts) != 6:
+                                continue
+                            try:
+                                el_l, el_t, el_r, el_b = (int(parts[i]) for i in range(4))
+                            except ValueError:
+                                continue
+                            cx = ((el_l + el_r) / 2.0) - mon_l
+                            cy = ((el_t + el_b) / 2.0) - mon_t
+                            if not (0.0 <= cx < self.W and 0.0 <= cy < self.H):
+                                continue
+                            name = " ".join(parts[5].split())[:60]
+                            if not name:
+                                continue
+                            els.append({
+                                "name": name,
+                                "kind": parts[4][:20] or "control",
+                                "x": max(0, min(999, round(cx * 999 / denom_x))),
+                                "y": max(0, min(999, round(cy * 999 / denom_y))),
+                            })
+                            if len(els) >= 40:
+                                break
+                except Exception:
+                    pass
+                finally:
+                    with self._active_uia_lock:
+                        self._active_uia_cache = els
+                        self._active_uia_fg = fg
+                        self._active_uia_ts = time.monotonic()
+                    done.set()
+                    self._active_uia_busy.release()
+
+            try:
+                threading.Thread(target=worker, name="uia-active", daemon=True).start()
+            except Exception:
+                self._active_uia_busy.release()
+                done = None
+
+        if done is not None and wait_s > 0.0:
+            done.wait(timeout=min(0.15, float(wait_s)))
+        with self._active_uia_lock:
+            if self._active_uia_fg != fg:
+                # Never leak stale controls from a previous foreground window onto the new window's frame.
+                return []
+            return list(self._active_uia_cache)
 
     def look_after_action(self, after=None):
         return self.look(after_action=True, after=after)
