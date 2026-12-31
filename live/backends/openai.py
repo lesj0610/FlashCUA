@@ -37,7 +37,7 @@ DEFAULTS = {
     "ahead": False,
     "prime": False,
     "shrink_ahead": False,
-    "settle_ms": 40,
+    "settle_ms": 250,
     "keep": [12, 24],
     "max_tokens": 1024,
 }
@@ -311,6 +311,22 @@ def _sanitize_window_context(raw: dict | None, units: tuple[int, int]) -> dict |
             max(0, min(uy, round(y2 * uy / 999.0))),
         ]
 
+    def _scale_point(pt):
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            return None
+        try:
+            fx, fy = float(pt[0]), float(pt[1])
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return None
+        cx = max(0.0, min(999.0, fx))
+        cy = max(0.0, min(999.0, fy))
+        return [
+            max(0, min(ux, round(cx * ux / 999.0))),
+            max(0, min(uy, round(cy * uy / 999.0))),
+        ]
+
     out: dict = {}
     act = raw.get("active")
     if isinstance(act, dict):
@@ -339,12 +355,18 @@ def _sanitize_window_context(raw: dict | None, units: tuple[int, int]) -> dict |
             scaled = _scale_rect(item.get("rect"))
             if not (app or title) or scaled is None:
                 continue
-            safe_vis.append({
+            vis_out = {
                 "app": app,
                 "title": title,
                 "rect": scaled,
                 "active": bool(item.get("active", False)),
-            })
+            }
+            if item.get("partially_covered"):
+                exposed_pt = _scale_point(item.get("click"))
+                if exposed_pt is not None:
+                    vis_out["partially_covered"] = True
+                    vis_out["exposed_click"] = exposed_pt
+            safe_vis.append(vis_out)
         out["visible"] = safe_vis
 
     other = raw.get("other")
@@ -407,6 +429,7 @@ class Context(session.Context):
         self._last_messages: list[dict] = []
         self.current_windows: dict | None = None
         self.current_ui_elements: list[dict] | None = None
+        self.current_os_feedback: str | None = None
         self.units: tuple[int, int] = (999, 999)
         self.max_image_edge: int = DEFAULT_MAX_IMAGE_EDGE
 
@@ -444,12 +467,14 @@ class Context(session.Context):
         if self.system:
             messages.append({"role": "system", "content": self.system})
 
-        def add_user(pic, shown, say_text, stamp_text, zoom=None, windows=None, ui_elements=None):
+        def add_user(pic, shown, say_text, stamp_text, zoom=None, windows=None, ui_elements=None, os_feedback=None):
             text_parts = []
             if pic is not None and not shown:
                 text_parts.append(COLLAPSED)
             if stamp_text:
                 text_parts.append(stamp_text)
+            if os_feedback and shown:
+                text_parts.append(os_feedback)
             if windows and shown:
                 safe_win = _sanitize_window_context(windows, self.units)
                 if safe_win:
@@ -541,6 +566,7 @@ class Context(session.Context):
                 zoom=self.pending_zoom,
                 windows=self.current_windows,
                 ui_elements=self.current_ui_elements,
+                os_feedback=self.current_os_feedback,
             )
         return messages
 
@@ -1006,11 +1032,18 @@ class Session(session.Session):
                 f"coordinate grid, live pointer crosshair ring, and OS UI element centers (when available), "
                 f"without moving the mouse. Always use the same full-screen coordinates as click! "
                 f"(0..{ux} x 0..{uy}) for zoom!/click!/move!/double!.\n"
-                f"PRECISION CLICK RULE: Before clicking any small/dense target (taskbar icons, system tray, "
-                f"narrow tabs/buttons, spreadsheet cells, ribbon controls, game/remote HUDs), OR immediately "
-                f"after any click that has no visible effect, call zoom!X1,Y1,X2,Y2 around that region FIRST "
-                f"instead of guessing or retrying the same coordinates. Read the exact center from the zoomed "
-                f"grid or UIA centers list, then click once accurately."
+                f"PRECISION CLICK RULE:\n"
+                f"- Always verify the OS foreground process line before acting; never mistake the currently "
+                f"focused window (e.g. a chat/agent window displaying your prompt) for a different target app.\n"
+                f"- When a visible target window has partially_covered=true, click its exposed_click [x,y] "
+                f"instead of the center of rect (which may be covered by a front window).\n"
+                f"- If OS state after click!(x,y) shows you focused the wrong app or stayed on the wrong app, "
+                f"NEVER click the same (x,y) again; use exposed_click, UIA control centers, or zoom!.\n"
+                f"- In OS search/launcher overlays, check UIA control kind/name (app/listitem vs filter tab "
+                f"like Settings/Documents) before clicking, or press Enter to launch the highlighted match.\n"
+                f"- Before clicking any small/dense target (taskbar icons, system tray, narrow tabs/buttons, "
+                f"spreadsheet cells, ribbon controls, game/remote HUDs) not listed in UIA controls, OR right "
+                f"after a click with no visible effect, call zoom!X1,Y1,X2,Y2 FIRST instead of guessing."
             )
             self.ctx.system = self.ctx.system + zoom_doc
             self.ctx.head = self.ctx.enc(self.ctx.system)

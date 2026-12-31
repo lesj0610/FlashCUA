@@ -214,6 +214,9 @@ class Session:
         self._ui_elements = None
         self._ui_last_frame = None
         self._ui_by_frame = OrderedDict()
+        self._uia_ms_by_frame = OrderedDict()
+        self._last_active_app = None
+        self._last_action_desc = None
         self._need_fresh_frame = False
         self._need_fresh_deadline = 0.0
         self._need_fresh_since_t = None
@@ -370,7 +373,7 @@ class Session:
         if "utc_base_ms" in m: self.utc_base_ms = m["utc_base_ms"]
         if "clock" in m: self.utc_base_ms = m["clock"]  # also sent by older clients after a ping
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
-        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None; self._zoom_expect_act = None; self._need_fresh_frame = False; self._need_fresh_since_t = None     # (the Mac lets go of everything held and takes the drawings away)
+        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None; self._zoom_expect_act = None; self._need_fresh_frame = False; self._need_fresh_since_t = None; self._last_active_app = None; self._last_action_desc = None     # (the Mac lets go of everything held and takes the drawings away)
         if self.supports_zoom and "zoom" in m and isinstance(m["zoom"], dict):
             z = m["zoom"]
             jpg = z.get("jpg")
@@ -427,6 +430,10 @@ class Session:
             self._ui_by_frame[u_frame] = self._ui_elements
             while len(self._ui_by_frame) > 32:
                 self._ui_by_frame.popitem(last=False)
+        if "uia_ms" in m and has_u_frame and isinstance(m["uia_ms"], (int, float)) and not isinstance(m["uia_ms"], bool):
+            self._uia_ms_by_frame[u_frame] = round(float(m["uia_ms"]), 1)
+            while len(self._uia_ms_by_frame) > 32:
+                self._uia_ms_by_frame.popitem(last=False)
         if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
         if "clock" in m or "did" in m:
             ev = dict(m, at=now())
@@ -442,7 +449,7 @@ class Session:
                 del self.done_at[oldest]
         if "options" in m: self.o.update(m["options"]); self._settings()
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
-        if not set(m).issubset({"windows", "win_same", "win_ref", "ui_elements", "ui_same", "ui_ref", "frame"}):
+        if not set(m).issubset({"windows", "win_same", "win_ref", "ui_elements", "ui_same", "ui_ref", "uia_ms", "frame"}):
             self.wake.set()
 
     def windows_for_frame(self, f):
@@ -612,10 +619,28 @@ class Session:
         self._pending_zoom = None
         self._zoom_expect_act = None
         c.pending_zoom = zoom
+        cur_win = self.windows_for_frame(f)
+        cur_ui = self.ui_for_frame(f)
+        cur_active_app = None
+        if isinstance(cur_win, dict) and isinstance(cur_win.get("active"), dict):
+            raw_app = " ".join(str(cur_win["active"].get("app") or "").split())[:40]
+            if raw_app:
+                cur_active_app = raw_app
+        os_feedback = None
+        if cur_active_app:
+            if self._last_action_desc:
+                if self._last_active_app and cur_active_app != self._last_active_app:
+                    os_feedback = f"OS state after {self._last_action_desc}: foreground changed {self._last_active_app} -> {cur_active_app}."
+                else:
+                    os_feedback = f"OS state after {self._last_action_desc}: foreground stayed {cur_active_app}."
+            else:
+                os_feedback = f"OS foreground process: {cur_active_app}."
         if hasattr(c, "current_windows"):
-            c.current_windows = self.windows_for_frame(f)
+            c.current_windows = cur_win
         if hasattr(c, "current_ui_elements"):
-            c.current_ui_elements = self.ui_for_frame(f)
+            c.current_ui_elements = cur_ui
+        if hasattr(c, "current_os_feedback"):
+            c.current_os_feedback = os_feedback
         try:
             while True:
                 t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp); gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
@@ -640,6 +665,8 @@ class Session:
                 c.current_windows = None
             if hasattr(c, "current_ui_elements"):
                 c.current_ui_elements = None
+            if hasattr(c, "current_os_feedback"):
+                c.current_os_feedback = None
         # Only a sentence, no program: it speaks to the user. Once it may have forgotten the program, and is told so; twice in a row it means that it has finished.
         # An answer with anything like a command in it is never that: it wants to go on, and only its form was wrong.
         kind = "" if self.stopped else closing(act[3]); self.prose = self.prose + 1 if kind == "sentence" else 0
@@ -664,9 +691,26 @@ class Session:
             self._zoom_expect_act = None
             self._pending_zoom = None
         if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None, zoom=zoom if self.supports_zoom else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
-        if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = not self.said
+        if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body):
+            self.resting = not self.said
+            self._last_active_app = None
+            self._last_action_desc = None
+        elif not self.stopped and not idle and not draw and evs:
+            ev_name, ev_arg = evs[0]
+            if ev_name in ("click", "double", "right", "middle", "move", "scroll"):
+                self._last_action_desc = f"{ev_name}!{ev_arg.strip()[:24]}"
+            elif ev_name in ("key", "chord"):
+                self._last_action_desc = f"{ev_name}!{ev_arg.strip()[:24]}"
+            else:
+                # Never echo free-form typed text (e.g. passwords) into OS feedback.
+                self._last_action_desc = f"{ev_name}!"
+            if cur_active_app:
+                self._last_active_app = cur_active_app
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
-        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, frame_size=[f.w, f.h] if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids) if out.prompt_tokens is None else out.prompt_tokens, say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
+        win_count = len(cur_win.get("visible") or []) if isinstance(cur_win, dict) else 0
+        ui_count = len(cur_ui) if isinstance(cur_ui, list) else 0
+        uia_ms = self._uia_ms_by_frame.get(f.n) if f is not None else None
+        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, frame_size=[f.w, f.h] if f else None, active_app=cur_active_app, win_count=win_count, ui_count=ui_count, uia_ms=uia_ms, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids) if out.prompt_tokens is None else out.prompt_tokens, say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
         wire_rec = {k: v for k, v in rec.items() if k not in ("jpg", "asked")}
         if self.o.get("dump", True): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)
         self.log.append(rec)

@@ -371,9 +371,9 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
     src = (LIVE / "win32desk.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     desk_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Desk")
-    method_names = {"foreground_hwnd", "uia_active_elements", "invalidate_ui_cache"}
+    method_names = {"foreground_hwnd", "_spawn_active_uia_worker", "uia_active_elements", "invalidate_ui_cache"}
     selected = [m for m in desk_cls.body if isinstance(m, ast.FunctionDef) and m.name in method_names]
-    assert len(selected) == 3
+    assert len(selected) == 4
 
     fake_clock = [100.0]
     fake_fg = [101]
@@ -413,6 +413,8 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
     d._active_uia_ts = 0.0
     d._active_uia_dirty = True
     d._active_uia_gen = 0
+    d._active_uia_done = None
+    d._active_uia_ms = 0.0
     d._resolve_active_uia_fn = lambda: fake_fn
 
     def wait_idle():
@@ -432,8 +434,7 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
         def start(self):
             self._target()
 
-    orig_thread = ns["threading"].Thread
-    ns["threading"] = types.SimpleNamespace(Thread=SyncThread, Lock=threading.Lock)
+    ns["threading"] = types.SimpleNamespace(Thread=SyncThread, Lock=threading.Lock, Event=threading.Event)
     worker_started.clear()
     worker_release.set()
     responses.append("100\t200\t300\t400\tbutton\tOldBtn\n")
@@ -479,16 +480,26 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
     fake_clock[0] = 100.50
     assert d.uia_active_elements(changed=False, expected_fg=101) == []
     # Once >= 0.30s elapses, pending dirty triggers refresh even though screen is now static,
-    # and the refresh-triggering call itself still returns [] even if worker finishes fast.
+    # and the refresh-triggering call itself still returns [] even with synchronous worker completion (Claude R4 L1).
     fake_clock[0] = 100.75
+    ns["threading"] = types.SimpleNamespace(Thread=SyncThread, Lock=threading.Lock, Event=threading.Event)
     worker_started.clear()
     worker_release.set()
     responses.append("500\t600\t700\t800\tbutton\tNewBtn\n")
     assert d.uia_active_elements(changed=False, expected_fg=101) == []
-    assert worker_started.wait(timeout=1.0)
-    wait_idle()
+    assert worker_started.is_set()
+    ns["threading"] = threading
     res2 = d.uia_active_elements(changed=False, expected_fg=101)
     assert len(res2) == 1 and res2[0]["name"] == "NewBtn"
+
+    # 2b. Settled-turn sync_wait_s > 0 (e.g. Turn 1 / post-action) returns completed controls directly
+    #     when foreground stays stable, bypassing the 0.30s background throttle.
+    fake_clock[0] = 100.80
+    worker_started.clear()
+    worker_release.set()
+    responses.append("300\t300\t400\t400\tbutton\tSettledBtn\n")
+    res_sync = d.uia_active_elements(changed=True, expected_fg=101, sync_wait_s=0.14)
+    assert len(res_sync) == 1 and res_sync[0]["name"] == "SettledBtn"
 
     # 3. Worker busy + mid-query foreground switch (101 -> 202) never commits or leaks 101's list
     fake_clock[0] = 101.15
@@ -528,7 +539,8 @@ def test_active_uia_new_foreground_slow_worker_commits_without_livelock():
     desk_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Desk")
     selected = [
         m for m in desk_cls.body
-        if isinstance(m, ast.FunctionDef) and m.name in {"foreground_hwnd", "uia_active_elements", "invalidate_ui_cache"}
+        if isinstance(m, ast.FunctionDef)
+        and m.name in {"foreground_hwnd", "_spawn_active_uia_worker", "uia_active_elements", "invalidate_ui_cache"}
     ]
     fake_clock = [100.0]
     fake_fg = [202]
@@ -564,6 +576,8 @@ def test_active_uia_new_foreground_slow_worker_commits_without_livelock():
     d._active_uia_ts = 0.0
     d._active_uia_dirty = True
     d._active_uia_gen = 0
+    d._active_uia_done = None
+    d._active_uia_ms = 0.0
     d._resolve_active_uia_fn = lambda: fake_fn
 
     # Tick 0 (0ms): new foreground 202 starts worker A (blocked for >1 tick)
@@ -604,14 +618,20 @@ def test_openai_ui_elements_sanitization_frame_binding_and_live_usage_flush(tmp_
     assert scaled[0]["x"] == round(444 * 1279 / 999)
     assert scaled[0]["y"] == round(468 * 735 / 999)
 
-    # Verify uia.cpp exports uia_active_elements with fail-closed password check, hit-test, and taskbar budget
+    # Verify uia.cpp exports uia_active_elements with single-IPC TreeScope_Subtree, fail-closed password check,
+    # XAML-aware hit-test, and dedicated taskbar budget
     uia_cpp = (LIVE / "uia.cpp").read_text(encoding="utf-8")
     assert "uia_active_elements" in uia_cpp
+    assert "TreeScope_Subtree" in uia_cpp
+    assert "CreateOrConditionFromNativeArray" in uia_cpp
     assert "UIA_IsPasswordPropertyId" in uia_cpp
     assert "FAILED(child->get_CachedIsPassword(&is_pwd)) || is_pwd" in uia_cpp
     assert "WindowFromPoint(center)" in uia_cpp
+    assert "GA_ROOTOWNER" in uia_cpp
+    assert "is_taskbar" in uia_cpp
     assert "tray_deadline" in uia_cpp
     assert "Shell_TrayWnd" in uia_cpp and "Shell_SecondaryTrayWnd" in uia_cpp
+    assert openai_backend.DEFAULTS["settle_ms"] == 250
 
     class FakeLink:
         def send(self, kind, data):
@@ -809,6 +829,138 @@ def test_openai_window_context_sanitization_and_injection():
         s._control(0.0, {"windows": {}, "frame": 6})
         s._control(0.0, {"win_same": True, "win_ref": 5, "frame": 7})
         assert s.windows_for_frame(f7) is None
+
+    import asyncio
+    asyncio.run(_run())
+
+
+def test_exposed_click_point_os_feedback_and_observability(tmp_path):
+    """Verify partially covered window exposed_click geometry, post-click OS feedback, privacy, and live log fields."""
+    # 1. Unoccluded window returns its center with partially_covered=False
+    pt, partial = desk.exposed_click_point((100, 100, 500, 400), [])
+    assert pt == (300, 250) and partial is False
+
+    # 2. Left side covered by a front window (like KakaoTalk [432..549] behind Game [0..498]):
+    #    exposed_click MUST land strictly inside the right exposed strip [498..549], never at covered center 468!
+    pt2, partial2 = desk.exposed_click_point((432, 208, 549, 653), [(0, 0, 498, 900)])
+    assert partial2 is True and pt2 is not None
+    assert 498 <= pt2[0] < 549 and 208 <= pt2[1] < 653
+
+    # 3. Completely occluded -> (None, True)
+    assert desk.exposed_click_point((100, 100, 300, 300), [(0, 0, 500, 500)]) == (None, True)
+
+    # 4. >256 fragment stress exercises _exposed_click_point_exact
+    strips = [(100 + i * 20, 100, 110 + i * 20, 400) for i in range(17)] + [
+        (100, 100 + j * 15, 500, 108 + j * 15) for j in range(17)
+    ]
+    pt_stress, partial_stress = desk.exposed_click_point((100, 100, 500, 400), strips)
+    assert partial_stress is True and pt_stress is not None
+    assert not any(ol <= pt_stress[0] < or_ and ot <= pt_stress[1] < ob for ol, ot, or_, ob in strips)
+
+    # 5. _sanitize_window_context preserves and scales partially_covered + click -> exposed_click
+    san = openai_backend._sanitize_window_context(
+        {
+            "active": {"app": "Game.exe", "title": "Game", "on_screen": True, "rect": [0, 0, 498, 900]},
+            "visible": [
+                {
+                    "app": "KakaoTalkUI.exe",
+                    "title": "KakaoTalk",
+                    "rect": [432, 208, 549, 653],
+                    "active": False,
+                    "partially_covered": True,
+                    "click": [524, 430],
+                },
+                {
+                    "app": "BadPt.exe",
+                    "title": "Bad",
+                    "rect": [10, 10, 200, 200],
+                    "active": False,
+                    "partially_covered": True,
+                    "click": [float("nan"), 100],
+                },
+            ],
+        },
+        (999, 999),
+    )
+    assert san["visible"][0]["partially_covered"] is True
+    assert san["visible"][0]["exposed_click"] == [524, 430]
+    assert "exposed_click" not in san["visible"][1]
+
+    # 6. End-to-end Session turns: Turn 1 shows OS foreground process, Turn 2 shows foreground change after click,
+    #    Turn 3 after type!"MySecretPass" never echoes typed text, and live log records active_app/win_count/ui_count/uia_ms.
+    class FakeLink:
+        def send(self, kind, data):
+            pass
+        def recv(self, ms):
+            return None
+        def rtt(self):
+            return 1.0
+
+    replies = [
+        '«click!468,231»',
+        '«type!"MySecretPass"»',
+        '«done!"ok"»',
+    ]
+    captured = []
+
+    class StubEngine:
+        context = 131072
+        reasoning_effort = "low"
+        profile = "mistral"
+        last_usage = {"cached": 100, "prompt": 500, "tokens": 10}
+        def _has_cached_or_inflight(self, f):
+            return True
+        async def generate(self, messages, max_tokens, sample, *, thinking=True, effort="low"):
+            captured.append(messages)
+            txt = replies.pop(0)
+            yield types.SimpleNamespace(
+                text=txt,
+                token_ids=[txt],
+                finished=True,
+                num_cached_tokens=100,
+                prompt_tokens=500,
+                answer_tokens=10,
+            )
+
+    async def _run():
+        engine = StubEngine()
+        _, frames = openai_backend.bind(engine, {})
+        s = openai_backend.Session(engine, FakeLink(), frames, {"zoom": False, "dump": False, "small": [], "settle_ms": 0, "effort": "off"})
+        s.closed = True
+        live_path = tmp_path / "active_session00001.json"
+        s._live_log_path = live_path
+
+        w1 = {"active": {"app": "Hermes.exe", "title": "Hermes Agent", "on_screen": True, "rect": [0, 0, 500, 500]}, "visible": [{"app": "Hermes.exe", "title": "Hermes Agent", "rect": [0, 0, 500, 500], "active": True}]}
+        w2 = {"active": {"app": "Game.exe", "title": "Game", "on_screen": True, "rect": [0, 0, 500, 900]}, "visible": [{"app": "Game.exe", "title": "Game", "rect": [0, 0, 500, 900], "active": True}]}
+        ui2 = [{"name": "Send", "kind": "button", "x": 647, "y": 637}]
+        s._control(0.0, {"windows": w1, "ui_elements": [], "frame": 1})
+        s._control(0.0, {"windows": w2, "ui_elements": ui2, "uia_ms": 18.5, "frame": 2})
+        s._control(0.0, {"windows": w2, "ui_elements": ui2, "uia_ms": 12.0, "frame": 3})
+
+        f1 = session.Frame(1, 100.0, 1760, 736, 0, "f1", None, 100.0, 1, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
+        f2 = session.Frame(2, 200.0, 1760, 736, 1, "f2", None, 200.0, 2, (468, 231), raw=b"\x00" * (1760 * 736 * 3))
+        f3 = session.Frame(3, 300.0, 1760, 736, 2, "f3", None, 300.0, 3, (468, 231), raw=b"\x00" * (1760 * 736 * 3))
+
+        await s.turn(f1)
+        await s.turn(f2)
+        await s.turn(f3)
+        if s.dumping:
+            await asyncio.gather(*s.dumping)
+
+        t1 = [p["text"] for p in captured[0][-1]["content"] if p.get("type") == "text"][0]
+        t2 = [p["text"] for p in captured[1][-1]["content"] if p.get("type") == "text"][0]
+        t3 = [p["text"] for p in captured[2][-1]["content"] if p.get("type") == "text"][0]
+        assert "OS foreground process: Hermes.exe." in t1
+        assert "OS state after click!468,231: foreground changed Hermes.exe -> Game.exe." in t2
+        assert "OS state after type!: foreground stayed Game.exe." in t3
+        assert "MySecretPass" not in t3
+        assert s.ctx.current_os_feedback is None
+
+        saved = json.loads(live_path.read_text(encoding="utf-8"))
+        assert saved[1]["active_app"] == "Game.exe"
+        assert saved[1]["win_count"] == 1
+        assert saved[1]["ui_count"] == 1
+        assert saved[1]["uia_ms"] == 18.5
 
     import asyncio
     asyncio.run(_run())

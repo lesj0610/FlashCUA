@@ -501,6 +501,8 @@ class Desk(Screen):
         self._active_uia_ts = 0.0
         self._active_uia_dirty = True
         self._active_uia_gen = 0
+        self._active_uia_done = None
+        self._active_uia_ms = 0.0
         self._active_uia_fn = False  # False = unresolved, None = unavailable, callable = loaded
         self._crop_lock = threading.Lock()
         self._pending_crop = None
@@ -648,7 +650,7 @@ class Desk(Screen):
 
     def window_context(self, ignore_pid=0, *, include_offscreen=None):
         """Enumerate foreground and visible top-level windows on this monitor via Win32 APIs (<1 ms)."""
-        from desk import rect_occluded
+        from desk import exposed_click_point, rect_occluded
         physical_pixels()
         if include_offscreen is None:
             include_offscreen = os.getenv("LIVE_OFFSCREEN_WINDOWS", "").strip().lower() in ("1", "true", "yes")
@@ -743,15 +745,25 @@ class Desk(Screen):
                 if rect_norm is not None:
                     active_info["rect"] = rect_norm
             if on_screen and rect_norm is not None:
+                exposed_pt, partially_covered = (
+                    exposed_click_point(inter, occluders) if inter is not None else (None, False)
+                )
                 if inter is not None and (exstyle & 0x00080020) != 0x00080020:  # exclude WS_EX_LAYERED | WS_EX_TRANSPARENT overlays
                     occluders.append(inter)
                 if len(visible) < 12:
-                    visible.append({
+                    vis_entry = {
                         "app": app,
                         "title": title,
                         "rect": rect_norm,
                         "active": is_fg,
-                    })
+                    }
+                    if partially_covered and exposed_pt is not None:
+                        vis_entry["partially_covered"] = True
+                        vis_entry["click"] = [
+                            max(0, min(999, round((exposed_pt[0] - mon_l) * 999 / denom_x))),
+                            max(0, min(999, round((exposed_pt[1] - mon_t) * 999 / denom_y))),
+                        ]
+                    visible.append(vis_entry)
             elif include_offscreen:
                 state = "minimized" if minimized else "other_monitor"
                 key = (app.lower(), title, state)
@@ -838,13 +850,87 @@ class Desk(Screen):
                 self._active_uia_fn = None
         return self._active_uia_fn
 
-    def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None):
+    def _spawn_active_uia_worker(self, fn, fg, ignore_pid, req_gen):
+        """Start one off-thread UIA query while holding self._active_uia_busy; returns Event or None."""
+        mon_l, mon_t = int(self.left), int(self.top)
+        mon_r, mon_b = int(self.left + self.W), int(self.top + self.H)
+        denom_x = max(1, self.W - 1)
+        denom_y = max(1, self.H - 1)
+        pid = int(ignore_pid or 0)
+        done_ev = threading.Event()
+        with self._active_uia_lock:
+            self._active_uia_done = done_ev
+
+        def worker():
+            t0 = time.monotonic()
+            els = []
+            valid = False
+            try:
+                physical_pixels()
+                buf = C.create_string_buffer(24576)
+                n = fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, len(buf))
+                # Only commit results if foreground stayed on fg throughout the UIA query.
+                if self.foreground_hwnd() == fg:
+                    valid = True
+                    if n > 0:
+                        text = buf.raw[:n].decode("utf-8", errors="replace")
+                        for line in text.splitlines():
+                            parts = line.split("\t", 5)
+                            if len(parts) != 6:
+                                continue
+                            try:
+                                el_l, el_t, el_r, el_b = (int(parts[i]) for i in range(4))
+                            except ValueError:
+                                continue
+                            cx = ((el_l + el_r) / 2.0) - mon_l
+                            cy = ((el_t + el_b) / 2.0) - mon_t
+                            if not (0.0 <= cx < self.W and 0.0 <= cy < self.H):
+                                continue
+                            name = " ".join(parts[5].split())[:60]
+                            if not name:
+                                continue
+                            els.append({
+                                "name": name,
+                                "kind": parts[4][:20] or "control",
+                                "x": max(0, min(999, round(cx * 999 / denom_x))),
+                                "y": max(0, min(999, round(cy * 999 / denom_y))),
+                            })
+                            if len(els) >= 40:
+                                break
+            except Exception:
+                pass
+            finally:
+                q_ms = round(max(0.0, (time.monotonic() - t0) * 1000.0), 1)
+                with self._active_uia_lock:
+                    if self._active_uia_fg == fg:
+                        self._active_uia_ts = time.monotonic()
+                        if valid and self._active_uia_gen == req_gen:
+                            self._active_uia_cache = els
+                            self._active_uia_ms = q_ms
+                            self._active_uia_dirty = False
+                    if getattr(self, "_active_uia_done", None) is done_ev:
+                        self._active_uia_done = None
+                done_ev.set()
+                self._active_uia_busy.release()
+
+        try:
+            threading.Thread(target=worker, name="uia-active", daemon=True).start()
+            return done_ev
+        except Exception:
+            with self._active_uia_lock:
+                if getattr(self, "_active_uia_done", None) is done_ev:
+                    self._active_uia_done = None
+            done_ev.set()
+            self._active_uia_busy.release()
+            return None
+
+    def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None, sync_wait_s=0.0):
         """Return normalized (0..999) interactive UIA control centers for active window + monitor taskbar.
 
-        Strictly non-blocking on the capture thread: schedules a single background worker when the
-        foreground window changes or the frame changes, expires stale coordinates immediately on UI
-        change, and returns cached controls only when the live foreground matches expected_fg and no
-        newer change invalidated the snapshot.
+        Background ticks use sync_wait_s=0.0 (strictly non-blocking; returns [] on any changed or
+        worker-spawning frame). Settled turn frames (initial frame / post-action settle) may pass a
+        bounded sync_wait_s (capped at 150 ms) to await off-thread completion; callers verify frame
+        pixel invariance across the query before attaching the returned coordinates.
         """
         fn = self._resolve_active_uia_fn()
         if fn is None:
@@ -860,6 +946,7 @@ class Desk(Screen):
 
         fg = fg_now
         now_s = time.monotonic()
+        wait_budget = max(0.0, min(0.15, float(sync_wait_s or 0.0)))
         with self._active_uia_lock:
             fg_changed = fg != self._active_uia_fg
             if fg_changed:
@@ -875,77 +962,44 @@ class Desk(Screen):
                 self._active_uia_gen += 1
             dirty = self._active_uia_dirty
             elapsed = now_s - self._active_uia_ts
-            can_start = dirty and (self._active_uia_ts == 0.0 or elapsed >= 0.30)
+            can_start = dirty and (wait_budget > 0.0 or self._active_uia_ts == 0.0 or elapsed >= 0.30)
             req_gen = self._active_uia_gen
 
         started_worker = False
+        wait_ev = None
         if can_start and self._active_uia_busy.acquire(blocking=False):
-            mon_l, mon_t = int(self.left), int(self.top)
-            mon_r, mon_b = int(self.left + self.W), int(self.top + self.H)
-            denom_x = max(1, self.W - 1)
-            denom_y = max(1, self.H - 1)
-            pid = int(ignore_pid or 0)
+            wait_ev = self._spawn_active_uia_worker(fn, fg, ignore_pid, req_gen)
+            started_worker = wait_ev is not None
+        elif wait_budget > 0.0 and dirty:
+            with self._active_uia_lock:
+                wait_ev = getattr(self, "_active_uia_done", None)
 
-            def worker():
-                els = []
-                valid = False
-                try:
-                    physical_pixels()
-                    buf = C.create_string_buffer(24576)
-                    n = fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, len(buf))
-                    # Only commit results if foreground stayed on fg throughout the UIA query.
-                    if self.foreground_hwnd() == fg:
-                        valid = True
-                        if n > 0:
-                            text = buf.raw[:n].decode("utf-8", errors="replace")
-                            for line in text.splitlines():
-                                parts = line.split("\t", 5)
-                                if len(parts) != 6:
-                                    continue
-                                try:
-                                    el_l, el_t, el_r, el_b = (int(parts[i]) for i in range(4))
-                                except ValueError:
-                                    continue
-                                cx = ((el_l + el_r) / 2.0) - mon_l
-                                cy = ((el_t + el_b) / 2.0) - mon_t
-                                if not (0.0 <= cx < self.W and 0.0 <= cy < self.H):
-                                    continue
-                                name = " ".join(parts[5].split())[:60]
-                                if not name:
-                                    continue
-                                els.append({
-                                    "name": name,
-                                    "kind": parts[4][:20] or "control",
-                                    "x": max(0, min(999, round(cx * 999 / denom_x))),
-                                    "y": max(0, min(999, round(cy * 999 / denom_y))),
-                                })
-                                if len(els) >= 40:
-                                    break
-                except Exception:
-                    pass
-                finally:
+        if wait_budget > 0.0 and wait_ev is not None:
+            deadline_w = time.monotonic() + wait_budget
+            wait_ev.wait(timeout=wait_budget)
+            if not started_worker:
+                rem = deadline_w - time.monotonic()
+                if rem > 0.015 and self.foreground_hwnd() == fg:
                     with self._active_uia_lock:
-                        if self._active_uia_fg == fg:
-                            self._active_uia_ts = time.monotonic()
-                            if valid and self._active_uia_gen == req_gen:
-                                self._active_uia_cache = els
-                                self._active_uia_dirty = False
-                    self._active_uia_busy.release()
+                        still_dirty = (
+                            self._active_uia_fg == fg
+                            and self._active_uia_dirty
+                            and self._active_uia_gen == req_gen
+                        )
+                    if still_dirty and self._active_uia_busy.acquire(blocking=False):
+                        wait_ev2 = self._spawn_active_uia_worker(fn, fg, ignore_pid, req_gen)
+                        if wait_ev2 is not None:
+                            started_worker = True
+                            wait_ev2.wait(timeout=max(0.005, deadline_w - time.monotonic()))
 
-            try:
-                threading.Thread(target=worker, name="uia-active", daemon=True).start()
-                started_worker = True
-            except Exception:
-                self._active_uia_busy.release()
-
-        # Never attach freshly queried controls to the frame that triggered the query (or any changed/fg-switch frame):
-        # return a completed snapshot only on a subsequent static frame with the same foreground window.
-        if started_worker or changed or fg_changed:
+        # For non-sync background frames, never attach newly queried controls to the triggering frame:
+        # return a completed snapshot only on a subsequent static frame with the same foreground.
+        if wait_budget <= 0.0 and (started_worker or changed or fg_changed):
             return []
         if self.foreground_hwnd() != fg:
             return []
         with self._active_uia_lock:
-            if self._active_uia_fg != fg or self._active_uia_dirty:
+            if self._active_uia_fg != fg or self._active_uia_dirty or self._active_uia_gen != req_gen:
                 return []
             return list(self._active_uia_cache)
 

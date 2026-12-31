@@ -143,6 +143,107 @@ def _rect_occluded_exact(rect, occluders):
     return True
 
 
+def _exposed_click_point_exact(rect, occluders):
+    """Exact coordinate-compressed fallback for >256 unoccluded fragments."""
+    l0, t0, r0, b0 = rect
+    clipped = []
+    xs = {l0, r0}
+    ys = {t0, b0}
+    for ol, ot, or_, ob in occluders:
+        cl, ct, cr, cb = max(l0, ol), max(t0, ot), min(r0, or_), min(b0, ob)
+        if cr > cl and cb > ct:
+            clipped.append((cl, ct, cr, cb))
+            xs.add(cl)
+            xs.add(cr)
+            ys.add(ct)
+            ys.add(cb)
+    if not clipped:
+        return ((l0 + r0) // 2, (t0 + b0) // 2), False
+    sx = sorted(xs)
+    sy = sorted(ys)
+    best_large = None  # (area, -y, -x, cx, cy)
+    best_any = None
+    for i in range(len(sx) - 1):
+        x1, x2 = sx[i], sx[i + 1]
+        for j in range(len(sy) - 1):
+            y1, y2 = sy[j], sy[j + 1]
+            if any(ol <= x1 and or_ >= x2 and ot <= y1 and ob >= y2 for ol, ot, or_, ob in clipped):
+                continue
+            w, h = x2 - x1, y2 - y1
+            area = w * h
+            cand = (area, -y1, -x1, (x1 + x2) // 2, (y1 + y2) // 2)
+            if w >= 16 and h >= 16:
+                if best_large is None or cand > best_large:
+                    best_large = cand
+            if w >= 2 and h >= 2:
+                if best_any is None or cand > best_any:
+                    best_any = cand
+    chosen = best_large or best_any
+    if chosen is None:
+        return None, True
+    return (chosen[3], chosen[4]), True
+
+
+def exposed_click_point(rect, occluders):
+    """Return ((cx, cy), partially_covered) strictly inside rect and outside all occluders.
+
+    Returns (None, True) if rect is completely occluded or has no clickable (>=2x2) fragment.
+    Prefers unoccluded fragments >=16x16 px by largest area so partially covered windows never
+    direct clicks into a front occluding window or a 1 px border sliver.
+    """
+    l0, t0, r0, b0 = rect
+    if r0 <= l0 or b0 <= t0:
+        return None, True
+    overlapping = []
+    for ol, ot, or_, ob in occluders:
+        if or_ <= ol or ob <= ot:
+            continue
+        if or_ <= l0 or ol >= r0 or ob <= t0 or ot >= b0:
+            continue
+        if ol <= l0 and ot <= t0 and or_ >= r0 and ob >= b0:
+            return None, True
+        overlapping.append((ol, ot, or_, ob))
+    if not overlapping:
+        return ((l0 + r0) // 2, (t0 + b0) // 2), False
+    pieces = [(l0, t0, r0, b0)]
+    for ol, ot, or_, ob in overlapping:
+        nxt = []
+        for l, t, r, b in pieces:
+            if or_ <= l or ol >= r or ob <= t or ot >= b:
+                nxt.append((l, t, r, b))
+                continue
+            if ot > t:
+                nxt.append((l, t, r, ot))
+            if ob < b:
+                nxt.append((l, ob, r, b))
+            mid_t, mid_b = max(t, ot), min(b, ob)
+            if ol > l:
+                nxt.append((l, mid_t, ol, mid_b))
+            if or_ < r:
+                nxt.append((or_, mid_t, r, mid_b))
+        pieces = nxt
+        if not pieces:
+            return None, True
+        if len(pieces) > 256:
+            return _exposed_click_point_exact(rect, overlapping)
+    best_large = None
+    best_any = None
+    for l, t, r, b in pieces:
+        w, h = r - l, b - t
+        area = w * h
+        cand = (area, -t, -l, (l + r) // 2, (t + b) // 2)
+        if w >= 16 and h >= 16:
+            if best_large is None or cand > best_large:
+                best_large = cand
+        if w >= 2 and h >= 2:
+            if best_any is None or cand > best_any:
+                best_any = cand
+    chosen = best_large or best_any
+    if chosen is None:
+        return None, True
+    return (chosen[3], chosen[4]), True
+
+
 def rect_occluded(rect, occluders):
     """Return True iff rect (l, t, r, b) is completely covered by the union of occluders."""
     l0, t0, r0, b0 = rect
@@ -201,7 +302,7 @@ class Screen:
         """Return an opaque foreground window identifier for capture consistency checks, or None."""
         return None
 
-    def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None):
+    def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None, sync_wait_s=0.0):
         """Return compact normalized (0..999) interactive UIA controls for active window + taskbar."""
         return []
 

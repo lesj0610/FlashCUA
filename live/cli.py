@@ -574,9 +574,10 @@ class Run:
                 # acknowledge actions already complete when this look started.
                 acted, drawn = self.acted, self.drawn
                 requested = self.ms()
+                just_acted = (drawn != last_drawn)
                 fg_before = fg_hwnd_fn() if (not self.local and callable(fg_hwnd_fn)) else None
                 try:
-                    if drawn == last_drawn:
+                    if not just_acted:
                         cur, taken = self.desk.look()
                     elif self.local:
                         cur, taken = self.desk.look_after_action(drawn - self.settle)
@@ -622,6 +623,7 @@ class Run:
                             ctrl_payload["win_same"] = True
                             ctrl_payload["win_ref"] = last_win_frame
                     if callable(ui_els_fn):
+                        want_sync_uia = bool(fg_stable and (n == 0 or just_acted))
                         if not fg_stable:
                             inv = getattr(self.desk, "invalidate_ui_cache", None)
                             if callable(inv):
@@ -633,7 +635,52 @@ class Run:
                                     ignore_pid=ignore_pid,
                                     changed=bool(n == 0 or win_changed or share > 0),
                                     expected_fg=fg_after,
+                                    sync_wait_s=0.14 if want_sync_uia else 0.0,
                                 )
+                            except TypeError:
+                                try:
+                                    ui_els = ui_els_fn(
+                                        ignore_pid=ignore_pid,
+                                        changed=bool(n == 0 or win_changed or share > 0),
+                                        expected_fg=fg_after,
+                                    )
+                                except Exception:
+                                    ui_els = []
+                            except Exception:
+                                ui_els = []
+                        # Atomicity guard for synchronous settled-turn UIA: verify pixels AND foreground
+                        # stayed invariant across the UIA query so post-move coordinates never attach to
+                        # a pre-move screenshot.
+                        if want_sync_uia and isinstance(ui_els, list) and ui_els:
+                            try:
+                                cur2, taken2 = self.desk.look()
+                                fg_post_uia = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
+                                moved = (fg_post_uia != fg_after)
+                                if not moved and cur2 is not cur:
+                                    _, _, diff_share = delta_frame(cur2, cur, "x", "y")
+                                    moved = diff_share > 0
+                                if moved:
+                                    cur, taken = cur2, taken2
+                                    tc = self.ms(taken)
+                                    captured = self.ms()
+                                    if prev is None or self.resync:
+                                        payload, b, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False
+                                    elif cur is prev:
+                                        payload, b, share = b"", base, 0
+                                    else:
+                                        _, payload, share = delta_frame(cur, prev, "x", "y"); b = base
+                                        if share == 0:
+                                            payload = b""
+                                    inv = getattr(self.desk, "invalidate_ui_cache", None)
+                                    if callable(inv):
+                                        inv()
+                                    ui_els = []
+                                    if fg_post_uia != fg_after and callable(win_ctx_fn):
+                                        last_win_ctx = {}
+                                        last_win_frame = n
+                                        ctrl_payload["windows"] = {}
+                                        ctrl_payload.pop("win_same", None)
+                                        ctrl_payload.pop("win_ref", None)
                             except Exception:
                                 ui_els = []
                         if isinstance(ui_els, list):
@@ -644,7 +691,12 @@ class Run:
                             elif ui_els and last_ui_frame is not None:
                                 ctrl_payload["ui_same"] = True
                                 ctrl_payload["ui_ref"] = last_ui_frame
+                            if ui_els:
+                                uia_ms = getattr(self.desk, "_active_uia_ms", None)
+                                if isinstance(uia_ms, (int, float)):
+                                    ctrl_payload["uia_ms"] = round(float(uia_ms), 1)
                     if ctrl_payload:
+                        if not self.capturing(): continue
                         ctrl_payload["frame"] = n
                         self.link.send(wire.CTRL, wire.ctrl(**ctrl_payload))
                 p = self.desk.pointer(); x, y = (wire.OFF, wire.OFF) if p is None else (int(p[0] / max(1, self.desk.W - 1) * 999), int(p[1] / max(1, self.desk.H - 1) * 999))

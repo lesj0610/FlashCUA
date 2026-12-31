@@ -12,7 +12,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <deque>
 #include <string>
 #include <vector>
 
@@ -291,112 +290,160 @@ void append_unique_element(std::vector<FoundElement>& found, FoundElement&& item
     if (!dup) found.push_back(std::move(item));
 }
 
-void collect_bounded_bfs(
+bool build_interactive_condition(
+    IUIAutomation* uia,
+    IUIAutomationCondition* ctrl_cond,
+    ComPtr<IUIAutomationCondition>& out_cond
+) {
+    static const CONTROLTYPEID kInteractiveTypes[] = {
+        UIA_ButtonControlTypeId,
+        UIA_SplitButtonControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_ListItemControlTypeId,
+        UIA_TreeItemControlTypeId,
+        UIA_EditControlTypeId,
+        UIA_CheckBoxControlTypeId,
+        UIA_RadioButtonControlTypeId,
+        UIA_ComboBoxControlTypeId,
+        UIA_HyperlinkControlTypeId,
+    };
+    std::vector<ComPtr<IUIAutomationCondition>> holders;
+    std::vector<IUIAutomationCondition*> raw;
+    holders.reserve(sizeof(kInteractiveTypes) / sizeof(kInteractiveTypes[0]));
+    raw.reserve(sizeof(kInteractiveTypes) / sizeof(kInteractiveTypes[0]));
+    for (CONTROLTYPEID ctype : kInteractiveTypes) {
+        VARIANT v{};
+        v.vt = VT_I4;
+        v.lVal = static_cast<LONG>(ctype);
+        ComPtr<IUIAutomationCondition> c;
+        if (SUCCEEDED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, c.GetAddressOf())) && c) {
+            raw.push_back(c.Get());
+            holders.push_back(std::move(c));
+        }
+    }
+    if (raw.empty()) return false;
+    ComPtr<IUIAutomationCondition> or_cond;
+    if (FAILED(uia->CreateOrConditionFromNativeArray(raw.data(), static_cast<int>(raw.size()), or_cond.GetAddressOf())) || !or_cond) {
+        return false;
+    }
+    if (ctrl_cond) {
+        if (SUCCEEDED(uia->CreateAndCondition(ctrl_cond, or_cond.Get(), out_cond.GetAddressOf())) && out_cond) {
+            return true;
+        }
+    }
+    out_cond = std::move(or_cond);
+    return true;
+}
+
+void collect_subtree_interactive(
     HWND root_hwnd,
     IUIAutomationElement* root,
-    IUIAutomationCondition* ctrl_cond,
+    IUIAutomationCondition* interactive_cond,
     IUIAutomationCacheRequest* cache_req,
     LONG mon_l, LONG mon_t, LONG mon_r, LONG mon_b,
     DWORD ignore_pid,
+    bool is_taskbar,
     ULONGLONG deadline,
     size_t max_found,
-    int max_depth,
-    int max_visits,
+    int max_scan,
     std::vector<FoundElement>& found
 ) {
-    if (!root || !root_hwnd || found.size() >= max_found) return;
+    if (!root || !root_hwnd || !interactive_cond || found.size() >= max_found) return;
+    if (GetTickCount64() >= deadline) return;
+
     HWND expected_root = GetAncestor(root_hwnd, GA_ROOT);
     if (!expected_root) expected_root = root_hwnd;
-    struct Node {
-        ComPtr<IUIAutomationElement> elem;
-        int depth;
-    };
-    std::deque<Node> q;
-    q.push_back({root, 0});
-    int visits = 0;
+    DWORD expected_pid = 0;
+    GetWindowThreadProcessId(root_hwnd, &expected_pid);
 
-    while (!q.empty() && found.size() < max_found && visits < max_visits) {
+    // Single cross-process TreeScope_Subtree FindAllBuildCache reaches deep UI trees
+    // (Windows 11 Start/Search XAML, Electron, Chromium, Office) in one IPC call.
+    ComPtr<IUIAutomationElementArray> matches;
+    if (FAILED(root->FindAllBuildCache(TreeScope_Subtree, interactive_cond, cache_req, matches.GetAddressOf())) || !matches) {
+        return;
+    }
+    int len = 0;
+    if (FAILED(matches->get_Length(&len)) || len <= 0) return;
+
+    const int limit = std::min(len, max_scan);
+    for (int i = 0; i < limit && found.size() < max_found; ++i) {
         if (GetTickCount64() >= deadline) break;
-        Node cur = std::move(q.front());
-        q.pop_front();
-        ++visits;
+        ComPtr<IUIAutomationElement> child;
+        if (FAILED(matches->GetElement(i, child.GetAddressOf())) || !child) continue;
 
-        if (cur.depth >= max_depth) continue;
-        ComPtr<IUIAutomationElementArray> children;
-        if (FAILED(cur.elem->FindAllBuildCache(TreeScope_Children, ctrl_cond, cache_req, children.GetAddressOf())) || !children) {
+        int pid = 0;
+        if (SUCCEEDED(child->get_CachedProcessId(&pid)) && ignore_pid != 0 && static_cast<DWORD>(pid) == ignore_pid) {
             continue;
         }
-        int len = 0;
-        if (FAILED(children->get_Length(&len)) || len <= 0) continue;
-        const int limit = std::min(len, 64);
-        for (int i = 0; i < limit && found.size() < max_found; ++i) {
-            if (GetTickCount64() >= deadline) break;
-            ComPtr<IUIAutomationElement> child;
-            if (FAILED(children->GetElement(i, child.GetAddressOf())) || !child) continue;
-
-            int pid = 0;
-            if (SUCCEEDED(child->get_CachedProcessId(&pid)) && ignore_pid != 0 && static_cast<DWORD>(pid) == ignore_pid) {
-                continue;
-            }
-            BOOL offscreen = FALSE;
-            if (SUCCEEDED(child->get_CachedIsOffscreen(&offscreen)) && offscreen) {
-                continue;
-            }
-            // Fail-closed on password check: if property query fails, skip the control.
-            BOOL is_pwd = TRUE;
-            if (FAILED(child->get_CachedIsPassword(&is_pwd)) || is_pwd) {
-                continue;
-            }
-            RECT rc{};
-            const bool has_rc = SUCCEEDED(child->get_CachedBoundingRectangle(&rc)) &&
-                                rc.right > rc.left && rc.bottom > rc.top;
-            if (has_rc && !rect_intersects(rc, mon_l, mon_t, mon_r, mon_b)) {
-                continue;
-            }
-
-            CONTROLTYPEID ctype = 0;
-            child->get_CachedControlType(&ctype);
-            BOOL enabled = TRUE;
-            child->get_CachedIsEnabled(&enabled);
-
-            if (enabled && has_rc && is_interactive_control(ctype)) {
-                const LONG rw = rc.right - rc.left;
-                const LONG rh = rc.bottom - rc.top;
-                // Exclude giant container widgets while keeping real buttons, tabs, edits, menu/list items.
-                if (rw >= 6 && rh >= 6 && !(rw > 900 && rh > 420)) {
-                    // Verify the element center is not occluded by another window above root_hwnd.
-                    POINT center{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
-                    HWND hit = WindowFromPoint(center);
-                    HWND hit_root = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
-                    if (!hit_root) hit_root = hit;
-                    if (hit_root == expected_root) {
-                        BSTR bname = nullptr;
-                        std::string name;
-                        if (SUCCEEDED(child->get_CachedName(&bname)) && bname) {
-                            name = bstr_to_utf8_clean(bname);
-                            SysFreeString(bname);
-                        }
-                        if (!name.empty()) {
-                            FoundElement item{rc.left, rc.top, rc.right, rc.bottom, control_kind(ctype), std::move(name)};
-                            append_unique_element(found, std::move(item));
-                        }
-                    }
-                }
-            }
-
-            if (enabled && cur.depth + 1 < max_depth && static_cast<int>(q.size()) < max_visits) {
-                q.push_back({std::move(child), cur.depth + 1});
-            }
+        BOOL offscreen = FALSE;
+        if (SUCCEEDED(child->get_CachedIsOffscreen(&offscreen)) && offscreen) {
+            continue;
         }
+        // Fail-closed on password check: if property query fails, skip the control.
+        BOOL is_pwd = TRUE;
+        if (FAILED(child->get_CachedIsPassword(&is_pwd)) || is_pwd) {
+            continue;
+        }
+        BOOL enabled = FALSE;
+        if (FAILED(child->get_CachedIsEnabled(&enabled)) || !enabled) {
+            continue;
+        }
+        RECT rc{};
+        if (FAILED(child->get_CachedBoundingRectangle(&rc)) || rc.right <= rc.left || rc.bottom <= rc.top) {
+            continue;
+        }
+        if (!rect_intersects(rc, mon_l, mon_t, mon_r, mon_b)) {
+            continue;
+        }
+        CONTROLTYPEID ctype = 0;
+        if (FAILED(child->get_CachedControlType(&ctype)) || !is_interactive_control(ctype)) {
+            continue;
+        }
+        const LONG rw = rc.right - rc.left;
+        const LONG rh = rc.bottom - rc.top;
+        // Exclude tiny/degenerate widgets and giant container surfaces.
+        if (rw < 6 || rh < 6 || (rw > 900 && rh > 420)) {
+            continue;
+        }
+
+        // Verify the element center is not occluded by another window above root_hwnd.
+        POINT center{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+        HWND hit = WindowFromPoint(center);
+        HWND hit_root = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
+        if (!hit_root) hit_root = hit;
+        HWND hit_owner = hit ? GetAncestor(hit, GA_ROOTOWNER) : nullptr;
+        bool visible_hit = (hit_root == expected_root) || (hit_owner == expected_root);
+        if (!visible_hit && !is_taskbar && hit && expected_pid != 0) {
+            DWORD hit_pid = 0;
+            GetWindowThreadProcessId(hit, &hit_pid);
+            // Allow same-process XAML/CoreWindow island hosts (e.g. Windows 11 Start/Search)
+            // while still rejecting any other process's window occluding this control.
+            visible_hit = (hit_pid == expected_pid);
+        }
+        if (!visible_hit) {
+            continue;
+        }
+
+        BSTR bname = nullptr;
+        std::string name;
+        if (SUCCEEDED(child->get_CachedName(&bname)) && bname) {
+            name = bstr_to_utf8_clean(bname);
+            SysFreeString(bname);
+        }
+        if (name.empty()) continue;
+
+        FoundElement item{rc.left, rc.top, rc.right, rc.bottom, control_kind(ctype), std::move(name)};
+        append_unique_element(found, std::move(item));
     }
 }
 
 }  // namespace
 
 // Collect interactive UIA controls from the foreground window (if intersecting the active monitor)
-// and from the monitor's taskbar via bounded cached BFS (soft 100 ms loop budget: 70 ms foreground
-// + 30 ms taskbar between COM calls, with 60 ms COM connection/transaction timeouts; callers invoke
-// this off the capture thread).
+// and from the monitor's taskbar via single-IPC TreeScope_Subtree FindAllBuildCache queries
+// (soft 100 ms loop budget: 70 ms foreground + 30 ms taskbar, with 60 ms COM timeouts; callers
+// invoke this off the capture thread).
 // Writes UTF-8 TSV lines: "left\ttop\tright\tbottom\tkind\tname\n".
 extern "C" __declspec(dllexport) int uia_active_elements(
     HWND fg_hwnd,
@@ -433,8 +480,10 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                 uia2->put_TransactionTimeout(60);
             }
             ComPtr<IUIAutomationCondition> ctrl_cond;
+            ComPtr<IUIAutomationCondition> interactive_cond;
             ComPtr<IUIAutomationCacheRequest> cache_req;
             if (SUCCEEDED(uia->get_ControlViewCondition(ctrl_cond.GetAddressOf())) && ctrl_cond &&
+                build_interactive_condition(uia.Get(), ctrl_cond.Get(), interactive_cond) &&
                 SUCCEEDED(uia->CreateCacheRequest(cache_req.GetAddressOf())) && cache_req) {
                 cache_req->AddProperty(UIA_NamePropertyId);
                 cache_req->AddProperty(UIA_ControlTypePropertyId);
@@ -458,10 +507,10 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                         rect_intersects(fg_rc, mon_l, mon_t, mon_r, mon_b)) {
                         ComPtr<IUIAutomationElement> fg_root;
                         if (SUCCEEDED(uia->ElementFromHandle(fg_hwnd, fg_root.GetAddressOf())) && fg_root) {
-                            collect_bounded_bfs(
-                                fg_hwnd, fg_root.Get(), ctrl_cond.Get(), cache_req.Get(),
+                            collect_subtree_interactive(
+                                fg_hwnd, fg_root.Get(), interactive_cond.Get(), cache_req.Get(),
                                 mon_l, mon_t, mon_r, mon_b, ignore_pid,
-                                fg_deadline, 28, 6, 180, found
+                                /*is_taskbar=*/false, fg_deadline, 28, 400, found
                             );
                         }
                     }
@@ -481,10 +530,10 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                         }
                         ComPtr<IUIAutomationElement> tray_root;
                         if (SUCCEEDED(uia->ElementFromHandle(tray, tray_root.GetAddressOf())) && tray_root) {
-                            collect_bounded_bfs(
-                                tray, tray_root.Get(), ctrl_cond.Get(), cache_req.Get(),
+                            collect_subtree_interactive(
+                                tray, tray_root.Get(), interactive_cond.Get(), cache_req.Get(),
                                 mon_l, mon_t, mon_r, mon_b, ignore_pid,
-                                tray_deadline, 40, 5, 120, found
+                                /*is_taskbar=*/true, tray_deadline, 40, 200, found
                             );
                         }
                     }
