@@ -149,6 +149,36 @@ extern "C" __declspec(dllexport) HRESULT filter_gdi(WindowFilter* f, HDC dc, int
     return f->refresh();
 }
 
+extern "C" __declspec(dllexport) HRESULT filter_gdi_rect(WindowFilter* f, HDC dc, int x, int y, int width, int height) {
+    if (!f || !dc || width <= 0 || height <= 0) return E_INVALIDARG;
+    const RECT savedMonitor = f->monitor;
+    const RECT savedPrevious = f->previous;
+    const RECT savedCurrent = f->current;
+    ID3D11DeviceContext* savedCtx = f->context;
+    ID3D11Texture2D* savedTex = f->texture;
+    HDC savedGdi = f->gdi;
+    const int savedOutW = f->outWidth;
+    const int savedOutH = f->outHeight;
+    f->monitor = {x, y, x + width, y + height};
+    f->previous = {};
+    f->current = {};
+    f->context = nullptr;
+    f->texture = nullptr;
+    f->gdi = dc;
+    f->outWidth = width;
+    f->outHeight = height;
+    HRESULT hr = f->refresh();
+    f->monitor = savedMonitor;
+    f->previous = savedPrevious;
+    f->current = savedCurrent;
+    f->context = savedCtx;
+    f->texture = savedTex;
+    f->gdi = savedGdi;
+    f->outWidth = savedOutW;
+    f->outHeight = savedOutH;
+    return hr;
+}
+
 extern "C" __declspec(dllexport) void filter_close(WindowFilter* f) {
     delete f;
 }

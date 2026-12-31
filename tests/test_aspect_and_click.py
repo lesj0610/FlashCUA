@@ -217,3 +217,19 @@ def test_session_flush_live_log_writes_compact_atomic_json(tmp_path):
     assert loaded[0] == {"n": 1, "text": "«click!500,500»"}
     assert "jpg" not in loaded[0] and "asked" not in loaded[0]
     assert loaded[1] == {"did": 1, "at": 123.4}
+
+
+def test_win32desk_grab_crop_never_spawns_second_window_filter():
+    """Regression test for HRESULT 0x80070032 when zoom! opened a second WindowFilter on the hands thread."""
+    src = (LIVE / "win32desk.py").read_text(encoding="utf-8")
+    hdr = (LIVE / "window_filter.h").read_text(encoding="utf-8")
+    assert "filter_gdi_rect" in hdr
+    assert "savedCurrent = f->current;" in hdr
+    assert "panel_overlaps_rect" in src
+    assert "_service_pending_crop" in src
+    # Ensure grab_crop itself does not instantiate a second WindowFilter(...)
+    start = src.index("def grab_crop(")
+    end = src.index("def uia_elements(", start)
+    grab_crop_body = src[start:end]
+    assert "WindowFilter(" not in grab_crop_body
+

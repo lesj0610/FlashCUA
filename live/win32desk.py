@@ -55,6 +55,11 @@ key_state = api("GetAsyncKeyState", C.c_short, C.c_int)
 window_at = api("WindowFromPoint", W.HWND, W.POINT)
 ancestor = api("GetAncestor", W.HWND, W.HWND, W.UINT)
 client_rect = api("GetClientRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+window_rect = api("GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+is_window_visible = api("IsWindowVisible", W.BOOL, W.HWND)
+is_iconic = api("IsIconic", W.BOOL, W.HWND)
+WNDENUMPROC = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+enum_thread_windows = api("EnumThreadWindows", W.BOOL, W.DWORD, WNDENUMPROC, W.LPARAM)
 to_screen = api("ClientToScreen", W.BOOL, W.HWND, C.POINTER(W.POINT))
 window_thread = api("GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
 layout = api("GetKeyboardLayout", W.HANDLE, W.DWORD)
@@ -143,6 +148,10 @@ class WindowFilter:
         handle = C.c_void_p
         create = api("filter_open", C.c_long, W.HWND, *([C.c_int] * 4), C.POINTER(handle), dll=dll)
         self.gdi = api("filter_gdi", C.c_long, handle, W.HDC, C.c_int, C.c_int, dll=dll)
+        try:
+            self.gdi_rect = api("filter_gdi_rect", C.c_long, handle, W.HDC, *([C.c_int] * 4), dll=dll)
+        except AttributeError:
+            self.gdi_rect = None
         self.free = api("filter_close", None, handle, dll=dll)
         self.handle = handle()
         self.check(create(panel, *box, C.byref(self.handle)))
@@ -414,12 +423,40 @@ class ScaledCapture:
             self.pixels = (C.c_ubyte * (4 * w * h)).from_address(ptr.value)
             self.close = cleanup.pop_all().close
 
-    def grab(self, box, window_filter=None):
+    def grab(self, box, window_filter=None, *, crop_rect=False):
         self.check(self.stretch(self.dest, 0, 0, *self.size, self.screen, *box, 0x40CC0020))  # SRCCOPY | CAPTUREBLT
         if window_filter:
-            window_filter.check(window_filter.gdi(window_filter.handle, self.dest, *self.size))
+            if crop_rect and getattr(window_filter, "gdi_rect", None) is not None:
+                window_filter.check(window_filter.gdi_rect(window_filter.handle, self.dest, *box))
+            else:
+                window_filter.check(window_filter.gdi(window_filter.handle, self.dest, *self.size))
         self.check(self.flush())
         return Image.frombuffer("RGB", self.size, self.pixels, "raw", "BGRX", 0, 1)
+
+
+def panel_overlaps_rect(panel_hwnd, vx, vy, width, height):
+    """Return True if any visible non-iconic window on the panel UI thread overlaps (vx, vy, width, height)."""
+    if not panel_hwnd or width <= 0 or height <= 0:
+        return False
+    tid = window_thread(panel_hwnd, None)
+    if not tid:
+        return False
+    rx1, ry1, rx2, ry2 = int(vx), int(vy), int(vx + width), int(vy + height)
+    overlaps = [False]
+
+    def _cb(hwnd, _lparam):
+        if not is_window_visible(hwnd) or is_iconic(hwnd):
+            return True
+        rc = W.RECT()
+        if window_rect(hwnd, C.byref(rc)):
+            if rc.left < rx2 and rc.right > rx1 and rc.top < ry2 and rc.bottom > ry1:
+                overlaps[0] = True
+                return False
+        return True
+
+    cb = WNDENUMPROC(_cb)
+    enum_thread_windows(tid, cb, 0)
+    return overlaps[0]
 
 
 class Desk(Screen):
@@ -439,6 +476,8 @@ class Desk(Screen):
         self.scaled = None
         self.direct = None
         self._uia_busy = threading.Lock()
+        self._crop_lock = threading.Lock()
+        self._pending_crop = None
         self.backend = os.getenv("LIVE_CAPTURE", "auto").lower()
         if self.backend not in ("auto", "wgc", "dxgi", "gdi"):
             raise ValueError("LIVE_CAPTURE must be auto, wgc, dxgi or gdi")
@@ -477,27 +516,58 @@ class Desk(Screen):
         self.check()
         return Image.frombuffer("RGB", s.size, s.raw, "raw", "BGRX", 0, 1)
 
-    def grab_crop(self, x1, y1, x2, y2):
-        """Thread-safe native-pixel sub-rectangle grab (excludes all Live UI windows via WindowFilter)."""
-        self.check()
-        vx, vy = self.left + int(x1), self.top + int(y1)
-        width, height = max(1, int(x2 - x1)), max(1, int(y2 - y1))
-        if self.panel:
-            # Always route panel sessions through WindowFilter so every UI-thread window
-            # (bar, click ring, marks, popups) is excluded whenever it overlaps the crop.
-            with contextlib.ExitStack() as cleanup:
-                wf = WindowFilter(self.panel, (vx, vy, width, height))
-                cleanup.callback(wf.close)
+    def _service_pending_crop(self):
+        """Run a queued filtered zoom crop on the capture thread that owns self.window_filter."""
+        with self._crop_lock:
+            req = self._pending_crop
+            self._pending_crop = None
+        if req is None:
+            return
+        vx, vy, width, height = req["box"]
+        try:
+            wf = self.window_filter
+            if wf is not None and getattr(wf, "gdi_rect", None) is not None:
                 sc = ScaledCapture((width, height))
-                cleanup.callback(sc.close)
-                img = sc.grab((vx, vy, width, height), wf)
-                self.check()
-                return img
+                try:
+                    req["image"] = sc.grab((vx, vy, width, height), wf, crop_rect=True).copy()
+                finally:
+                    sc.close()
+        except Exception as exc:
+            req["error"] = exc
+        finally:
+            req["done"].set()
+
+    def _grab_crop_mss(self, vx, vy, width, height):
         import mss
         with mss.MSS() as sct:
             s = sct.grab(dict(left=vx, top=vy, width=width, height=height))
         self.check()
         return Image.frombuffer("RGB", s.size, s.raw, "raw", "BGRX", 0, 1)
+
+    def grab_crop(self, x1, y1, x2, y2):
+        """Thread-safe native-pixel sub-rectangle grab without creating a conflicting second WindowFilter."""
+        self.check()
+        vx, vy = self.left + int(x1), self.top + int(y1)
+        width, height = max(1, int(x2 - x1)), max(1, int(y2 - y1))
+        if self.panel and panel_overlaps_rect(self.panel, vx, vy, width, height):
+            # Never open a second Magnification WindowFilter from the input thread: Windows
+            # rejects concurrent Magnifier instances with HRESULT 0x80070032 (ERROR_NOT_SUPPORTED).
+            # Reuse the capture thread's existing WindowFilter when available.
+            wf = self.window_filter
+            if wf is not None and getattr(wf, "gdi_rect", None) is not None:
+                req = {"box": (vx, vy, width, height), "done": threading.Event(), "image": None, "error": None}
+                with self._crop_lock:
+                    prev = self._pending_crop
+                    self._pending_crop = req
+                if prev is not None:
+                    prev["done"].set()
+                if req["done"].wait(timeout=0.35) and req["image"] is not None:
+                    self.check()
+                    return req["image"]
+                with self._crop_lock:
+                    if self._pending_crop is req:
+                        self._pending_crop = None
+        return self._grab_crop_mss(vx, vy, width, height)
 
     def uia_elements(self, x1, y1, x2, y2, ignore_pid=0, timeout_s=0.18):
         """Query compact Windows UI Automation controls off the input worker with a hard timeout."""
@@ -559,6 +629,7 @@ class Desk(Screen):
 
     def look(self, after_action=False, after=None):
         self.check()
+        self._service_pending_crop()
         self.waited = 0.0
         if self.backend == "wgc" or (self.backend == "auto" and self.local):
             try:
@@ -617,6 +688,11 @@ class Desk(Screen):
             self.direct.prepare_next()
 
     def close(self):
+        with self._crop_lock:
+            req = self._pending_crop
+            self._pending_crop = None
+        if req is not None:
+            req["done"].set()
         self.pause()
         if self.scaled is not None:
             self.scaled.close()
