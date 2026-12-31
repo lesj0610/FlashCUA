@@ -94,7 +94,7 @@ namespace FlashCUA {
         enum AnchorH { Center, Left, Right }
         enum AnchorV { Top, Bottom }
 
-        const int FocusMessage = 0x8001, PassClickMessage = 0x8002;
+        const int FocusMessage = 0x8001, PassClickMessage = 0x8002, GiveBackMessage = 0x8003;
         const int WmHotkey = 0x0312, HotkeyId = 0x4643;
         const int WhKeyboardLl = 13, WhMouseLl = 14;
         const int WmKeyDown = 0x0100, WmSysKeyDown = 0x0104;
@@ -1284,6 +1284,10 @@ namespace FlashCUA {
                 handled = true;
                 return new IntPtr(1);
             }
+            if (msg == GiveBackMessage) {
+                handled = true;
+                return new IntPtr(GiveBack() ? 1 : 0);
+            }
             return IntPtr.Zero;
         }
 
@@ -1716,6 +1720,7 @@ namespace FlashCUA {
                     if (d.ContainsKey("serial")) serial = Math.Max(serial, (int)d["serial"]);
                     paused = false;
                     working = true;
+                    GiveBack();
                     State();
                     Chip(T("에이전트 작업: ", "Agent task: ") + text);
                     break;

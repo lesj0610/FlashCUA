@@ -429,3 +429,68 @@ def test_conversation_on_act_forwards_act_id_for_click_and_zoom(monkeypatch, tmp
     finally:
         conv.ev.close()
         conv.saver.shutdown(wait=True)
+
+
+def test_desktop_hands_guard_requests_giveback_and_bounds_wait(monkeypatch):
+    """DesktopHands._guard must ask LivePanel to GiveBack (0x8003) and never spin forever."""
+    import importlib
+    import sys
+    import time
+    import types
+
+    fg = {"hwnd": 111}
+    sent_msgs = []
+
+    class _BaseHands:
+        def __init__(self, *a, **kw):
+            self.down = []
+
+        def _guard(self):
+            pass
+
+        def _gap(self, ms):
+            time.sleep(ms / 1000.0)
+
+    fake_win = types.ModuleType("win32desk")
+    fake_win.Hands = _BaseHands
+    fake_win.monitors = lambda: [{"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True}]
+    fake_win.foreground = lambda: fg["hwnd"]
+
+    fake_win32gui = types.ModuleType("win32gui")
+
+    def _send_msg(hwnd, msg, w, l, flags, timeout):
+        sent_msgs.append((hwnd, msg))
+        if msg == 0x8003 and fg.get("yield_on_ask"):
+            fg["hwnd"] = 222
+        return (1, 1)
+
+    fake_win32gui.SendMessageTimeout = _send_msg
+
+    monkeypatch.syspath_prepend(str(ROOT / "live"))
+    monkeypatch.setitem(sys.modules, "win32desk", fake_win)
+    monkeypatch.setitem(sys.modules, "win32gui", fake_win32gui)
+    monkeypatch.delitem(sys.modules, "panel", raising=False)
+
+    panel = importlib.import_module("panel")
+    hands = panel.DesktopHands(types.SimpleNamespace())
+    hands.panel = 111
+    hands.owns = lambda h: h == 111
+
+    # 1. When panel yields focus on 0x8003, _guard returns immediately.
+    fg["hwnd"] = 111
+    fg["yield_on_ask"] = True
+    hands._guard()
+    assert (111, 0x8003) in sent_msgs
+
+    # 2. If focus remains stuck (e.g. modal dialog open), _guard raises cleanly instead of hanging forever.
+    sent_msgs.clear()
+    fg["hwnd"] = 111
+    fg["yield_on_ask"] = False
+    t0 = time.perf_counter()
+    try:
+        hands._guard()
+        raise AssertionError("Expected RuntimeError when focus stays on panel")
+    except RuntimeError as exc:
+        assert "focus" in str(exc).lower()
+    assert time.perf_counter() - t0 < 2.5
+    assert (111, 0x8003) in sent_msgs

@@ -222,9 +222,27 @@ class DesktopHands(win.Hands):
 
     def _guard(self):
         super()._guard()
+        if not self.owns(win.foreground()):
+            return
+        if self.down:
+            raise RuntimeError("Live regained focus during input. Released the held keys and buttons.")
+        deadline = time.perf_counter() + 1.5
+        next_ask = 0.0
         while self.owns(win.foreground()):
             if self.down:
                 raise RuntimeError("Live regained focus during input. Released the held keys and buttons.")
+            now = time.perf_counter()
+            if now >= deadline:
+                raise RuntimeError(
+                    "FlashCUA panel holds focus (close any open FlashCUA dialog or click the target window)."
+                )
+            if self.panel and now >= next_ask:
+                next_ask = now + 0.3
+                try:
+                    import win32gui
+                    win32gui.SendMessageTimeout(self.panel, 0x8003, 0, 0, 2, 200)
+                except Exception:
+                    pass
             self._gap(20)
             super()._guard()
 

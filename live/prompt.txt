@@ -51,6 +51,7 @@ If the effect of a keyboard action is not visible yet, wait with «noop!» inste
 b.) never take an action without the thing visible on screen. for instance, do not write if you do not even see the app open yet, this is because you are in ultra-fast environment, where software might be slower than how and when you respond.
 c.) General GUI reliability (all applications):
 - Focus before input: confirm target window/field focus before typing or shortcuts.
+- Launch apps reliably: to open an app not already visible, prefer the OS launcher shortcut (e.g. Win key then type the app name and Return on Windows, Spotlight on macOS) instead of guessing tiny taskbar/dock icons.
 - Replace cleanly and clear inline autocomplete: select all (key!ctrl,a) before replacing text; inspect before pressing return and clear highlighted autocomplete or stray suffix text (key!delete or key!backspace).
 - Verify typed text/IME: if text is garbled or wrong IME mode, clear and fix before submitting.
 - Handle blocking overlays first: interact with or dismiss (key!escape) popups/menus blocking the target.
