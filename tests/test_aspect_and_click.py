@@ -2488,7 +2488,9 @@ def test_session_launch_state_server_gate_and_os_busy_feedback(tmp_path):
         await s.turn(session.Frame(1411, 25800.0, 32, 32, s.n, "f1411", None, 25800.0, 1411, (0, 0), raw=raw))
         t1411_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
         assert "key!win,shift,left" in t1411_text
-        assert "If the active window on another monitor" in t1411_text
+        assert "is the one you just launched" in t1411_text
+        assert "Only maximize a window when the user asks" in s.ctx.system
+        assert "never just to type into it" in s.ctx.system
         s._launch = None
 
         w_minimized = {
@@ -3204,8 +3206,11 @@ def test_program_strips_stray_json_brace_and_double_quote_and_cli_say_sync_uia(t
     assert session.program('«type!"PowerPoint""', False, one=True) == ('«type!"PowerPoint"', False)
     assert session.program('«type!"PowerPoint""}', False, one=True) == ('«type!"PowerPoint"»', True)
 
-    # 2) OpenAI backend default max_tokens >= 2048 so complex multi-step reasoning doesn't truncate actions
+    # 2) OpenAI backend default max_tokens >= 2048 and maximize rule only triggers when requested/needed
     assert openai_backend.DEFAULTS["max_tokens"] >= 2048
+    openai_src = (LIVE / "backends" / "openai.py").read_text(encoding="utf-8")
+    assert "Only maximize a window when the user asks" in openai_src
+    assert "key!win,up (never" in openai_src
 
     # 2b) panel.Conversation.has_pending_request() real method check (extracted via AST on Linux)
     import ast
@@ -3224,8 +3229,8 @@ def test_program_strips_stray_json_brace_and_double_quote_and_cli_say_sync_uia(t
     assert hpr_ns["has_pending_request"](conv) is False
 
     # 3) CLI: pending user request triggers 1x sync UIA even on n > 0; downscaled capture (1920x1080 -> 128x128)
-    #    pixel-only animation in upper game canvas keeps visually invariant taskbar/tray controls AND re-observes
-    #    windows metadata, drops window-interior & pixel-changed tray controls, drops all on HWND bounce,
+    #    pixel-only animation in upper game canvas keeps visually invariant taskbar/tray controls while expiring
+    #    windows to {}, drops window-interior & pixel-changed tray controls, drops all on HWND bounce,
     #    and advances tc to taken2 when pixels stay identical.
     import time
     import numpy as np
@@ -3238,11 +3243,11 @@ def test_program_strips_stray_json_brace_and_double_quote_and_cli_say_sync_uia(t
         img[120:128, 108:128] = tray_val
         return img
 
-    # Frame 0 (look 0->1): upper canvas animates (10->20), taskbar & tray unchanged -> both kept + windows re-observed
+    # Frame 0 (look 0->1): upper canvas animates (10->20), taskbar & tray unchanged -> both kept, windows={}
     # Frame 1 (look 2): async UIA (no pending say) -> no cur2
     # Frame 2 (look 3->4): upper canvas animates (30->40) AND tray occluded/changed (200->77) -> only Chrome kept
     # Frame 3 (look 5->6): foreground HWND bounces during UIA -> all controls dropped AND windows={}
-    # Frame 4 (look 7->8): identical pixels & stable HWND -> tc advances to taken2 (+0.2s)
+    # Frame 4 (look 7->8): identical pixels & stable HWND -> tc advances to taken2 (+0.25s)
     seq_imgs = [
         _make_frame(10, 200, 200),
         _make_frame(20, 200, 200),
