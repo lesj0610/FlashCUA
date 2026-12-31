@@ -18,6 +18,11 @@ from ril import character
 
 user = C.WinDLL("user32", use_last_error=True)
 gdi = C.WinDLL("gdi32", use_last_error=True)
+kernel32 = C.WinDLL("kernel32", use_last_error=True)
+try:
+    dwmapi = C.WinDLL("dwmapi", use_last_error=True)
+except OSError:
+    dwmapi = None
 
 
 def api(name, result, *args, dll=user):
@@ -60,6 +65,19 @@ is_window_visible = api("IsWindowVisible", W.BOOL, W.HWND)
 is_iconic = api("IsIconic", W.BOOL, W.HWND)
 WNDENUMPROC = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
 enum_thread_windows = api("EnumThreadWindows", W.BOOL, W.DWORD, WNDENUMPROC, W.LPARAM)
+enum_windows = api("EnumWindows", W.BOOL, WNDENUMPROC, W.LPARAM)
+get_window_text_len = api("GetWindowTextLengthW", C.c_int, W.HWND)
+get_window_text = api("GetWindowTextW", C.c_int, W.HWND, W.LPWSTR, C.c_int)
+get_window_long = api("GetWindowLongW", W.LONG, W.HWND, C.c_int)
+get_owner_window = api("GetWindow", W.HWND, W.HWND, W.UINT)
+open_process = api("OpenProcess", W.HANDLE, W.DWORD, W.BOOL, W.DWORD, dll=kernel32)
+close_handle = api("CloseHandle", W.BOOL, W.HANDLE, dll=kernel32)
+query_process_name = api("QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD), dll=kernel32)
+dwm_get_attr = (
+    api("DwmGetWindowAttribute", C.c_long, W.HWND, W.DWORD, C.c_void_p, W.DWORD, dll=dwmapi)
+    if dwmapi is not None
+    else None
+)
 to_screen = api("ClientToScreen", W.BOOL, W.HWND, C.POINTER(W.POINT))
 window_thread = api("GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
 layout = api("GetKeyboardLayout", W.HANDLE, W.DWORD)
@@ -478,6 +496,7 @@ class Desk(Screen):
         self._uia_busy = threading.Lock()
         self._crop_lock = threading.Lock()
         self._pending_crop = None
+        self._wake_capture = None
         self.backend = os.getenv("LIVE_CAPTURE", "auto").lower()
         if self.backend not in ("auto", "wgc", "dxgi", "gdi"):
             raise ValueError("LIVE_CAPTURE must be auto, wgc, dxgi or gdi")
@@ -525,13 +544,16 @@ class Desk(Screen):
             return
         vx, vy, width, height = req["box"]
         try:
+            if self.panel and self.window_filter is None:
+                self.window_filter = WindowFilter(self.panel, self.box)
             wf = self.window_filter
-            if wf is not None and getattr(wf, "gdi_rect", None) is not None:
-                sc = ScaledCapture((width, height))
-                try:
-                    req["image"] = sc.grab((vx, vy, width, height), wf, crop_rect=True).copy()
-                finally:
-                    sc.close()
+            if wf is None or getattr(wf, "gdi_rect", None) is None:
+                raise RuntimeError("WindowFilter crop capture is unavailable")
+            sc = ScaledCapture((width, height))
+            try:
+                req["image"] = sc.grab((vx, vy, width, height), wf, crop_rect=True).copy()
+            finally:
+                sc.close()
         except Exception as exc:
             req["error"] = exc
         finally:
@@ -552,22 +574,190 @@ class Desk(Screen):
         if self.panel and panel_overlaps_rect(self.panel, vx, vy, width, height):
             # Never open a second Magnification WindowFilter from the input thread: Windows
             # rejects concurrent Magnifier instances with HRESULT 0x80070032 (ERROR_NOT_SUPPORTED).
-            # Reuse the capture thread's existing WindowFilter when available.
-            wf = self.window_filter
-            if wf is not None and getattr(wf, "gdi_rect", None) is not None:
-                req = {"box": (vx, vy, width, height), "done": threading.Event(), "image": None, "error": None}
-                with self._crop_lock:
-                    prev = self._pending_crop
-                    self._pending_crop = req
-                if prev is not None:
-                    prev["done"].set()
-                if req["done"].wait(timeout=0.35) and req["image"] is not None:
+            # Delegate to the capture thread (which owns the sole WindowFilter) and wake it.
+            req = {"box": (vx, vy, width, height), "done": threading.Event(), "image": None, "error": None}
+            with self._crop_lock:
+                prev = self._pending_crop
+                self._pending_crop = req
+            if prev is not None:
+                prev["error"] = RuntimeError("Superseded by a newer zoom request")
+                prev["done"].set()
+            wake = self._wake_capture
+            if callable(wake):
+                try:
+                    wake()
+                except Exception:
+                    pass
+            if req["done"].wait(timeout=0.5):
+                if req["image"] is not None:
                     self.check()
                     return req["image"]
-                with self._crop_lock:
-                    if self._pending_crop is req:
-                        self._pending_crop = None
+                if req["error"] is not None:
+                    raise req["error"]
+            with self._crop_lock:
+                if self._pending_crop is req:
+                    self._pending_crop = None
+            raise RuntimeError("Could not capture zoomed region beneath Live UI")
         return self._grab_crop_mss(vx, vy, width, height)
+
+    def _process_name(self, pid, cache):
+        cached = cache.get(pid)
+        if cached is not None:
+            return cached
+        name = ""
+        hproc = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if hproc:
+            try:
+                buf_len = W.DWORD(260)
+                buf = C.create_unicode_buffer(buf_len.value)
+                if query_process_name(hproc, 0, buf, C.byref(buf_len)):
+                    full = buf.value
+                    name = full.rsplit("\\", 1)[-1] if "\\" in full else full
+            finally:
+                close_handle(hproc)
+        cache[pid] = name
+        return name
+
+    @staticmethod
+    def _window_bounds(hwnd):
+        rc = W.RECT()
+        if dwm_get_attr is not None:
+            # DWMWA_EXTENDED_FRAME_BOUNDS (9) excludes invisible drop-shadow margins.
+            if dwm_get_attr(hwnd, 9, C.byref(rc), C.sizeof(rc)) == 0 and rc.right > rc.left and rc.bottom > rc.top:
+                return rc.left, rc.top, rc.right, rc.bottom
+        if window_rect(hwnd, C.byref(rc)) and rc.right > rc.left and rc.bottom > rc.top:
+            return rc.left, rc.top, rc.right, rc.bottom
+        return None
+
+    @staticmethod
+    def _is_cloaked(hwnd):
+        if dwm_get_attr is None:
+            return False
+        cloaked = W.DWORD(0)
+        if dwm_get_attr(hwnd, 14, C.byref(cloaked), C.sizeof(cloaked)) == 0:  # DWMWA_CLOAKED
+            return bool(cloaked.value)
+        return False
+
+    def window_context(self, ignore_pid=0, *, include_offscreen=None):
+        """Enumerate foreground and visible top-level windows on this monitor via Win32 APIs (<1 ms)."""
+        physical_pixels()
+        if include_offscreen is None:
+            include_offscreen = os.getenv("LIVE_OFFSCREEN_WINDOWS", "").strip().lower() in ("1", "true", "yes")
+        fg = foreground()
+        mon_l, mon_t, mon_r, mon_b = self.left, self.top, self.left + self.W, self.top + self.H
+        denom_x = max(1, self.W - 1)
+        denom_y = max(1, self.H - 1)
+        panel_hwnd = self.panel
+        panel_tid = window_thread(panel_hwnd, None) if panel_hwnd else 0
+        skip_pid = int(ignore_pid or 0)
+
+        def _norm_rect(l, t, r, b):
+            cl = max(mon_l, min(mon_r - 1, l))
+            ct = max(mon_t, min(mon_b - 1, t))
+            cr = max(cl + 1, min(mon_r, r))
+            cb = max(ct + 1, min(mon_b, b))
+            return [
+                round((cl - mon_l) * 999 / denom_x),
+                round((ct - mon_t) * 999 / denom_y),
+                round((cr - 1 - mon_l) * 999 / denom_x),
+                round((cb - 1 - mon_t) * 999 / denom_y),
+            ]
+
+        def _clean_text(s, limit=60):
+            return " ".join(str(s or "").split())[:limit]
+
+        active_info = None
+        visible = []
+        occluders = []  # (l, t, r, b) of higher z-order visible windows on this monitor
+        pid_cache = {}
+        other = []
+        other_seen = set()
+
+        def _cb(hwnd, _lparam):
+            nonlocal active_info
+            if not is_window_visible(hwnd):
+                return True
+            if hwnd == panel_hwnd:
+                return True
+            pid_val = W.DWORD(0)
+            tid = window_thread(hwnd, C.byref(pid_val))
+            pid = int(pid_val.value)
+            if (skip_pid and pid == skip_pid) or (panel_tid and tid == panel_tid):
+                return True
+            if self._is_cloaked(hwnd):
+                return True
+            is_fg = bool(fg and hwnd == fg)
+            exstyle = get_window_long(hwnd, -20)  # GWL_EXSTYLE
+            is_tool = bool(exstyle & 0x00000080)  # WS_EX_TOOLWINDOW
+            is_app = bool(exstyle & 0x00040000)   # WS_EX_APPWINDOW
+            has_owner = bool(get_owner_window(hwnd, 4))  # GW_OWNER
+            if not is_fg and (is_tool or (has_owner and not is_app)):
+                return True
+            tlen = get_window_text_len(hwnd)
+            if tlen <= 0 and not is_fg:
+                return True
+            title = ""
+            if tlen > 0:
+                buf = C.create_unicode_buffer(min(tlen, 256) + 1)
+                get_window_text(hwnd, buf, len(buf))
+                title = _clean_text(buf.value, 60)
+            if not title and not is_fg:
+                return True
+            if title in ("Program Manager", "Windows Input Experience"):
+                return True
+            minimized = bool(is_iconic(hwnd))
+            bounds = None if minimized else self._window_bounds(hwnd)
+            on_screen = False
+            rect_norm = None
+            inter = None
+            if bounds is not None:
+                l, t, r, b = bounds
+                if (r - l) < 40 or (b - t) < 24:
+                    if not is_fg:
+                        return True
+                il, it, ir, ib = max(l, mon_l), max(t, mon_t), min(r, mon_r), min(b, mon_b)
+                if ir > il and ib > it:
+                    inter = (il, it, ir, ib)
+                    occluded = any(
+                        ol <= il and ot <= it and or_ >= ir and ob >= ib
+                        for ol, ot, or_, ob in occluders
+                    )
+                    if not occluded or is_fg:
+                        on_screen = True
+                        rect_norm = _norm_rect(il, it, ir, ib)
+            if not on_screen and not include_offscreen:
+                if is_fg:
+                    active_info = {"on_screen": False}
+                return True
+            app = _clean_text(self._process_name(pid, pid_cache), 40)
+            if is_fg:
+                active_info = {"app": app, "title": title, "on_screen": on_screen}
+                if rect_norm is not None:
+                    active_info["rect"] = rect_norm
+            if on_screen and rect_norm is not None:
+                if inter is not None:
+                    occluders.append(inter)
+                if len(visible) < 12:
+                    visible.append({
+                        "app": app,
+                        "title": title,
+                        "rect": rect_norm,
+                        "active": is_fg,
+                    })
+            elif include_offscreen:
+                state = "minimized" if minimized else "other_monitor"
+                key = (app.lower(), title, state)
+                if key not in other_seen and len(other) < 12:
+                    other_seen.add(key)
+                    other.append({"app": app, "title": title, "state": state})
+            return True
+
+        cb = WNDENUMPROC(_cb)
+        enum_windows(cb, 0)
+        result = {"active": active_info, "visible": visible}
+        if include_offscreen and other:
+            result["other"] = other
+        return result
 
     def uia_elements(self, x1, y1, x2, y2, ignore_pid=0, timeout_s=0.18):
         """Query compact Windows UI Automation controls off the input worker with a hard timeout."""

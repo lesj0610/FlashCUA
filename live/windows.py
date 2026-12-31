@@ -274,9 +274,22 @@ def live_key():
     return key
 
 
+def _default_capture_size():
+    try:
+        from desk import fit_capture_size
+        import win32desk
+        screens = win32desk.monitors()
+        primary = next((m for m in screens if m.get("is_primary")), screens[0] if screens else None)
+        if primary:
+            return list(fit_capture_size(primary["width"], primary["height"], "auto"))
+    except Exception:
+        pass
+    return [1280, 736]
+
+
 def settings(run, *, local=False):
     from backends import ninfer
-    options = {"dump": False, "sizes": [[1280, 736]], **json.loads(os.getenv("LIVE_OPTIONS", "{}"))}
+    options = {"dump": False, "sizes": [_default_capture_size()], **json.loads(os.getenv("LIVE_OPTIONS", "{}"))}
     if local:
         # A user-specified history limit takes effect immediately.
         options.setdefault("batch_trim", "full" not in options)

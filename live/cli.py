@@ -227,6 +227,35 @@ def render_zoom_crop(
     return payload
 
 
+class _WakeEvent:
+    """threading.Event-compatible flag that also notifies a shared Condition."""
+
+    def __init__(self, cond):
+        self._cond = cond
+        self._flag = False
+
+    def is_set(self):
+        return self._flag
+
+    def set(self):
+        with self._cond:
+            self._flag = True
+            self._cond.notify_all()
+
+    def clear(self):
+        with self._cond:
+            self._flag = False
+
+    def wait(self, timeout=None):
+        with self._cond:
+            if self._flag:
+                return True
+            if timeout is not None and timeout <= 0:
+                return False
+            self._cond.wait(timeout=timeout)
+            return self._flag
+
+
 class Run:
     """One task in one session: a picture every 100 ms up, actions down and into the hands; everything into `out`."""
     save_final = True
@@ -242,12 +271,19 @@ class Run:
         self.settle, self.drawn = 0.0, 0.0                                     # settle: s that the server wants between an action and the next picture; drawn: when that is over
         self.local = False
         self.ready = threading.Event()
-        self.kick = threading.Event(); self.on_end = None                     # kick: a picture now, not at the next tick; on_end(status, text): the moment it has ended
+        self._tick_cond = threading.Condition()
+        self._crop_wake = False
+        self.kick = _WakeEvent(self._tick_cond); self.on_end = None            # kick: a picture now, not at the next tick; on_end(status, text): the moment it has ended
         self.state = threading.Lock()
         self.workers = []
         if hands:
             hands.on_error = lambda error: self.finish("input error", str(error))
             hands.on_zoom = self.send_zoom
+
+    def _wake_for_crop(self):
+        with self._tick_cond:
+            self._crop_wake = True
+            self._tick_cond.notify_all()
 
     def ms(self, t=None): return ((time.perf_counter() if t is None else t) - self.t0) * 1e3
 
@@ -379,16 +415,52 @@ class Run:
         return ((self.ms(), self.task),) if frame == 0 else ()
 
     def next_tick(self, nxt):
+        service_crop = getattr(self.desk, "_service_pending_crop", None)
         if self.local:
-            # Only a new command or completed action needs a new frame.
-            # Ticking during inference can consume the action's first
-            # changed frame before that action has been acknowledged.
-            self.kick.wait(max(0, self.deadline - time.perf_counter()))
-            self.kick.clear()
+            while not self.over.is_set():
+                if callable(service_crop):
+                    service_crop()
+                with self._tick_cond:
+                    if self.kick.is_set():
+                        self.kick.clear()
+                        return time.perf_counter()
+                    if self._crop_wake:
+                        self._crop_wake = False
+                        continue
+                    rem = max(0.0, self.deadline - time.perf_counter())
+                    if rem <= 0.0:
+                        return time.perf_counter()
+                    self._tick_cond.wait(timeout=rem)
+                    if self.kick.is_set():
+                        self.kick.clear()
+                        return time.perf_counter()
+                    if self._crop_wake:
+                        self._crop_wake = False
+                        continue
+                    return time.perf_counter()
             return time.perf_counter()
-        if not self.kick.wait(max(0, nxt - time.perf_counter())):
-            nxt += .1  # an action can kick an immediate frame without shifting the ticks
-        self.kick.clear()
+        while not self.over.is_set():
+            if callable(service_crop):
+                service_crop()
+            with self._tick_cond:
+                if self.kick.is_set():
+                    self.kick.clear()
+                    return nxt
+                if self._crop_wake:
+                    self._crop_wake = False
+                    continue
+                rem = nxt - time.perf_counter()
+                if rem <= 0.0:
+                    return nxt + .1
+                self._tick_cond.wait(timeout=rem)
+                if self.kick.is_set():
+                    self.kick.clear()
+                    return nxt
+                if self._crop_wake:
+                    self._crop_wake = False
+                    continue
+                if time.perf_counter() >= nxt:
+                    return nxt + .1
         return nxt
 
     def capturing(self):
@@ -452,18 +524,44 @@ class Run:
         if self.over.is_set(): return False
         self.log("ready", after=round((time.perf_counter() - t) * 1e3, 1)); return True
 
+    def _wait_settle(self, service_crop):
+        """Wait until self.drawn while still servicing queued zoom crops on the capture thread."""
+        while not self.over.is_set():
+            if callable(service_crop):
+                service_crop()
+            rem = self.drawn - time.perf_counter()
+            if rem <= 0.0:
+                return False
+            with self._tick_cond:
+                if self.over.is_set():
+                    return True
+                if self._crop_wake:
+                    self._crop_wake = False
+                    continue
+                self._tick_cond.wait(timeout=rem)
+                if self._crop_wake:
+                    self._crop_wake = False
+        return True
+
     def play(self, timeout):
         """The task, on a session open() has set up: the pictures go up from now on."""
         if self.units and self.hands: self.hands.units = tuple(float(x) for x in self.units)
         self.log("start", task=self.task, display=self.desk.name, screen=[self.desk.W, self.desk.H], size=list(self.desk.size), wall=time.time())
+        if hasattr(self.desk, "_wake_capture"):
+            self.desk._wake_capture = self._wake_for_crop
         W, H = self.desk.size; n, prev, base, nxt = 0, None, wire.NONE, time.perf_counter()
         self.deadline = time.perf_counter() + timeout
         last_drawn = 0
+        last_win_ctx = None
+        win_ctx_fn = getattr(self.desk, "window_context", None)
+        service_crop = getattr(self.desk, "_service_pending_crop", None)
         if self.local: self.kick.set()
         try:
             while not self.over.is_set():
                 nxt = self.next_tick(nxt)
-                if self.over.wait(max(0, self.drawn - time.perf_counter())): break
+                if callable(service_crop):
+                    service_crop()
+                if self._wait_settle(service_crop): break
                 if not self.capturing(): continue
                 if time.perf_counter() > self.deadline: self.finish("timeout"); break
                 if self.link.waiting(): self.stats["skipped"] += 1; self.log("skip"); continue        # (the last picture is still leaving; the next one carries its changes)
@@ -485,6 +583,15 @@ class Run:
                 tc = self.ms(taken)
                 captured = self.ms()
                 if not self.capturing(): continue
+                if not self.local and callable(win_ctx_fn):
+                    try:
+                        ignore_pid = getattr(self.hands, "panel_pid", 0) or 0
+                        win_ctx = win_ctx_fn(ignore_pid=ignore_pid)
+                    except Exception:
+                        win_ctx = None
+                    if isinstance(win_ctx, dict) and win_ctx != last_win_ctx:
+                        last_win_ctx = win_ctx
+                        self.link.send(wire.CTRL, wire.ctrl(windows=win_ctx, frame=n))
                 if self.local:
                     payload, b, share = b"", wire.NONE, int(cur is not prev)
                 elif prev is None or self.resync: payload, b, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False

@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import json
 import re
+import sys
 import threading
 import time
 import zlib
@@ -193,6 +194,9 @@ class Session:
         self.latest = None; self.used = -1; self.said = []; self.wake = asyncio.Event(); self.closed = False; self.resting = True; self.prose = 0; self.hold = 0.0
         self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
         self._live_log_path = None
+        self._live_log_entries = []
+        self._live_log_warned = False
+        self._live_log_lock = threading.Lock()
         self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.shrunk = None; self.gaps = []; self.prime_ms = 60.0; self.last_end = 0.0
         if id(self.ctx.tok) not in DUMP_TOK: import copy; DUMP_TOK[id(self.ctx.tok)] = copy.deepcopy(self.ctx.tok)     # (the dump decodes in a thread: a tokenizer of its own)
         self.pressed = []                                                                  # what keydown! and mousedown! hold down now, for the screenshots to say
@@ -202,6 +206,8 @@ class Session:
         self.since = None                                                                  # the action the elapsed time counts from, while the newest answers had no program (else: need)
         self._pending_zoom = None
         self._zoom_expect_act = None
+        self._windows = None
+        self._windows_by_frame = OrderedDict()
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
@@ -362,8 +368,18 @@ class Session:
             ):
                 self._pending_zoom = z
         if "after_action" in m: self.after = bool(m["after_action"])
+        if "windows" in m and isinstance(m["windows"], dict):
+            self._windows = m["windows"]
+            w_frame = m.get("frame")
+            if isinstance(w_frame, int) and not isinstance(w_frame, bool):
+                self._windows_by_frame[w_frame] = m["windows"]
+                while len(self._windows_by_frame) > 32:
+                    self._windows_by_frame.popitem(last=False)
         if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
-        if "clock" in m or "did" in m: self.log.append(dict(m, at=now()))             # the Mac's clocks, and when it carried out each step (viewer.py)
+        if "clock" in m or "did" in m:
+            ev = dict(m, at=now())
+            self.log.append(ev)             # the Mac's clocks, and when it carried out each step (viewer.py)
+            self._live_log_entries.append(ev)
         if "did" in m and "done" in m:
             n = int(m["did"])
             self.done_at[n] = max(float(m["done"]), self.done_at.get(n, 0.0))
@@ -374,7 +390,19 @@ class Session:
                 del self.done_at[oldest]
         if "options" in m: self.o.update(m["options"]); self._settings()
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
-        self.wake.set()
+        if not set(m).issubset({"windows", "frame"}):
+            self.wake.set()
+
+    def windows_for_frame(self, f):
+        if f is None:
+            return None
+        if self._windows_by_frame:
+            best = None
+            for fn, snap in self._windows_by_frame.items():
+                if fn <= f.n:
+                    best = snap
+            return best
+        return self._windows
 
     def _waiting_for_zoom(self):
         return (
@@ -521,6 +549,8 @@ class Session:
         self._pending_zoom = None
         self._zoom_expect_act = None
         c.pending_zoom = zoom
+        if hasattr(c, "current_windows"):
+            c.current_windows = self.windows_for_frame(f)
         try:
             while True:
                 t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp); gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
@@ -541,6 +571,8 @@ class Session:
                 redo += 1
         finally:
             c.pending_zoom = None
+            if hasattr(c, "current_windows"):
+                c.current_windows = None
         # Only a sentence, no program: it speaks to the user. Once it may have forgotten the program, and is told so; twice in a row it means that it has finished.
         # An answer with anything like a command in it is never that: it wants to go on, and only its form was wrong.
         kind = "" if self.stopped else closing(act[3]); self.prose = self.prose + 1 if kind == "sentence" else 0
@@ -567,21 +599,38 @@ class Session:
         if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None, zoom=zoom if self.supports_zoom else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = not self.said
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
-        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids) if out.prompt_tokens is None else out.prompt_tokens, say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
+        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, frame_size=[f.w, f.h] if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids) if out.prompt_tokens is None else out.prompt_tokens, say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
+        wire_rec = {k: v for k, v in rec.items() if k not in ("jpg", "asked")}
         if self.o.get("dump", True): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)
-        self.log.append(rec); self._flush_live_log(); self.link.send(wire.LOG, wire.ctrl(turn={k: v for k, v in rec.items() if k not in ("jpg", "asked")}))
+        self.log.append(rec)
+        self._live_log_entries.append(wire_rec)
+        self._flush_live_log()
+        self.link.send(wire.LOG, wire.ctrl(turn=wire_rec))
+
+    def _write_live_log(self, path, snapshot):
+        with self._live_log_lock:
+            try:
+                compact = [{k: v for k, v in entry.items() if k not in ("jpg", "asked")} for entry in snapshot]
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(compact), encoding="utf-8")
+                tmp.replace(path)
+            except Exception as exc:
+                if not self._live_log_warned:
+                    self._live_log_warned = True
+                    print(f"live log flush failed ({path}): {exc}", file=sys.stderr, flush=True)
 
     def _flush_live_log(self):
         path = self._live_log_path
         if path is None:
             return
-        try:
-            compact = [{k: v for k, v in entry.items() if k not in ("jpg", "asked")} for entry in self.log]
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(compact), encoding="utf-8")
-            tmp.replace(path)
-        except Exception:
-            pass
+        snapshot = list(self._live_log_entries)
+        loop = getattr(self, "loop", None)
+        if loop is not None and loop.is_running():
+            fut = loop.run_in_executor(None, self._write_live_log, path, snapshot)
+            if hasattr(self, "dumping"):
+                self.dumping.append(fut)
+        else:
+            self._write_live_log(path, snapshot)
 
     def _small_size_for(self, w, h):
         return self.small

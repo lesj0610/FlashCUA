@@ -327,16 +327,24 @@ class DesktopHands(win.Hands):
         return super()._next_job()
 
     def perform(self, step):
-        if step[0] == "event" and step[1] in ("click", "double", "triple", "right", "middle", "scroll", "drag"):
+        if step[0] == "event" and step[1] in (
+            "click", "double", "triple", "right", "middle", "scroll", "drag", "move", "mousedown", "mouseup"
+        ):
             win.physical_pixels()
             old = win.W.POINT()
             restore = not self.mouse_held and win.cursor_pos(C.byref(old))
             if restore and (self.user_at is None or not self._at_target(old)):
                 self.user_at = old.x, old.y
-            if step[1] != "scroll" and self.point(step[2], 0):
+            if step[1] not in ("scroll", "move", "mousedown", "mouseup") and self.point(step[2], 0):
                 self.draw(("event", "click", step[2][:2], []), self.units)
             super().perform(step)
-            if restore and not self.mouse_held and not self.active.is_set() and not self._task_busy():
+            if (
+                step[1] not in ("move", "mousedown")
+                and restore
+                and not self.mouse_held
+                and not self.active.is_set()
+                and not self._task_busy()
+            ):
                 self.give_back = time.perf_counter() + .060
         else:
             super().perform(step)
@@ -937,6 +945,9 @@ class Client:
         typing_ms = max(0.5, min(200.0, float(data.get("typing_ms", args.typing_ms) or args.typing_ms)))
         timeout = max(15.0, min(3600.0, float(data.get("timeout", args.timeout) or args.timeout)))
         capture_size = self._resolve_capture_size(data.get("capture_size"))
+        if self.local and capture_size == "ultra":
+            # Local NInfer starts with --vision-max-merged 2048; cap ultra (~3600 tokens) to high (~2040).
+            capture_size = "high"
         self.last_capture_size = capture_size
         args.typing_ms, args.timeout = typing_ms, timeout
 

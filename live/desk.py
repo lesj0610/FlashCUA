@@ -110,6 +110,10 @@ class Screen:
         """Return compact labeled OS UI elements inside physical monitor pixels (x1, y1, x2, y2)."""
         return []
 
+    def window_context(self, ignore_pid=0):
+        """Return compact OS window summary (active, visible on monitor, other/minimized apps) or None."""
+        return None
+
 
 class Desk(Screen):
     """The whole screen of an X display, scaled to a 32-aligned capture size."""

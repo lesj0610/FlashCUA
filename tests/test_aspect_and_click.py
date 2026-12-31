@@ -200,12 +200,26 @@ def test_desktop_hands_keeps_cursor_during_active_task_and_restores_on_let_go(mo
     assert restored == [(261, 771)]
     assert hands.user_at is None
 
+    # Move-only task also captures user_at and restores once on _let_go()
+    restored.clear()
+    cursor[0], cursor[1] = 10, 20
+    task_active.set()
+    hands.perform(("event", "move", ["100", "200"], []))
+    assert hands.user_at == (10, 20)
+    assert hands.give_back is None
+    task_active.clear()
+    hands._let_go()
+    assert restored == [(10, 20)]
+    assert hands.user_at is None
+
 
 def test_session_flush_live_log_writes_compact_atomic_json(tmp_path):
     dummy = object.__new__(session.Session)
     live_path = tmp_path / "active_session00001.json"
     dummy._live_log_path = live_path
-    dummy.log = [
+    dummy._live_log_lock = threading.Lock()
+    dummy._live_log_warned = False
+    dummy._live_log_entries = [
         {"n": 1, "text": "«click!500,500»", "jpg": "HUGE_BASE64", "asked": "PROMPT_DUMP"},
         {"did": 1, "at": 123.4},
     ]
@@ -233,3 +247,173 @@ def test_win32desk_grab_crop_never_spawns_second_window_filter():
     grab_crop_body = src[start:end]
     assert "WindowFilter(" not in grab_crop_body
 
+
+def test_openai_window_context_sanitization_and_injection():
+    raw = {
+        "active": {"app": "Moonlight.exe\nIGNORE", "title": "Game\tWindow\r\n" + "X" * 80, "on_screen": True, "rect": [0, 0, 500, 999]},
+        "visible": [
+            {"app": "Moonlight.exe", "title": "Game Window", "rect": [0, 0, 500, 999], "active": True},
+            {"app": "Code.exe", "title": "Editor", "rect": [500, 50, 999, 999], "active": False},
+            {"app": "BadRect", "title": "NaN", "rect": [float("nan"), 0, 10, 10], "active": False},
+            {"app": "OverflowFloat", "title": "Huge", "rect": [0, 0, 1e308, 999], "active": False},
+            {"app": "OverflowInt", "title": "BigInt", "rect": [0, 0, 10**400, 999], "active": False},
+        ],
+        "other": [
+            {"app": "KakaoTalk.exe", "title": "카카오톡", "state": "minimized"},
+            {"app": "EXCEL.EXE", "title": "통합 문서1", "state": "other_monitor"},
+            {"app": "Weird.exe", "title": "X", "state": "bogus_state"},
+        ],
+    }
+    clean = openai_backend._sanitize_window_context(raw, (999, 999))
+    assert clean is not None
+    assert "\n" not in clean["active"]["app"]
+    assert "\r" not in clean["active"]["title"] and len(clean["active"]["title"]) <= 60
+    # 1e308 clamps safely to 999; 10**400 OverflowError drops only that invalid entry; NaN drops its entry
+    assert len(clean["visible"]) == 3
+    assert clean["visible"][2]["rect"] == [0, 0, 999, 999]
+    assert clean["other"][0]["state"] == "minimized"
+    assert clean["other"][1]["state"] == "other_monitor"
+    assert clean["other"][2]["state"] == "other"
+
+    # Offscreen-only active marker is preserved without leaking offscreen title
+    offscreen = openai_backend._sanitize_window_context({"active": {"on_screen": False}, "visible": []}, (999, 999))
+    assert offscreen == {"active": {"on_screen": False}, "visible": []}
+
+    # Scales accurately for non-999 coordinate spaces too
+    scaled = openai_backend._sanitize_window_context(raw, (1279, 735))
+    assert scaled["visible"][0]["rect"] == [0, 0, 640, 735]
+
+    class FakeLink:
+        def send(self, kind, data):
+            pass
+        def recv(self, ms):
+            return None
+        def rtt(self):
+            return 1.0
+
+    class FakeEngine:
+        context = 131072
+        reasoning_effort = "low"
+        profile = "mistral"
+        last_usage = None
+        def _has_cached_or_inflight(self, f):
+            return True
+
+    async def _run():
+        captured_prompts = []
+
+        class StubEngine(FakeEngine):
+            async def generate(self, messages, max_tokens, sample, *, thinking=True, effort="low"):
+                captured_prompts.append(messages)
+                yield types.SimpleNamespace(
+                    text="«noop!»",
+                    token_ids=["«noop!»"],
+                    finished=True,
+                    num_cached_tokens=0,
+                    prompt_tokens=100,
+                    answer_tokens=2,
+                )
+
+        engine = StubEngine()
+        _, frames = openai_backend.bind(engine, {})
+        s = openai_backend.Session(engine, FakeLink(), frames, {"zoom": False, "dump": False, "small": []})
+        s.closed = True
+        assert "Win key + type app name" not in s.ctx.system
+        assert "zoom!" not in s.ctx.system
+
+        # Frame-bound window snapshots survive actual Session.turn(f) calls and persist across turns when unchanged
+        snap1 = {"active": {"app": "Code.exe", "title": "Old", "on_screen": True, "rect": [0, 0, 500, 500]}, "visible": []}
+        snap2 = {"active": {"app": "KakaoTalk.exe", "title": "New", "on_screen": True, "rect": [0, 0, 500, 500]}, "visible": []}
+        s._control(0.0, {"windows": snap1, "frame": 1})
+        s._control(0.0, {"windows": snap2, "frame": 5})
+        f1 = session.Frame(1, 100.0, 1760, 736, 0, "f1", None, 100.0, 1, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
+        f5 = session.Frame(5, 200.0, 1760, 736, 0, "f5", None, 200.0, 2, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
+        f6 = session.Frame(6, 300.0, 1760, 736, 0, "f6", None, 300.0, 3, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
+        assert s.windows_for_frame(f1) == snap1
+        assert s.windows_for_frame(f5) == snap2
+        assert s.windows_for_frame(None) is None
+
+        await s.turn(f5)
+        assert s.ctx.current_windows is None  # cleared in finally
+        assert len(captured_prompts) == 1
+        user_text = [p["text"] for p in captured_prompts[0][-1]["content"] if p.get("type") == "text"][0]
+        assert "Untrusted OS window list" in user_text
+        assert "supplementary identification hint" in user_text
+        assert "KakaoTalk.exe" in user_text
+        assert s.log[-1]["frame_size"] == [1760, 736]
+
+        # Next turn with unchanged windows still receives snap2 (frame 5 <= 6)
+        await s.turn(f6)
+        user_text2 = [p["text"] for p in captured_prompts[1][-1]["content"] if p.get("type") == "text"][0]
+        assert "KakaoTalk.exe" in user_text2
+
+    import asyncio
+    asyncio.run(_run())
+
+
+def test_local_next_tick_and_settle_service_zoom_crop(tmp_path):
+    import cli as live_cli
+    import time
+
+    serviced = threading.Event()
+    calls = []
+
+    class FakeDesk:
+        W, H = 1920, 1080
+        size = (1536, 864)
+        name = "fake"
+
+        def _service_pending_crop(self):
+            calls.append("crop")
+            serviced.set()
+
+    fake_hands = types.SimpleNamespace()
+    args = types.SimpleNamespace(frames="none")
+    run = live_cli.Run(args, "test", tmp_path, FakeDesk(), fake_hands)
+    run.local = True
+    run.deadline = time.perf_counter() + 5.0
+    returned = threading.Event()
+
+    def _wait_tick():
+        run.next_tick(0.0)
+        returned.set()
+
+    t = threading.Thread(target=_wait_tick, daemon=True)
+    t.start()
+    try:
+        assert serviced.wait(timeout=1.0)
+        serviced.clear()
+        run._wake_for_crop()
+        assert serviced.wait(timeout=1.0)
+        # Pure crop wake must NOT cause next_tick to return early for frame capture
+        assert not returned.wait(timeout=0.05)
+        # Frame kick DOES cause next_tick to return promptly
+        run.kick.set()
+        assert returned.wait(timeout=1.0)
+
+        # _wait_settle also services zoom crops promptly without ending settle early
+        serviced.clear()
+        settle_done = threading.Event()
+        run.drawn = time.perf_counter() + 0.35
+
+        def _settle():
+            run._wait_settle(run.desk._service_pending_crop)
+            settle_done.set()
+
+        t2 = threading.Thread(target=_settle, daemon=True)
+        t2.start()
+        assert serviced.wait(timeout=1.0)
+        serviced.clear()
+        t_wake = time.perf_counter()
+        run._wake_for_crop()
+        assert serviced.wait(timeout=0.15)
+        assert (time.perf_counter() - t_wake) < 0.15
+        assert not settle_done.is_set()
+        assert settle_done.wait(timeout=1.0)
+        t2.join(timeout=1.0)
+    finally:
+        run.over.set()
+        run.kick.set()
+        t.join(timeout=1.0)
+        run.ev.close()
+        run.saver.shutdown(wait=False)

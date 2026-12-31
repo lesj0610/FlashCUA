@@ -63,10 +63,11 @@ namespace FlashCUA {
                 typingMs = 1;
             if (timeoutSec != 60 && timeoutSec != 180 && timeoutSec != 300 && timeoutSec != 600)
                 timeoutSec = 300;
-            if (captureSize == "1280x736") captureSize = "fast";
+            if (captureSize == "auto") captureSize = "";
+            else if (captureSize == "1280x736") captureSize = "fast";
             else if (captureSize == "1536x864") captureSize = "balanced";
             else if (captureSize == "1920x1088") captureSize = "high";
-            if (captureSize != "" && captureSize != "auto" && captureSize != "fast" &&
+            if (captureSize != "" && captureSize != "fast" &&
                 captureSize != "balanced" && captureSize != "high" && captureSize != "ultra")
                 captureSize = "";
             if (voiceEngine != "windows" && voiceEngine != "remote")

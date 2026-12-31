@@ -320,12 +320,15 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                     tmp = log.with_suffix(".tmp")
                     tmp.write_text(json.dumps(s.log))
                     tmp.replace(log)
-                    live_log.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        live_log.unlink(missing_ok=True)
                     print(f"session {k} over: {len(s.log)} entries", flush=True)
                     await asyncio.sleep(0.5)
                 finally:
-                    live_log.unlink(missing_ok=True)
-                    live_log.with_suffix(".tmp").unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        live_log.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        live_log.with_suffix(".tmp").unlink(missing_ok=True)
                     try:
                         link.close()
                         link_closed_ok = True
