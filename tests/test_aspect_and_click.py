@@ -263,13 +263,45 @@ def test_fit_capture_size_max_tiles_and_rect_occluded_union():
     assert desk.rect_occluded(bg, [(100, 100, 299, 400), (300, 100, 500, 400)]) is False
     # Three-window L-shape + corner tile union -> occluded
     assert desk.rect_occluded(bg, [(100, 100, 500, 250), (100, 250, 300, 400), (300, 250, 500, 400)]) is True
-    # >256 fragment stress (16 vertical + 16 horizontal strips followed by full cover) stays exact
-    strips = [(100 + i * 20, 100, 110 + i * 20, 400) for i in range(16)] + [
-        (100, 100 + j * 15, 500, 108 + j * 15) for j in range(16)
+    # >256 fragment stress (17 vertical + 17 horizontal strips = 289 fragments) exercises _rect_occluded_exact
+    strips = [(100 + i * 20, 100, 110 + i * 20, 400) for i in range(17)] + [
+        (100, 100 + j * 15, 500, 108 + j * 15) for j in range(17)
     ]
     assert desk.rect_occluded(bg, strips) is False
+    assert desk.rect_occluded(bg, strips + [(100, 100, 299, 400), (300, 100, 500, 400)]) is False
     assert desk.rect_occluded(bg, strips + [(100, 100, 500, 400)]) is True
     assert desk.rect_occluded(bg, strips + [(100, 100, 300, 400), (300, 100, 500, 400)]) is True
+
+
+def test_panel_rejected_capture_size_does_not_poison_last_capture_size(monkeypatch, tmp_path):
+    fake_win = types.ModuleType("win32desk")
+    fake_win.Hands = type("Hands", (), {"__init__": lambda self, *a, **kw: None})
+    fake_win.monitors = lambda: [{"left": 0, "top": 0, "width": 3840, "height": 2160, "is_primary": True}]
+    fake_cli = types.ModuleType("cli")
+    fake_cli.HERE = tmp_path
+    fake_cli.Run = type("Run", (), {})
+    fake_cli.endpoint = lambda a: a.relay
+    fake_cli.capture = lambda a: desk.fit_capture_size(3840, 2160, a.size, max_tiles=getattr(a, "max_tiles", None))
+
+    monkeypatch.setitem(sys.modules, "win32desk", fake_win)
+    monkeypatch.setitem(sys.modules, "cli", fake_cli)
+    monkeypatch.delitem(sys.modules, "panel", raising=False)
+    panel = importlib.import_module("panel")
+    monkeypatch.setattr(panel, "load_saved_connection", lambda: {"relay": "", "key": ""})
+
+    args = types.SimpleNamespace(
+        relay=None, display=None, typing_ms=1.0, timeout=300,
+        frames="none", machine="win", cmd="ctrl", size="auto",
+    )
+    client = panel.Client(args, lambda *a, **kw: None, queue.SimpleQueue(), loading=False)
+    client.local = True
+    client.cancelled = types.SimpleNamespace(is_set=lambda: False)
+    client.queued.append({"text": "hi", "save": False, "screen": 1, "capture_size": "2560x1440"})
+    with pytest.raises(ValueError, match="max_tiles"):
+        client.submit()
+    # Rejected size must NOT stick in last_capture_size or args.size
+    assert client.last_capture_size == "auto"
+    assert client.args.size == "auto"
 
 
 def test_win32desk_grab_crop_never_spawns_second_window_filter():

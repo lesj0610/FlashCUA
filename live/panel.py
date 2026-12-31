@@ -948,7 +948,6 @@ class Client:
         if self.local and capture_size == "ultra":
             # Local NInfer starts with --vision-max-merged 2048; cap ultra (~3600 tokens) to high (~2040).
             capture_size = "high"
-        self.last_capture_size = capture_size
         args.typing_ms, args.timeout = typing_ms, timeout
 
         if self.run and (
@@ -960,6 +959,7 @@ class Client:
             self.run.finish("interrupted")
             self.run = None
         if self.run:
+            self.last_capture_size = capture_size
             self.run.hands.typing = typing_ms / 1e3
             self.run.hands.action_delay_ms = action_delay_ms
             if self.run.say(text, self.serial):
@@ -978,10 +978,17 @@ class Client:
             if load_matching_run_key(args.relay):
                 self.saved_key_loaded = True
         relay = self.local or cli.endpoint(args)
+        prev_args = (getattr(args, "frames", None), getattr(args, "display", None),
+                     getattr(args, "size", self.cli_capture_size), getattr(args, "max_tiles", None))
         args.frames, args.display, args.size = recording, display, capture_size
         args.max_tiles = 2048 if self.local else None
         options = {"dump": False, "machine": args.machine, "zoom": True}
-        desk = cli.capture(args)
+        try:
+            desk = cli.capture(args)
+        except BaseException:
+            args.frames, args.display, args.size, args.max_tiles = prev_args
+            raise
+        self.last_capture_size = capture_size
         desk.panel = self.hwnd
         hands = DesktopHands(desk, cmd=args.cmd, typing_ms=args.typing_ms, action_delay_ms=action_delay_ms)
         hands.panel, hands.panel_pid = self.hwnd, self.pid

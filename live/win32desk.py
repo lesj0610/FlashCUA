@@ -735,7 +735,7 @@ class Desk(Screen):
                 if rect_norm is not None:
                     active_info["rect"] = rect_norm
             if on_screen and rect_norm is not None:
-                if inter is not None and not (exstyle & 0x00000020):  # exclude WS_EX_TRANSPARENT overlays
+                if inter is not None and (exstyle & 0x00080020) != 0x00080020:  # exclude WS_EX_LAYERED | WS_EX_TRANSPARENT overlays
                     occluders.append(inter)
                 if len(visible) < 12:
                     visible.append({
