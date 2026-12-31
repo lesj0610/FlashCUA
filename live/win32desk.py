@@ -68,8 +68,10 @@ enum_thread_windows = api("EnumThreadWindows", W.BOOL, W.DWORD, WNDENUMPROC, W.L
 enum_windows = api("EnumWindows", W.BOOL, WNDENUMPROC, W.LPARAM)
 get_window_text_len = api("GetWindowTextLengthW", C.c_int, W.HWND)
 get_window_text = api("GetWindowTextW", C.c_int, W.HWND, W.LPWSTR, C.c_int)
+get_class_name = api("GetClassNameW", C.c_int, W.HWND, W.LPWSTR, C.c_int)
 get_window_long = api("GetWindowLongW", W.LONG, W.HWND, C.c_int)
 get_owner_window = api("GetWindow", W.HWND, W.HWND, W.UINT)
+get_top_window = api("GetTopWindow", W.HWND, W.HWND)
 open_process = api("OpenProcess", W.HANDLE, W.DWORD, W.BOOL, W.DWORD, dll=kernel32)
 close_handle = api("CloseHandle", W.BOOL, W.HANDLE, dll=kernel32)
 query_process_name = api("QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD), dll=kernel32)
@@ -692,20 +694,119 @@ class Desk(Screen):
         other = []
         other_seen = set()
 
-        def _cb(hwnd, _lparam):
+        def _verified_exposed_click(hwnd_v, inter_v, occ_list):
+            exposed_pt, partially_covered = (
+                exposed_click_point(inter_v, occ_list) if inter_v is not None else (None, False)
+            )
+            verified_click = None
+            if partially_covered and exposed_pt is not None and inter_v is not None:
+                nx = max(0, min(999, round((exposed_pt[0] - mon_l) * 999 / denom_x)))
+                ny = max(0, min(999, round((exposed_pt[1] - mon_t) * 999 / denom_y)))
+                # Verify full round-trip: wire 0..999 -> negotiated model units (ux,uy) -> Actions.point()
+                # physical pixel lands strictly inside the unoccluded region and hit-tests to hwnd_v.
+                mx = max(0, min(ux, round(nx * ux / 999.0)))
+                my = max(0, min(uy, round(ny * uy / 999.0)))
+                rx = mon_l + round(min(max(mx, 0), ux) / float(ux) * denom_x)
+                ry = mon_t + round(min(max(my, 0), uy) / float(uy) * denom_y)
+                il_v, it_v, ir_v, ib_v = inter_v
+                if (
+                    il_v <= rx < ir_v and it_v <= ry < ib_v
+                    and not any(ol <= rx < or_ and ot <= ry < ob for ol, ot, or_, ob in occ_list)
+                ):
+                    hit = window_at(W.POINT(int(rx), int(ry)))
+                    hit_root = ancestor(hit, 2) if hit else 0  # GA_ROOT = 2
+                    if not hit_root:
+                        hit_root = hit
+                    if hit_root == hwnd_v:
+                        verified_click = [nx, ny]
+            return partially_covered, verified_click
+
+        def _enum_hwnds():
+            out = []
+
+            def _collect(hwnd, _lparam):
+                out.append(hwnd)
+                return True
+
+            enum_windows(WNDENUMPROC(_collect), 0)
+            return out
+
+        enum_hwnds = _enum_hwnds()
+        enum_set = set(enum_hwnds)
+
+        def _find_zorder_slot(target_hwnd):
+            enum_pos = {h: idx for idx, h in enumerate(enum_hwnds)}
+            # Walk upward (GW_HWNDPREV=3): first enumerated window above target_hwnd places it right after.
+            seen = {target_hwnd}
+            cur = get_owner_window(target_hwnd, 3)
+            steps = 0
+            reached_top = not cur
+            while cur and cur not in seen and steps < 256:
+                if cur in enum_pos:
+                    return enum_pos[cur] + 1
+                seen.add(cur)
+                cur = get_owner_window(cur, 3)
+                steps += 1
+                if not cur:
+                    reached_top = True
+            # Walk downward (GW_HWNDNEXT=2): first enumerated window below target_hwnd places it right before.
+            seen = {target_hwnd}
+            cur = get_owner_window(target_hwnd, 2)
+            steps = 0
+            while cur and cur not in seen and steps < 256:
+                if cur in enum_pos:
+                    slot = enum_pos[cur]
+                    if slot == 0 and not (reached_top and get_top_window(0) == target_hwnd):
+                        return None
+                    return slot
+                seen.add(cur)
+                cur = get_owner_window(cur, 2)
+                steps += 1
+            if reached_top and get_top_window(0) == target_hwnd:
+                return 0
+            return None
+
+        # Windows 11 UWP/shell-band overlays (StartMenuExperienceHost, SearchHost, taskbar preview)
+        # can be foreground while omitted by EnumWindows. Place fg at its actual Win32 Z-order slot
+        # when resolvable so occlusion, exposed_click, and the 12-item visible cap run in one pass;
+        # if relative Z-order cannot be resolved, recover active_info only without altering visible[].
+        fg_inserted = False
+        if fg and fg not in enum_set and fg != panel_hwnd:
+            slot = _find_zorder_slot(fg)
+            if slot is not None:
+                # Re-check EnumWindows order immediately before inserting fg: if Z-order shifted
+                # between initial enumeration and GetWindow walks (or a topmost window sits below
+                # a non-topmost insertion slot), fall back safely to active-only instead of merging
+                # fg into a stale order.
+                enum_after = _enum_hwnds()
+                if enum_after != enum_hwnds:
+                    enum_hwnds = enum_after
+                    enum_set = set(enum_hwnds)
+                else:
+                    fg_topmost = bool(get_window_long(fg, -20) & 0x00000008)
+                    if (
+                        (fg_topmost or not any(
+                            get_window_long(h, -20) & 0x00000008 for h in enum_hwnds[slot:]
+                        ))
+                        and _find_zorder_slot(fg) == slot
+                    ):
+                        enum_hwnds.insert(slot, fg)
+                        fg_inserted = True
+
+        def _visit(hwnd, *, active_only=False):
             nonlocal active_info
+            is_fg = bool(fg and hwnd == fg)
             if not is_window_visible(hwnd):
-                return True
+                return
             if hwnd == panel_hwnd:
-                return True
+                return
             pid_val = W.DWORD(0)
             tid = window_thread(hwnd, C.byref(pid_val))
             pid = int(pid_val.value)
             if (skip_pid and pid == skip_pid) or (panel_tid and tid == panel_tid):
-                return True
+                return
             if self._is_cloaked(hwnd):
-                return True
-            is_fg = bool(fg and hwnd == fg)
+                return
             exstyle = get_window_long(hwnd, -20)  # GWL_EXSTYLE
             is_clickthrough = (exstyle & 0x00080020) == 0x00080020  # WS_EX_LAYERED | WS_EX_TRANSPARENT
             is_tool = bool(exstyle & 0x00000080)  # WS_EX_TOOLWINDOW
@@ -717,8 +818,27 @@ class Desk(Screen):
                 buf = C.create_unicode_buffer(min(tlen, 256) + 1)
                 get_window_text(hwnd, buf, len(buf))
                 title = _clean_text(buf.value, 60)
-            if title in ("Program Manager", "Windows Input Experience"):
-                return True
+            cls_buf = C.create_unicode_buffer(64)
+            cls_len = get_class_name(hwnd, cls_buf, len(cls_buf))
+            cls_name = cls_buf.value[:cls_len] if cls_len else ""
+            is_input_exp = False
+            is_desktop_wallpaper = (cls_name == "Progman")
+            app_cached = None
+            if not is_desktop_wallpaper and cls_name == "WorkerW" and not title:
+                app_cached = _clean_text(self._process_name(pid, pid_cache), 40)
+                if app_cached.lower() == "explorer.exe":
+                    is_desktop_wallpaper = True
+            if not is_desktop_wallpaper and cls_name == "Windows.UI.Core.CoreWindow":
+                app_cached = (
+                    app_cached
+                    if app_cached is not None
+                    else _clean_text(self._process_name(pid, pid_cache), 40)
+                )
+                if app_cached.lower() == "textinputhost.exe":
+                    is_input_exp = True
+            is_desktop_shell = is_desktop_wallpaper or is_input_exp
+            if is_desktop_shell and not is_fg:
+                return
             minimized = bool(is_iconic(hwnd))
             bounds = None if minimized else self._window_bounds(hwnd)
             inter = None
@@ -729,7 +849,7 @@ class Desk(Screen):
                     inter = (il, it, ir, ib)
 
             def _record_occluder():
-                if inter is not None and not is_clickthrough:
+                if not active_only and inter is not None and not is_clickthrough and not is_desktop_shell:
                     occluders.append(inter)
 
             # Separate occlusion tracking from model-list filtering: untitled windows
@@ -737,10 +857,10 @@ class Desk(Screen):
             # still intercept clicks and must occlude windows behind them.
             if not is_fg and (is_tool or (has_owner and not is_app)):
                 _record_occluder()
-                return True
+                return
             if not title and not is_fg:
                 _record_occluder()
-                return True
+                return
             on_screen = False
             rect_norm = None
             if bounds is not None:
@@ -748,72 +868,54 @@ class Desk(Screen):
                 if (r - l) < 40 or (b - t) < 24:
                     if not is_fg:
                         _record_occluder()
-                        return True
+                        return
                 if inter is not None:
-                    if rect_occluded(inter, occluders) and not is_fg:
+                    if not active_only and rect_occluded(inter, occluders) and not is_fg:
                         # Completely hidden behind higher Z-order windows on this monitor:
                         # omit from both visible and offscreen lists.
                         _record_occluder()
-                        return True
+                        return
                     on_screen = True
                     rect_norm = _norm_rect(*inter)
             if not on_screen and not include_offscreen:
                 if is_fg:
                     active_info = {"on_screen": False}
-                return True
-            app = _clean_text(self._process_name(pid, pid_cache), 40)
-            if is_fg:
-                active_info = {"app": app, "title": title, "on_screen": on_screen}
+                return
+            app = app_cached if app_cached is not None else _clean_text(self._process_name(pid, pid_cache), 40)
+            active_app = (f"Desktop ({app})" if app else "Desktop") if is_desktop_wallpaper else app
+            if is_fg and (active_app or title):
+                active_info = {"app": active_app, "title": title, "on_screen": on_screen}
                 if rect_norm is not None:
                     active_info["rect"] = rect_norm
             if on_screen and rect_norm is not None:
-                exposed_pt, partially_covered = (
-                    exposed_click_point(inter, occluders) if inter is not None else (None, False)
-                )
-                verified_click = None
-                if partially_covered and exposed_pt is not None and inter is not None:
-                    nx = max(0, min(999, round((exposed_pt[0] - mon_l) * 999 / denom_x)))
-                    ny = max(0, min(999, round((exposed_pt[1] - mon_t) * 999 / denom_y)))
-                    # Verify full round-trip: wire 0..999 -> negotiated model units (ux,uy) -> Actions.point()
-                    # physical pixel lands strictly inside the unoccluded region and hit-tests to hwnd.
-                    mx = max(0, min(ux, round(nx * ux / 999.0)))
-                    my = max(0, min(uy, round(ny * uy / 999.0)))
-                    rx = mon_l + round(min(max(mx, 0), ux) / float(ux) * denom_x)
-                    ry = mon_t + round(min(max(my, 0), uy) / float(uy) * denom_y)
-                    il, it, ir, ib = inter
-                    if (
-                        il <= rx < ir and it <= ry < ib
-                        and not any(ol <= rx < or_ and ot <= ry < ob for ol, ot, or_, ob in occluders)
-                    ):
-                        hit = window_at(W.POINT(int(rx), int(ry)))
-                        hit_root = ancestor(hit, 2) if hit else 0  # GA_ROOT = 2
-                        if not hit_root:
-                            hit_root = hit
-                        if hit_root == hwnd:
-                            verified_click = [nx, ny]
-                _record_occluder()
-                if len(visible) < 12:
-                    vis_entry = {
-                        "app": app,
-                        "title": title,
-                        "rect": rect_norm,
-                        "active": is_fg,
-                    }
-                    if partially_covered:
-                        vis_entry["partially_covered"] = True
-                        if verified_click is not None:
-                            vis_entry["click"] = verified_click
-                    visible.append(vis_entry)
-            elif include_offscreen:
+                if not active_only:
+                    partially_covered, verified_click = _verified_exposed_click(hwnd, inter, occluders)
+                    _record_occluder()
+                    if not is_desktop_shell and (app or title) and len(visible) < 12:
+                        vis_entry = {
+                            "app": app,
+                            "title": title,
+                            "rect": rect_norm,
+                            "active": is_fg,
+                        }
+                        if partially_covered:
+                            vis_entry["partially_covered"] = True
+                            if verified_click is not None:
+                                vis_entry["click"] = verified_click
+                        visible.append(vis_entry)
+            elif include_offscreen and not is_desktop_shell and (app or title):
                 state = "minimized" if minimized else "other_monitor"
                 key = (app.lower(), title, state)
                 if key not in other_seen and len(other) < 12:
                     other_seen.add(key)
                     other.append({"app": app, "title": title, "state": state})
-            return True
 
-        cb = WNDENUMPROC(_cb)
-        enum_windows(cb, 0)
+        for hwnd in enum_hwnds:
+            _visit(hwnd, active_only=False)
+
+        if active_info is None and fg and not fg_inserted and fg not in enum_set:
+            _visit(fg, active_only=True)
+
         result = {"active": active_info, "visible": visible}
         if include_offscreen and other:
             result["other"] = other

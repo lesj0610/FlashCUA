@@ -113,10 +113,12 @@ def test_openai_small_size_and_prompt_adapt_to_any_aspect_ratio():
                 rel_err = abs((sw / float(sh)) / (fw / float(fh)) - 1.0)
                 assert rel_err < 0.02, f"small {fw}x{fh} -> {sw}x{sh} (err={rel_err:.4f})"
 
-            # zoom=False omits PRECISION CLICK RULE
+            # zoom=False omits PRECISION CLICK RULE but keeps OS GROUNDING RULES
             s2 = openai_backend.Session(FakeEngine(), FakeLink(), frames, {"zoom": False})
             s2.closed = True
             assert "PRECISION CLICK RULE" not in s2.ctx.system
+            assert "OS GROUNDING RULES" in s2.ctx.system
+            assert "Recent search history" in s2.ctx.system
         finally:
             pass
 
@@ -1256,6 +1258,38 @@ def test_win32desk_window_context_occluders_and_quantization():
         def __len__(self):
             return self._n
 
+    z_order = list(windows)
+
+    def _fake_get_window(hwnd, cmd):
+        if cmd == 4:  # GW_OWNER
+            return by_hwnd[hwnd]["owner"] or None
+        hwnds = [w["hwnd"] for w in z_order]
+        if hwnd not in hwnds:
+            return None
+        idx = hwnds.index(hwnd)
+        cur_topmost = bool(by_hwnd[hwnd]["exstyle"] & 0x00000008)
+        if cmd == 3:  # GW_HWNDPREV
+            if idx <= 0:
+                return None
+            prev_h = hwnds[idx - 1]
+            # Respect Win32 topmost/non-topmost GetWindow boundary when topmost_boundary is simulated
+            if bool(by_hwnd[prev_h]["exstyle"] & 0x00000008) != cur_topmost:
+                return None
+            return prev_h
+        if cmd == 2:  # GW_HWNDNEXT
+            if idx + 1 >= len(hwnds):
+                return None
+            next_h = hwnds[idx + 1]
+            if bool(by_hwnd[next_h]["exstyle"] & 0x00000008) != cur_topmost:
+                return None
+            return next_h
+        return None
+
+    def _fake_get_class_name(hwnd, buf, n):
+        cls = by_hwnd[hwnd].get("cls", "")
+        buf.value = cls[: max(0, n - 1)]
+        return len(buf.value)
+
     ns = {
         "os": os,
         "C": types.SimpleNamespace(
@@ -1270,13 +1304,15 @@ def test_win32desk_window_context_occluders_and_quantization():
         "physical_pixels": lambda: None,
         "foreground": lambda: 30,
         "window_thread": lambda hwnd, p_pid: (setattr(p_pid, "value", by_hwnd[hwnd]["pid"]) if p_pid is not None else None) or by_hwnd[hwnd]["tid"],
-        "is_window_visible": lambda hwnd: True,
-        "is_iconic": lambda hwnd: False,
+        "is_window_visible": lambda hwnd: by_hwnd[hwnd].get("visible", True),
+        "is_iconic": lambda hwnd: by_hwnd[hwnd].get("minimized", False),
         "get_window_long": lambda hwnd, idx: by_hwnd[hwnd]["exstyle"],
-        "get_owner_window": lambda hwnd, cmd: by_hwnd[hwnd]["owner"],
+        "get_owner_window": _fake_get_window,
+        "get_top_window": lambda h: z_order[0]["hwnd"] if z_order else None,
         "get_window_text_len": lambda hwnd: len(by_hwnd[hwnd]["title"]),
         "get_window_text": lambda hwnd, buf, n: setattr(buf, "value", by_hwnd[hwnd]["title"]),
-        "window_at": lambda pt: hit_override.get((pt.x, pt.y), next((w["hwnd"] for w in windows if w["rect"][0] <= pt.x < w["rect"][2] and w["rect"][1] <= pt.y < w["rect"][3]), 0)),
+        "get_class_name": _fake_get_class_name,
+        "window_at": lambda pt: hit_override.get((pt.x, pt.y), next((w["hwnd"] for w in z_order if w.get("visible", True) and w["rect"][0] <= pt.x < w["rect"][2] and w["rect"][1] <= pt.y < w["rect"][3]), 0)),
         "ancestor": lambda hwnd, flags: hwnd,
         "enum_windows": lambda cb, lp: [cb(w["hwnd"], lp) for w in windows],
     }
@@ -1330,6 +1366,287 @@ def test_win32desk_window_context_occluders_and_quantization():
     game5 = next(v for v in ctx5["visible"] if v["app"] == "game.exe")
     assert game5["partially_covered"] is True
     assert "click" in game5
+
+    # Shell-band UWP foreground overlay (e.g. Windows 11 SearchHost.exe / StartMenuExperienceHost.exe)
+    # omitted by EnumWindows MUST still populate active.app, insert at its true Win32 Z-order slot,
+    # and occlude behind windows!
+    by_hwnd[99] = {"hwnd": 99, "pid": 99, "tid": 99, "title": "Search", "cls": "Windows.UI.Core.CoreWindow", "rect": (400, 200, 1200, 950), "exstyle": 0, "owner": 0, "app": "SearchHost.exe"}
+    z_order[:] = [by_hwnd[99]] + windows  # real Z-order has SearchHost on top, though EnumWindows omits hwnd 99
+    ns["foreground"] = lambda: 99
+    d._process_name = lambda pid, cache: next(w["app"] for w in by_hwnd.values() if w["pid"] == pid)
+    ctx_start = d.window_context()
+    assert ctx_start["active"]["app"] == "SearchHost.exe"
+    assert ctx_start["active"]["on_screen"] is True
+    assert ctx_start["visible"][0]["app"] == "SearchHost.exe" and ctx_start["visible"][0]["active"] is True
+    # Browser [0, 0, 900, 1040] is now partially covered by SearchHost [400, 200, 1200, 950] -> click must stay outside SearchHost!
+    browser_entry = next(v for v in ctx_start["visible"] if v["app"] == "chrome.exe")
+    assert browser_entry["partially_covered"] is True
+    bx, by = browser_entry["click"]
+    brx, bry = round(bx * 1919 / 999.0), round(by * 1079 / 999.0)
+    assert not (400 <= brx < 1200 and 200 <= bry < 950)
+
+    # Codex R1 P2-1 regression: AlwaysOnTop window ABOVE omitted SearchHost (and fully inside SearchHost's rect)
+    # must stay at visible[0] and NOT be occluded by SearchHost!
+    by_hwnd[98] = {"hwnd": 98, "pid": 98, "tid": 98, "title": "HUD", "rect": (500, 300, 800, 500), "exstyle": 0, "owner": 0, "app": "AlwaysOnTop.exe"}
+    windows.insert(0, by_hwnd[98])
+    z_order[:] = [by_hwnd[98], by_hwnd[99]] + windows[1:]
+    ctx_top = d.window_context()
+    assert ctx_top["active"]["app"] == "SearchHost.exe"
+    assert [v["app"] for v in ctx_top["visible"][:2]] == ["AlwaysOnTop.exe", "SearchHost.exe"]
+    assert ctx_top["visible"][1]["partially_covered"] is True
+    windows.pop(0)
+
+    # Unresolvable Z-order (disconnected GetWindow chain, non-topmost fg) recovers active_info ONLY without occluding visible[]
+    by_hwnd[99]["rect"] = (0, 0, 1920, 1080)
+    by_hwnd[99]["exstyle"] = 0
+    z_order[:] = list(windows)  # hwnd 99 disconnected from z_order chain -> GW_HWNDPREV/GW_HWNDNEXT return None
+    ctx_unres = d.window_context()
+    assert ctx_unres["active"]["app"] == "SearchHost.exe"
+    assert any(v["app"] == "chrome.exe" for v in ctx_unres["visible"])
+    assert all(v["app"] != "SearchHost.exe" for v in ctx_unres["visible"])
+
+    # Codex R2/R3 P2 regression: sole WS_EX_TOPMOST omitted foreground that IS globally topmost
+    # (GetTopWindow(NULL) == 99) resolves to slot 0 and occludes covered windows, whereas if a higher-band
+    # window sits above it (GetTopWindow(NULL) != 99), it MUST fall back to active-only and preserve the upper window!
+    by_hwnd[99]["exstyle"] = 0x00000008  # WS_EX_TOPMOST
+    z_order[:] = [by_hwnd[99]] + windows  # _fake_get_window returns None across topmost boundary, GetTopWindow==99
+    ctx_sole_top = d.window_context()
+    assert ctx_sole_top["active"]["app"] == "SearchHost.exe"
+    assert [v["app"] for v in ctx_sole_top["visible"]] == ["SearchHost.exe"]
+
+    # Higher-band window (non-topmost style) sitting above omitted topmost SearchHost (GetTopWindow != 99):
+    # MUST NOT insert SearchHost at slot 0 or evict BandAbove.exe!
+    by_hwnd[97] = {"hwnd": 97, "pid": 97, "tid": 97, "title": "BandAbove", "rect": (500, 300, 800, 500), "exstyle": 0, "owner": 0, "app": "BandAbove.exe"}
+    windows.insert(0, by_hwnd[97])
+    z_order[:] = [by_hwnd[97], by_hwnd[99]] + windows[1:]
+    ctx_band_above = d.window_context()
+    assert ctx_band_above["active"]["app"] == "SearchHost.exe"
+    assert any(v["app"] == "BandAbove.exe" for v in ctx_band_above["visible"])
+    assert all(v["app"] != "SearchHost.exe" for v in ctx_band_above["visible"])
+    windows.pop(0)
+
+    # Codex R4 P2 regression: race where EnumWindows collected [Browser, HUD] before HUD became topmost
+    # (so GetTopWindow(NULL) == HUD while GW_HWNDNEXT(SearchHost) == Browser at enum_pos 0):
+    # slot 0 MUST require GetTopWindow(NULL) == SearchHost, otherwise fall back to active-only and preserve HUD!
+    saved_race = list(windows)
+    saved_hud_rect = by_hwnd[98]["rect"]
+    by_hwnd[98]["rect"] = (1200, 300, 1600, 600)  # non-overlapping with Browser (0..900), covered by full-screen SearchHost
+    by_hwnd[98]["exstyle"] = 0x00000008
+    by_hwnd[99]["exstyle"] = 0
+    by_hwnd[99]["rect"] = (0, 0, 1920, 1080)
+    windows[:] = [by_hwnd[30], by_hwnd[98]]  # stale EnumWindows order: [Browser, HUD]
+    z_order[:] = [by_hwnd[98], by_hwnd[99], by_hwnd[30]]  # live Z-order: HUD (topmost) -> SearchHost -> Browser
+    ctx_race = d.window_context()
+    assert ctx_race["active"]["app"] == "SearchHost.exe"
+    assert any(v["app"] == "AlwaysOnTop.exe" for v in ctx_race["visible"])
+    assert all(v["app"] != "SearchHost.exe" for v in ctx_race["visible"])
+    windows[:] = saved_race
+    by_hwnd[98]["rect"] = saved_hud_rect
+    by_hwnd[98]["exstyle"] = 0
+
+    # Codex R5/R6 P2 regressions:
+    # Case A (all non-topmost, independently exercises EnumWindows re-check): live EnumWindows shifts
+    # between call 1 ([Prefix, Browser, HUD]) and call 2 ([Prefix, HUD, Browser]) -> rejects stale slot 1 merge!
+    by_hwnd[96] = {"hwnd": 96, "pid": 96, "tid": 96, "title": "Prefix", "rect": (0, 0, 200, 200), "exstyle": 0, "owner": 0, "app": "Prefix.exe"}
+    by_hwnd[98]["rect"] = (1200, 300, 1600, 600)
+    by_hwnd[98]["exstyle"] = 0
+    by_hwnd[99]["exstyle"] = 0
+    by_hwnd[99]["rect"] = (0, 0, 1920, 1080)
+    enum_seq = [
+        [by_hwnd[96], by_hwnd[30], by_hwnd[98]],
+        [by_hwnd[96], by_hwnd[98], by_hwnd[30]],
+    ]
+    orig_enum = ns["enum_windows"]
+    ns["enum_windows"] = lambda cb, lp: [cb(w["hwnd"], lp) for w in (enum_seq.pop(0) if enum_seq else [by_hwnd[96], by_hwnd[98], by_hwnd[30]])]
+    z_order[:] = [by_hwnd[96], by_hwnd[98], by_hwnd[99], by_hwnd[30]]
+    ctx_slot1_shift = d.window_context()
+    assert ctx_slot1_shift["active"]["app"] == "SearchHost.exe"
+    assert any(v["app"] == "AlwaysOnTop.exe" for v in ctx_slot1_shift["visible"])
+    assert all(v["app"] != "SearchHost.exe" for v in ctx_slot1_shift["visible"])
+    ns["enum_windows"] = orig_enum
+
+    # Case B: even if EnumWindows returns the same stale [Prefix, Browser, HUD] list twice, topmost HUD after slot 1 rejects merge
+    by_hwnd[96]["exstyle"] = 0x00000008
+    by_hwnd[98]["exstyle"] = 0x00000008
+    windows[:] = [by_hwnd[96], by_hwnd[30], by_hwnd[98]]
+    ctx_slot1_inv = d.window_context()
+    assert ctx_slot1_inv["active"]["app"] == "SearchHost.exe"
+    assert any(v["app"] == "AlwaysOnTop.exe" for v in ctx_slot1_inv["visible"])
+    assert all(v["app"] != "SearchHost.exe" for v in ctx_slot1_inv["visible"])
+
+    # Case C (Codex R6 P2): EnumWindows stays [Prefix, HUD] across both calls, while SearchHost itself moves
+    # from [Prefix, SearchHost, HUD] (slot 1) to [Prefix, HUD, SearchHost] (slot 2) between slot check and re-check ->
+    # slot re-check detects drift and falls back to active-only so HUD is NOT evicted!
+    by_hwnd[96]["exstyle"] = 0
+    by_hwnd[98]["exstyle"] = 0
+    windows[:] = [by_hwnd[96], by_hwnd[98]]
+    z_order[:] = [by_hwnd[96], by_hwnd[99], by_hwnd[98]]
+    enum_calls = [0]
+
+    def _shifting_enum(cb, lp):
+        enum_calls[0] += 1
+        if enum_calls[0] == 2:
+            # Foreground moved behind HUD right before second EnumWindows + second _find_zorder_slot
+            z_order[:] = [by_hwnd[96], by_hwnd[98], by_hwnd[99]]
+        return [cb(w["hwnd"], lp) for w in windows]
+
+    ns["enum_windows"] = _shifting_enum
+    ctx_fg_moved = d.window_context()
+    assert ctx_fg_moved["active"]["app"] == "SearchHost.exe"
+    assert any(v["app"] == "AlwaysOnTop.exe" for v in ctx_fg_moved["visible"])
+    assert all(v["app"] != "SearchHost.exe" for v in ctx_fg_moved["visible"])
+    ns["enum_windows"] = orig_enum
+
+    windows[:] = saved_race
+    by_hwnd[98]["rect"] = saved_hud_rect
+    by_hwnd[98]["exstyle"] = 0
+
+    # Topmost enumerated window above a non-topmost omitted fg resolved via downward GW_HWNDNEXT walk
+    by_hwnd[98]["exstyle"] = 0x00000008
+    by_hwnd[99]["exstyle"] = 0
+    by_hwnd[99]["rect"] = (400, 200, 1200, 950)
+    windows.insert(0, by_hwnd[98])
+    z_order[:] = [by_hwnd[98], by_hwnd[99]] + windows[1:]  # PREV stops at topmost boundary; NEXT hits chrome -> slot 1!
+    ctx_down = d.window_context()
+    assert [v["app"] for v in ctx_down["visible"][:2]] == ["AlwaysOnTop.exe", "SearchHost.exe"]
+    windows.pop(0)
+    by_hwnd[98]["exstyle"] = 0
+
+    # Offscreen shell-band foreground preserves privacy (active={"on_screen": False}), and include_offscreen populates other[]
+    by_hwnd[99]["rect"] = (2000, 0, 2800, 800)
+    z_order[:] = [by_hwnd[99]] + windows
+    ctx_off = d.window_context()
+    assert ctx_off["active"] == {"on_screen": False}
+    assert all(v["app"] != "SearchHost.exe" for v in ctx_off["visible"])
+    ctx_off_inc = d.window_context(include_offscreen=True)
+    assert ctx_off_inc["active"]["app"] == "SearchHost.exe" and ctx_off_inc["active"]["on_screen"] is False
+    assert any(o["app"] == "SearchHost.exe" and o["state"] == "other_monitor" for o in ctx_off_inc.get("other", []))
+
+    # Codex R1 P2-2 regression: omitted SearchHost covers first 12 enumerated windows, leaving 13th Target.exe exposed;
+    # 12-item visible cap MUST apply AFTER SearchHost occlusion so Target.exe is returned!
+    saved_windows = list(windows)
+    many_wins = []
+    for idx in range(12):
+        h = 200 + idx
+        w = {"hwnd": h, "pid": h, "tid": h, "title": f"Covered{idx}", "rect": (100, 100, 900, 800), "exstyle": 0, "owner": 0, "app": f"cov{idx}.exe"}
+        by_hwnd[h] = w
+        many_wins.append(w)
+    target_w = {"hwnd": 299, "pid": 299, "tid": 299, "title": "Target", "rect": (1200, 100, 1800, 800), "exstyle": 0, "owner": 0, "app": "Target.exe"}
+    by_hwnd[299] = target_w
+    many_wins.append(target_w)
+    by_hwnd[99]["rect"] = (0, 0, 1000, 1000)
+    windows[:] = many_wins
+    z_order[:] = [by_hwnd[99]] + many_wins
+    ctx_13 = d.window_context()
+    assert [v["app"] for v in ctx_13["visible"]] == ["SearchHost.exe", "Target.exe"]
+    windows[:] = saved_windows
+
+    # Claude R1 P2-1 + P3-1 + Test gap: Desktop (Program Manager and untitled WorkerW) placed FIRST in EnumWindows
+    # must report distinct "Desktop (explorer.exe)" (never colliding with File Explorer "explorer.exe")
+    # AND must NOT occlude behind windows or appear in visible[]!
+    by_hwnd[50] = {"hwnd": 50, "pid": 1, "tid": 1, "title": "Program Manager", "cls": "Progman", "rect": (0, 0, 1920, 1080), "exstyle": 0, "owner": 0, "app": "explorer.exe"}
+    windows.insert(0, by_hwnd[50])
+    z_order[:] = list(windows)
+    ns["foreground"] = lambda: 50
+    ctx_desk = d.window_context()
+    assert ctx_desk["active"]["app"] == "Desktop (explorer.exe)"
+    assert all(v["title"] != "Program Manager" for v in ctx_desk["visible"])
+    assert any(v["app"] == "chrome.exe" for v in ctx_desk["visible"])  # wallpaper did NOT occlude behind apps
+    windows.pop(0)
+
+    by_hwnd[51] = {"hwnd": 51, "pid": 1, "tid": 1, "title": "", "cls": "WorkerW", "rect": (0, 0, 1920, 1080), "exstyle": 0, "owner": 0, "app": "explorer.exe"}
+    windows.insert(0, by_hwnd[51])
+    z_order[:] = list(windows)
+    ns["foreground"] = lambda: 51
+    ctx_workerw = d.window_context()
+    assert ctx_workerw["active"]["app"] == "Desktop (explorer.exe)"
+    assert any(v["app"] == "chrome.exe" for v in ctx_workerw["visible"])
+    windows.pop(0)
+
+    # Desktop -> File Explorer ("explorer.exe") produces distinct active.app values so session foreground diff fires!
+    by_hwnd[52] = {"hwnd": 52, "pid": 1, "tid": 1, "title": "This PC", "cls": "CabinetWClass", "rect": (100, 100, 1100, 800), "exstyle": 0, "owner": 0, "app": "explorer.exe"}
+    windows.insert(0, by_hwnd[52])
+    z_order[:] = list(windows)
+    ns["foreground"] = lambda: 52
+    ctx_explorer = d.window_context()
+    assert ctx_explorer["active"]["app"] == "explorer.exe"
+    assert ctx_explorer["active"]["app"] != ctx_desk["active"]["app"]
+    assert ctx_explorer["visible"][0]["app"] == "explorer.exe"
+    windows.pop(0)
+
+    # Windows Input Experience (localized title ok via TextInputHost.exe + CoreWindow):
+    # foreground populates active_info without occluding behind apps, non-foreground does not occlude either,
+    # while an ordinary app with the English title stays visible
+    by_hwnd[53] = {"hwnd": 53, "pid": 53, "tid": 53, "title": "Windows 입력 환경", "cls": "Windows.UI.Core.CoreWindow", "rect": (0, 0, 1920, 1080), "exstyle": 0, "owner": 0, "app": "TextInputHost.exe"}
+    windows.insert(0, by_hwnd[53])
+    z_order[:] = list(windows)
+    ns["foreground"] = lambda: 53
+    ctx_inp = d.window_context()
+    assert ctx_inp["active"]["app"] == "TextInputHost.exe"
+    assert all(v["app"] != "TextInputHost.exe" for v in ctx_inp["visible"])
+    assert any(v["app"] == "chrome.exe" for v in ctx_inp["visible"])
+    ns["foreground"] = lambda: 30
+    ctx_inp_bg = d.window_context()
+    assert all(v["app"] != "TextInputHost.exe" for v in ctx_inp_bg["visible"])
+    assert any(v["app"] == "chrome.exe" for v in ctx_inp_bg["visible"])
+    windows.pop(0)
+
+    by_hwnd[56] = {"hwnd": 56, "pid": 56, "tid": 56, "title": "Windows Input Experience", "cls": "Notepad", "rect": (100, 100, 900, 700), "exstyle": 0, "owner": 0, "app": "notepad.exe"}
+    windows.insert(0, by_hwnd[56])
+    z_order[:] = list(windows)
+    ns["foreground"] = lambda: 56
+    ctx_not_inp = d.window_context()
+    assert ctx_not_inp["active"]["app"] == "notepad.exe"
+    assert ctx_not_inp["visible"][0]["app"] == "notepad.exe"
+    windows.pop(0)
+
+    # Click-through (WS_EX_LAYERED | WS_EX_TRANSPARENT) omitted foreground must NOT occlude behind windows
+    by_hwnd[99]["rect"] = (0, 0, 1920, 1080)
+    by_hwnd[99]["exstyle"] = 0x00080020
+    by_hwnd[99]["visible"] = True
+    z_order[:] = [by_hwnd[99]] + windows
+    ns["foreground"] = lambda: 99
+    ctx_ct = d.window_context()
+    assert ctx_ct["active"]["app"] == "SearchHost.exe"
+    assert any(v["app"] == "chrome.exe" for v in ctx_ct["visible"])
+    by_hwnd[99]["exstyle"] = 0
+
+    # Ordinary app or File Explorer folder titled "Program Manager" (non-Progman) must NOT be misclassified as Desktop
+    by_hwnd[54] = {"hwnd": 54, "pid": 54, "tid": 54, "title": "Program Manager", "cls": "Notepad", "rect": (100, 100, 900, 700), "exstyle": 0, "owner": 0, "app": "notepad.exe"}
+    windows.insert(0, by_hwnd[54])
+    z_order[:] = list(windows)
+    ns["foreground"] = lambda: 54
+    ctx_not_desk = d.window_context()
+    assert ctx_not_desk["active"]["app"] == "notepad.exe"
+    assert ctx_not_desk["visible"][0]["app"] == "notepad.exe"
+    windows.pop(0)
+
+    by_hwnd[55] = {"hwnd": 55, "pid": 1, "tid": 1, "title": "Program Manager", "cls": "CabinetWClass", "rect": (100, 100, 900, 700), "exstyle": 0, "owner": 0, "app": "explorer.exe"}
+    windows.insert(0, by_hwnd[55])
+    z_order[:] = list(windows)
+    ns["foreground"] = lambda: 55
+    ctx_folder_pm = d.window_context()
+    assert ctx_folder_pm["active"]["app"] == "explorer.exe"
+    assert ctx_folder_pm["visible"][0]["app"] == "explorer.exe"
+    windows.pop(0)
+
+    # Hidden/cloaked/ignore_pid omitted foreground must NOT leak into active_info or visible[]
+    by_hwnd[99]["rect"] = (400, 200, 1200, 950)
+    by_hwnd[99]["visible"] = False
+    z_order[:] = [by_hwnd[99]] + windows
+    ns["foreground"] = lambda: 99
+    ctx_hidden = d.window_context()
+    assert ctx_hidden["active"] is None
+    assert all(v["app"] != "SearchHost.exe" for v in ctx_hidden["visible"])
+    by_hwnd[99]["visible"] = True
+    d._is_cloaked = lambda hwnd: hwnd == 99
+    ctx_cloaked = d.window_context()
+    assert ctx_cloaked["active"] is None
+    assert all(v["app"] != "SearchHost.exe" for v in ctx_cloaked["visible"])
+    d._is_cloaked = lambda hwnd: False
+    ctx_ignored = d.window_context(ignore_pid=99)
+    assert ctx_ignored["active"] is None
+    assert all(v["app"] != "SearchHost.exe" for v in ctx_ignored["visible"])
 
 
 def test_local_next_tick_and_settle_service_zoom_crop(tmp_path):

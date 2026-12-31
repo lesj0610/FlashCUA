@@ -1025,6 +1025,20 @@ class Session(session.Session):
                 "(any monitor aspect ratio: 16:9, 16:10, 21:9, 32:9, portrait, etc.).",
             )
             self.ctx.head = self.ctx.enc(self.ctx.system)
+        grounding_doc = (
+            "\nOS GROUNDING RULES:\n"
+            "- When an OS foreground process line is present, always verify it before acting; never mistake "
+            "the currently focused window (e.g. a chat/agent window displaying your prompt) for a different target app.\n"
+            "- When a visible target window has partially_covered=true and exposed_click is present, "
+            "click its exposed_click [x,y] instead of the center of rect (if exposed_click is omitted, "
+            "use taskbar/UIA/Alt+Tab instead of clicking covered areas).\n"
+            "- If OS state after click!(x,y) shows you focused the wrong app or stayed on the wrong app, "
+            "NEVER click the same (x,y) again; use exposed_click, UIA control centers, or another method.\n"
+            "- In OS search/launcher overlays (e.g. Start/Search), type the target app name immediately "
+            "once the overlay opens, then press Enter only when the highlighted best match is the target app "
+            "(or click the matching app result — never a Recent search history entry or a filter tab like Settings/Documents)."
+        )
+        self.ctx.system = self.ctx.system + grounding_doc
         if self.supports_zoom:
             ux, uy = int(self.units[0]), int(self.units[1])
             zoom_doc = (
@@ -1032,22 +1046,13 @@ class Session(session.Session):
                 f"coordinate grid, live pointer crosshair ring, and OS UI element centers (when available), "
                 f"without moving the mouse. Always use the same full-screen coordinates as click! "
                 f"(0..{ux} x 0..{uy}) for zoom!/click!/move!/double!.\n"
-                f"PRECISION CLICK RULE:\n"
-                f"- Always verify the OS foreground process line before acting; never mistake the currently "
-                f"focused window (e.g. a chat/agent window displaying your prompt) for a different target app.\n"
-                f"- When a visible target window has partially_covered=true and exposed_click is present, "
-                f"click its exposed_click [x,y] instead of the center of rect (if exposed_click is omitted, "
-                f"use taskbar/UIA/Alt+Tab or zoom! instead of clicking covered areas).\n"
-                f"- If OS state after click!(x,y) shows you focused the wrong app or stayed on the wrong app, "
-                f"NEVER click the same (x,y) again; use exposed_click, UIA control centers, or zoom!.\n"
-                f"- In OS search/launcher overlays, check UIA control kind/name (app/listitem vs filter tab "
-                f"like Settings/Documents) before clicking, or press Enter to launch the highlighted match.\n"
-                f"- Before clicking any small/dense target (taskbar icons, system tray, narrow tabs/buttons, "
-                f"spreadsheet cells, ribbon controls, game/remote HUDs) not listed in UIA controls, OR right "
-                f"after a click with no visible effect, call zoom!X1,Y1,X2,Y2 FIRST instead of guessing."
+                f"PRECISION CLICK RULE: Before clicking any small/dense target (taskbar icons, system tray, "
+                f"narrow tabs/buttons, spreadsheet cells, ribbon controls, game/remote HUDs) not listed in "
+                f"UIA controls, OR right after a click with no visible effect, call zoom!X1,Y1,X2,Y2 FIRST "
+                f"instead of guessing."
             )
             self.ctx.system = self.ctx.system + zoom_doc
-            self.ctx.head = self.ctx.enc(self.ctx.system)
+        self.ctx.head = self.ctx.enc(self.ctx.system)
         self.link.send(wire.LOG, wire.ctrl(units=self.units, after_input_ms=self.settle))
         self.history_room = max(2048, self.engine.context - int(self.o.get("max_tokens", 1024)) - 2500)
         self.full = min(self.full, self.history_room)
