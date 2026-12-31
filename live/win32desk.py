@@ -219,9 +219,17 @@ class DirectCapture:
     @staticmethod
     def check(hr):
         if hr < 0:
-            if hr & 0xffffffff == 0x80070005:  # E_ACCESSDENIED
+            code = hr & 0xffffffff
+            if code == 0x80070005:  # E_ACCESSDENIED
                 raise PermissionError("Windows denied access to the desktop")
-            raise OSError(f"DirectX display capture failed (HRESULT 0x{hr & 0xffffffff:08x})")
+            if code in (0x80040F01, 0x80040F02, 0x80040F03):
+                err = OSError(f"Live window filter capture failed (HRESULT 0x{code:08x})")
+                err.hresult = code
+                err.window_filter_error = True
+                raise err
+            err = OSError(f"DirectX display capture failed (HRESULT 0x{code:08x})")
+            err.hresult = code
+            raise err
 
     def grab(self, after_action=False):
         # The compositor can still be presenting the result of a click when
@@ -524,10 +532,14 @@ class Desk(Screen):
         self.backend = os.getenv("LIVE_CAPTURE", "auto").lower()
         if self.backend not in ("auto", "wgc", "dxgi", "gdi"):
             raise ValueError("LIVE_CAPTURE must be auto, wgc, dxgi or gdi")
+        self._requested_backend = self.backend
         self.fallback = None
         if window:
             self.box = window_box(window)
             self.name = f"window {window}"
+            self._monitor_index = None
+            self._monitor_device = None
+            self._monitor_box = None
         else:
             screens = monitors()
             primary = next((i for i, m in enumerate(screens, 1) if m.get("is_primary")), 1)
@@ -537,6 +549,9 @@ class Desk(Screen):
             m = screens[index - 1]
             self.box = m["left"], m["top"], m["width"], m["height"]
             self.name = f"monitor {index}"
+            self._monitor_index = index
+            self._monitor_device = m.get("device")
+            self._monitor_box = self.box
         self.left, self.top, self.W, self.H = self.box
         if min(self.W, self.H) <= 0:
             raise RuntimeError("no visible desktop")
@@ -549,6 +564,30 @@ class Desk(Screen):
             raise RuntimeError("display configuration changed")
         if self.window and (foreground() != self.window or window_box(self.window) != self.box):
             raise RuntimeError("test window moved or lost focus")
+
+    def _check_monitor(self):
+        self.check()
+        expected = getattr(self, "_monitor_box", None)
+        if not expected or self.window:
+            return
+        screens = monitors()
+        dev = getattr(self, "_monitor_device", None)
+        idx = getattr(self, "_monitor_index", None)
+        if dev is not None:
+            matched = any(
+                m.get("device") == dev and (m["left"], m["top"], m["width"], m["height"]) == expected
+                for m in screens
+            )
+        elif idx is not None and 1 <= idx <= len(screens):
+            m = screens[idx - 1]
+            matched = (m["left"], m["top"], m["width"], m["height"]) == expected
+        else:
+            matched = any(
+                (m["left"], m["top"], m["width"], m["height"]) == expected
+                for m in screens
+            )
+        if not matched:
+            raise RuntimeError("display configuration changed")
 
     def grab(self):
         self.check()
@@ -1233,6 +1272,8 @@ class Desk(Screen):
         if self.panel and self.window_filter is None:
             self.window_filter = WindowFilter(self.panel, self.box)
         if self.backend != "gdi":
+            was_dxgi = self.backend == "dxgi"
+            requested = getattr(self, "_requested_backend", "auto")
             try:
                 if self.direct is None:
                     self.direct = DirectCapture(self.box, self.size, self.window_filter)
@@ -1242,22 +1283,54 @@ class Desk(Screen):
                 self.check()
                 return pixels, taken
             except OSError as error:
-                # Fall back during setup only. If we lose a live desktop or
-                # permission, stop the run rather than using stale pixels.
-                if self.backend == "dxgi" or isinstance(error, PermissionError):
+                if isinstance(error, PermissionError):
                     raise
+                # Verify display geometry/monitor topology before attempting any recovery
+                # so topology changes (e.g. 2x1080p -> 1x3840x1080) still stop cleanly.
+                self._check_monitor()
                 if self.direct is not None:
                     self.direct.close()
                     self.direct = None
+                if was_dxgi:
+                    # Standard DXGI recovery: transient desktop/DWM/filter errors
+                    # (e.g. DXGI_ERROR_ACCESS_LOST, E_FAIL, Magnifier E_FILTER_*)
+                    # retry once with a freshly opened capture (and filter if active).
+                    if self.panel and self.window_filter is not None:
+                        self.window_filter.close()
+                        self.window_filter = None
+                    try:
+                        if self.panel:
+                            self.window_filter = WindowFilter(self.panel, self.box)
+                        self.direct = DirectCapture(self.box, self.size, self.window_filter)
+                        taken = time.perf_counter()
+                        pixels = self.direct.grab(after_action)
+                        self._check_monitor()
+                        return pixels, taken
+                    except OSError as retry_error:
+                        if self.direct is not None:
+                            self.direct.close()
+                            self.direct = None
+                        if (
+                            isinstance(retry_error, PermissionError)
+                            or requested == "dxgi"
+                            or (self.panel and self.window_filter is None)
+                        ):
+                            raise
+                        self._check_monitor()
+                        error = retry_error
+                elif requested == "dxgi":
+                    raise
                 self.fallback = str(error)
                 self.backend = "gdi"
         if self.size == (self.W, self.H) and not self.panel:
-            return super().look()
+            res = super().look()
+            self._check_monitor()
+            return res
         if self.scaled is None:
             self.scaled = ScaledCapture(self.size)
         taken = time.perf_counter()
         pixels = np.asarray(self.scaled.grab(self.box, self.window_filter))
-        self.check()
+        self._check_monitor()
         return pixels, taken
 
     def invalidate_ui_cache(self):

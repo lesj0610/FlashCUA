@@ -976,15 +976,46 @@ class CaptureTests(unittest.TestCase):
         self.gdi.assert_not_called()
 
     def test_permission_and_access_loss_abort_the_task(self):
+        # Permission errors always abort immediately without retry or GDI fallback.
         self.dd.side_effect = PermissionError("denied")
         with self.assertRaises(PermissionError):
             self.desk.look()
+        self.gdi.assert_not_called()
+
+        # Explicit LIVE_CAPTURE=dxgi retries once on runtime access loss, then aborts without GDI fallback.
         self.dd.side_effect = None
-        self.dd.return_value.grab.side_effect = [object(), OSError("lost access")]
+        first_dxgi = Mock()
+        second_dxgi = Mock()
+        first_dxgi.grab.side_effect = [object(), OSError("lost access")]
+        second_dxgi.grab.side_effect = [OSError("lost access")]
+        self.dd.side_effect = [first_dxgi, second_dxgi]
+        self.desk._requested_backend = "dxgi"
         self.desk.look()
         with self.assertRaisesRegex(OSError, "lost access"):
             self.desk.look()
         self.gdi.assert_not_called()
+
+    def test_auto_runtime_dxgi_recovers_once_or_falls_back_to_gdi(self):
+        # Transient runtime access loss recovers on 1x re-open and stays on DXGI.
+        recovered_frame = object()
+        first_dxgi = Mock()
+        second_dxgi = Mock()
+        first_dxgi.grab.side_effect = [object(), OSError("lost access")]
+        second_dxgi.grab.return_value = recovered_frame
+        self.dd.side_effect = [first_dxgi, second_dxgi]
+        self.desk.look()
+        self.assertIs(self.desk.look()[0], recovered_frame)
+        self.assertEqual(self.desk.backend, "dxgi")
+        self.gdi.assert_not_called()
+
+        # Persistent failure after re-open falls back cleanly to GDI under LIVE_CAPTURE=auto.
+        third_dxgi = Mock()
+        second_dxgi.grab.side_effect = [OSError("lost access")]
+        third_dxgi.grab.side_effect = [OSError("still lost")]
+        self.dd.side_effect = [third_dxgi]
+        self.gdi.return_value.grab.return_value = np.zeros((736, 1280, 3), np.uint8)
+        self.assertEqual(self.desk.look()[0].shape, (736, 1280, 3))
+        self.assertEqual((self.desk.backend, self.desk.fallback), ("gdi", "still lost"))
 
     def test_unchanged_and_post_action_frames(self):
         capture = object.__new__(self.dd_original)

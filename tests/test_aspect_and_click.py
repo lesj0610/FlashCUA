@@ -763,7 +763,8 @@ def test_win32desk_grab_crop_never_spawns_second_window_filter():
     src = (LIVE / "win32desk.py").read_text(encoding="utf-8")
     hdr = (LIVE / "window_filter.h").read_text(encoding="utf-8")
     assert "filter_gdi_rect" in hdr
-    assert "savedCurrent = f->current;" in hdr
+    assert "savedPrevCount = f->prevCount;" in hdr
+    assert "savedCurCount = f->curCount;" in hdr
     assert "panel_overlaps_rect" in src
     assert "_service_pending_crop" in src
     # Ensure grab_crop itself does not instantiate a second WindowFilter(...)
@@ -2607,3 +2608,295 @@ def test_cli_play_os_busy_moved_recheck_and_win_changed_sync_uia(tmp_path):
         mid_run.saver.shutdown(wait=False)
         assert sent_mid, f"no CTRL emitted for mode={mode}"
         assert "os_busy" not in sent_mid[0], f"os_busy leaked on mid-cursor_busy switch (mode={mode})"
+
+
+def test_win32desk_dxgi_runtime_recovery_and_error_classification():
+    """Verify v0.4.9 DXGI/WindowFilter error classification, 1x runtime re-open, GDI fallback, and safety guards."""
+    import ast
+    import time
+    import numpy as np
+
+    src = (LIVE / "win32desk.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    dc_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DirectCapture")
+    check_fn = next(m for m in dc_cls.body if isinstance(m, ast.FunctionDef) and m.name == "check")
+    desk_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Desk")
+    look_fn = next(m for m in desk_cls.body if isinstance(m, ast.FunctionDef) and m.name == "look")
+    check_mon_fn = next(m for m in desk_cls.body if isinstance(m, ast.FunctionDef) and m.name == "_check_monitor")
+
+    # 1) DirectCapture.check HRESULT classification
+    dc_mod = ast.Module(body=[check_fn], type_ignores=[])
+    ast.fix_missing_locations(dc_mod)
+    dc_ns = {}
+    exec(compile(dc_mod, str(LIVE / "win32desk.py"), "exec"), dc_ns)
+    check = dc_ns["check"]
+
+    with pytest.raises(PermissionError):
+        check(-0x7FF8FFFB)  # 0x80070005 E_ACCESSDENIED
+
+    for code in (0x80040F01, 0x80040F02, 0x80040F03):
+        signed = code - 0x100000000
+        with pytest.raises(OSError) as ei:
+            check(signed)
+        assert "Live window filter capture failed" in str(ei.value)
+        assert getattr(ei.value, "hresult", None) == code
+        assert getattr(ei.value, "window_filter_error", False) is True
+
+    with pytest.raises(OSError) as ei_dxgi:
+        check(-0x7FFFBFFB)  # 0x80004005 E_FAIL
+    assert "DirectX display capture failed (HRESULT 0x80004005)" in str(ei_dxgi.value)
+    assert getattr(ei_dxgi.value, "hresult", None) == 0x80004005
+    assert getattr(ei_dxgi.value, "window_filter_error", False) is False
+
+    # 2) Desk.look runtime DXGI recovery + fallback + safety invariants
+    class _BaseScreen:
+        def look(self):
+            return np.zeros((4, 4, 3), dtype=np.uint8), 0.0
+
+    class _DeskHarness(_BaseScreen):
+        pass
+
+    desk_cls_ast = ast.ClassDef(
+        name="_ExecDesk",
+        bases=[ast.Name(id="_DeskHarness", ctx=ast.Load())],
+        keywords=[],
+        body=[look_fn, check_mon_fn],
+        decorator_list=[],
+    )
+    desk_mod = ast.Module(body=[desk_cls_ast], type_ignores=[])
+    ast.fix_missing_locations(desk_mod)
+
+    def _make_desk(dc_factory, wf_factory, gdi_factory, *, backend="auto", requested="auto", panel=123, local=False, monitors_fn=None):
+        ns = {
+            "_DeskHarness": _DeskHarness,
+            "time": time,
+            "np": np,
+            "GraphicsCapture": None,
+            "WindowFilter": wf_factory,
+            "DirectCapture": dc_factory,
+            "ScaledCapture": gdi_factory,
+            "monitors": monitors_fn or (lambda: [{"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True}]),
+        }
+        exec(compile(desk_mod, str(LIVE / "win32desk.py"), "exec"), ns)
+
+        class _TestDesk(ns["_ExecDesk"]):
+            def check(self):
+                pass
+
+            def _service_pending_crop(self):
+                pass
+
+            def pause(self):
+                if self.direct is not None:
+                    self.direct.close()
+                    self.direct = None
+
+        d = _TestDesk()
+        d.window = None
+        d.box = (0, 0, 1920, 1080)
+        d.W, d.H = 1920, 1080
+        d.size = (1280, 736)
+        d._monitor_index = 1
+        d._monitor_device = None
+        d._monitor_box = d.box
+        d.panel = panel
+        d.window_filter = None
+        d.local = local
+        d.waited = 0.0
+        d.contact = None
+        d.device = None
+        d.direct = None
+        d.scaled = None
+        d.backend = backend
+        d._requested_backend = requested
+        d.fallback = None
+        return d
+
+    px_ok = np.full((4, 4, 3), 7, dtype=np.uint8)
+    px_gdi = np.full((4, 4, 3), 9, dtype=np.uint8)
+
+    # Case A: runtime DXGI E_FAIL recovers on 1x re-open (recreating both DirectCapture & WindowFilter)
+    wf_events = []
+    dc_events = []
+
+    class _WFOk:
+        def __init__(self, panel, box):
+            wf_events.append(("open", panel, box))
+        def close(self):
+            wf_events.append(("close",))
+
+    class _DCRecover:
+        calls = 0
+        def __init__(self, box, size, wf):
+            _DCRecover.calls += 1
+            self.id = _DCRecover.calls
+            dc_events.append(("open", self.id, wf is not None))
+        def grab(self, after_action=False):
+            if self.id == 1:
+                raise OSError("DirectX display capture failed (HRESULT 0x80004005)")
+            return px_ok
+        def close(self):
+            dc_events.append(("close", self.id))
+
+    class _GDINotUsed:
+        def __init__(self, size):
+            raise AssertionError("GDI should not be used when DXGI re-open succeeds")
+
+    d_rec = _make_desk(_DCRecover, _WFOk, _GDINotUsed, backend="dxgi", requested="auto", panel=123)
+    d_rec.window_filter = _WFOk(123, d_rec.box)
+    d_rec.direct = _DCRecover(d_rec.box, d_rec.size, d_rec.window_filter)
+    out_px, _ = d_rec.look()
+    assert out_px is px_ok
+    assert d_rec.backend == "dxgi"
+    assert d_rec.fallback is None
+    assert ("close", 1) in dc_events and ("open", 2, True) in dc_events
+    assert wf_events.count(("close",)) == 1 and len([e for e in wf_events if e[0] == "open"]) == 2
+
+    # Case B: runtime DXGI re-open also fails under requested="auto" -> falls back to GDI WITH recreated WindowFilter
+    gdi_seen_wf = []
+
+    class _DCAlwaysFail:
+        def __init__(self, box, size, wf):
+            pass
+        def grab(self, after_action=False):
+            raise OSError("DirectX display capture failed (HRESULT 0x80004005)")
+        def close(self):
+            pass
+
+    class _GDIFallback:
+        def __init__(self, size):
+            self.size = size
+        def grab(self, box, wf=None):
+            gdi_seen_wf.append(wf)
+            return px_gdi
+        def close(self):
+            pass
+
+    d_fb = _make_desk(_DCAlwaysFail, _WFOk, _GDIFallback, backend="dxgi", requested="auto", panel=123)
+    d_fb.window_filter = _WFOk(123, d_fb.box)
+    d_fb.direct = _DCAlwaysFail(d_fb.box, d_fb.size, d_fb.window_filter)
+    out_fb, _ = d_fb.look()
+    assert np.array_equal(out_fb, px_gdi)
+    assert d_fb.backend == "gdi"
+    assert "0x80004005" in (d_fb.fallback or "")
+    assert len(gdi_seen_wf) == 1 and gdi_seen_wf[0] is not None
+
+    # Case C: if WindowFilter recreation fails during runtime DXGI recovery, NEVER fall back to unfiltered GDI!
+    class _WFFailReopen:
+        n = 0
+        def __init__(self, panel, box):
+            _WFFailReopen.n += 1
+            if _WFFailReopen.n >= 2:
+                raise OSError("Could not capture beneath Live (HRESULT 0x80040f01)")
+        def close(self):
+            pass
+
+    d_wf_fail = _make_desk(_DCAlwaysFail, _WFFailReopen, _GDINotUsed, backend="dxgi", requested="auto", panel=123)
+    d_wf_fail.window_filter = _WFFailReopen(123, d_wf_fail.box)
+    d_wf_fail.direct = _DCAlwaysFail(d_wf_fail.box, d_wf_fail.size, d_wf_fail.window_filter)
+    with pytest.raises(OSError, match="0x80040f01"):
+        d_wf_fail.look()
+    assert d_wf_fail.backend == "dxgi"
+
+    # Case D: explicit LIVE_CAPTURE=dxgi does NOT fall back to GDI; PermissionError never retries/falls back
+    d_strict = _make_desk(_DCAlwaysFail, _WFOk, _GDINotUsed, backend="dxgi", requested="dxgi", panel=123)
+    d_strict.window_filter = _WFOk(123, d_strict.box)
+    d_strict.direct = _DCAlwaysFail(d_strict.box, d_strict.size, d_strict.window_filter)
+    with pytest.raises(OSError, match="0x80004005"):
+        d_strict.look()
+
+    perm_opens = []
+
+    class _DCPerm:
+        def __init__(self, box, size, wf):
+            perm_opens.append(1)
+        def grab(self, after_action=False):
+            raise PermissionError("Windows denied access to the desktop")
+        def close(self):
+            pass
+
+    d_perm = _make_desk(_DCPerm, _WFOk, _GDINotUsed, backend="dxgi", requested="auto", panel=None)
+    d_perm.direct = _DCPerm(d_perm.box, d_perm.size, None)
+    with pytest.raises(PermissionError):
+        d_perm.look()
+    assert len(perm_opens) == 1
+
+    # Case E: setup-time failure (backend="auto") falls back to GDI in 1 call (preserving test_windows.py contract)
+    setup_opens = []
+
+    class _DCSetupFail:
+        def __init__(self, box, size, wf):
+            setup_opens.append(1)
+            raise OSError("display not supported")
+
+    d_setup = _make_desk(_DCSetupFail, _WFOk, _GDIFallback, backend="auto", requested="auto", panel=None)
+    out_setup, _ = d_setup.look()
+    assert np.array_equal(out_setup, px_gdi)
+    assert d_setup.backend == "gdi"
+    assert len(setup_opens) == 1
+
+    # Case F (Codex v0.4.9 R1 P1): monitor topology change with identical virtual bounding box
+    # (e.g. 2x 1920x1080 -> 1x 3840x1080) MUST abort with RuntimeError("display configuration changed")
+    # instead of re-opening DXGI or falling back to GDI on the wrong output!
+    topo_opens = []
+
+    class _DCTopoFail:
+        def __init__(self, box, size, wf):
+            topo_opens.append(1)
+        def grab(self, after_action=False):
+            raise OSError("DirectX display capture failed (HRESULT 0x80004005)")
+        def close(self):
+            pass
+
+    d_topo = _make_desk(
+        _DCTopoFail,
+        _WFOk,
+        _GDINotUsed,
+        backend="dxgi",
+        requested="auto",
+        panel=None,
+        monitors_fn=lambda: [{"left": 0, "top": 0, "width": 3840, "height": 1080, "is_primary": True}],
+    )
+    d_topo.direct = _DCTopoFail(d_topo.box, d_topo.size, None)
+    with pytest.raises(RuntimeError, match="display configuration changed"):
+        d_topo.look()
+    assert len(topo_opens) == 1
+
+    # Case G (Codex v0.4.9 R2 P1): monitor topology change DURING or AFTER GDI capture
+    # (scaled GDI and native-size GDI) MUST also abort via _check_monitor()!
+    topo_state = [[{"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True}]]
+
+    class _GDIChangeMidGrab:
+        def __init__(self, size):
+            pass
+        def grab(self, box, wf=None):
+            topo_state[0] = [{"left": 0, "top": 0, "width": 3840, "height": 1080, "is_primary": True}]
+            return px_gdi
+        def close(self):
+            pass
+
+    d_gdi_topo = _make_desk(
+        _DCAlwaysFail,
+        _WFOk,
+        _GDIChangeMidGrab,
+        backend="gdi",
+        requested="auto",
+        panel=None,
+        monitors_fn=lambda: topo_state[0],
+    )
+    with pytest.raises(RuntimeError, match="display configuration changed"):
+        d_gdi_topo.look()
+
+    # Native-size GDI path (size == (W, H) and panel is None) also enforces _check_monitor()!
+    d_native_topo = _make_desk(
+        _DCAlwaysFail,
+        _WFOk,
+        _GDINotUsed,
+        backend="gdi",
+        requested="auto",
+        panel=None,
+        monitors_fn=lambda: [{"left": 0, "top": 0, "width": 3840, "height": 1080, "is_primary": True}],
+    )
+    d_native_topo.size = (1920, 1080)
+    with pytest.raises(RuntimeError, match="display configuration changed"):
+        d_native_topo.look()
