@@ -11,6 +11,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cwchar>
 #include <string>
@@ -354,6 +355,15 @@ bool is_owned_xaml_island_root(HWND hit_root, HWND expected_root) {
            std::wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0;
 }
 
+LONG round_half_even(double v) {
+    const double fl = std::floor(v);
+    const double diff = v - fl;
+    const long long iv = static_cast<long long>(fl);
+    if (diff > 0.5) return static_cast<LONG>(iv + 1);
+    if (diff < 0.5) return static_cast<LONG>(iv);
+    return static_cast<LONG>((iv & 1LL) ? (iv + 1) : iv);
+}
+
 bool collect_subtree_interactive(
     IUIAutomation* uia,
     HWND root_hwnd,
@@ -362,6 +372,7 @@ bool collect_subtree_interactive(
     IUIAutomationCacheRequest* cache_req,
     LONG mon_l, LONG mon_t, LONG mon_r, LONG mon_b,
     DWORD ignore_pid,
+    int units_x, int units_y,
     bool is_taskbar,
     ULONGLONG start_deadline,
     size_t max_found,
@@ -375,6 +386,10 @@ bool collect_subtree_interactive(
     if (!expected_root) expected_root = root_hwnd;
     DWORD expected_pid = 0;
     GetWindowThreadProcessId(root_hwnd, &expected_pid);
+    const LONG ux = static_cast<LONG>(std::max(1, units_x));
+    const LONG uy = static_cast<LONG>(std::max(1, units_y));
+    const double denom_x = static_cast<double>(std::max<LONG>(1, (mon_r - mon_l) - 1));
+    const double denom_y = static_cast<double>(std::max<LONG>(1, (mon_b - mon_t) - 1));
 
     // Single cross-process TreeScope_Subtree FindAllBuildCache reaches deep UI trees
     // (Windows 11 Start/Search XAML, Electron, Chromium, Office) in one IPC call.
@@ -395,6 +410,7 @@ bool collect_subtree_interactive(
     const ULONGLONG scan_deadline = GetTickCount64() + 25ULL;
     const int limit = std::min(len, max_scan);
     bool truncated = false;
+    bool had_transient_err = false;
     for (int i = 0; i < limit && found.size() < max_found; ++i) {
         if (GetTickCount64() >= scan_deadline) {
             truncated = true;
@@ -438,12 +454,29 @@ bool collect_subtree_interactive(
             continue;
         }
 
-        // Strict occlusion hit-test: default requires GA_ROOT == expected_root so owned dialogs,
-        // separate same-process windows (e.g. File Explorer over Desktop), and other apps occlude.
-        // Only an owned XAML/CoreWindow island root whose ElementFromPoint(center) resolves to
-        // this exact control is exempted.
-        POINT center{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
-        HWND hit = WindowFromPoint(center);
+        // Compute the exact quantized physical click pixel after wire (0..999) -> model units (ux,uy)
+        // -> Actions.point() round-trip, and run occlusion hit-testing at that exact click pixel.
+        const double cx_rel = ((static_cast<double>(rc.left) + static_cast<double>(rc.right)) / 2.0) - static_cast<double>(mon_l);
+        const double cy_rel = ((static_cast<double>(rc.top) + static_cast<double>(rc.bottom)) / 2.0) - static_cast<double>(mon_t);
+        if (cx_rel < 0.0 || cx_rel >= static_cast<double>(mon_r - mon_l) ||
+            cy_rel < 0.0 || cy_rel >= static_cast<double>(mon_b - mon_t)) {
+            continue;
+        }
+        const LONG nx = std::max<LONG>(0, std::min<LONG>(999, round_half_even(cx_rel * 999.0 / denom_x)));
+        const LONG ny = std::max<LONG>(0, std::min<LONG>(999, round_half_even(cy_rel * 999.0 / denom_y)));
+        const LONG mx = std::max<LONG>(0, std::min<LONG>(ux, round_half_even(static_cast<double>(nx) * static_cast<double>(ux) / 999.0)));
+        const LONG my = std::max<LONG>(0, std::min<LONG>(uy, round_half_even(static_cast<double>(ny) * static_cast<double>(uy) / 999.0)));
+        const LONG rx = mon_l + round_half_even((static_cast<double>(mx) / static_cast<double>(ux)) * denom_x);
+        const LONG ry = mon_t + round_half_even((static_cast<double>(my) / static_cast<double>(uy)) * denom_y);
+        if (rx < rc.left || rx >= rc.right || ry < rc.top || ry >= rc.bottom) {
+            continue;
+        }
+
+        // Strict occlusion hit-test at the quantized click pixel: default requires GA_ROOT == expected_root.
+        // Only an owned XAML/CoreWindow island root whose ElementFromPoint(click_pt) resolves to
+        // this exact control is exempted; transient HRESULT failures signal partial retry.
+        POINT click_pt{rx, ry};
+        HWND hit = WindowFromPoint(click_pt);
         HWND hit_root = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
         if (!hit_root) hit_root = hit;
         bool visible_hit = (hit != nullptr) && (hit_root == expected_root);
@@ -453,9 +486,16 @@ bool collect_subtree_interactive(
             if (hit_pid == expected_pid && is_owned_xaml_island_root(hit_root, expected_root)) {
                 ComPtr<IUIAutomationElement> pt_elem;
                 BOOL same = FALSE;
-                if (SUCCEEDED(uia->ElementFromPoint(center, pt_elem.GetAddressOf())) && pt_elem &&
-                    SUCCEEDED(uia->CompareElements(pt_elem.Get(), child.Get(), &same)) && same) {
-                    visible_hit = true;
+                const HRESULT hr_pt = uia->ElementFromPoint(click_pt, pt_elem.GetAddressOf());
+                if (FAILED(hr_pt)) {
+                    had_transient_err = true;
+                } else if (pt_elem) {
+                    const HRESULT hr_cmp = uia->CompareElements(pt_elem.Get(), child.Get(), &same);
+                    if (FAILED(hr_cmp)) {
+                        had_transient_err = true;
+                    } else if (same) {
+                        visible_hit = true;
+                    }
                 }
             }
         }
@@ -474,7 +514,7 @@ bool collect_subtree_interactive(
         FoundElement item{rc.left, rc.top, rc.right, rc.bottom, control_kind(ctype), std::move(name)};
         append_unique_element(found, std::move(item));
     }
-    return !truncated;
+    return !truncated && !had_transient_err;
 }
 
 }  // namespace
@@ -492,6 +532,7 @@ extern "C" __declspec(dllexport) int uia_active_elements(
     HWND fg_hwnd,
     LONG mon_l, LONG mon_t, LONG mon_r, LONG mon_b,
     DWORD ignore_pid,
+    int units_x, int units_y,
     char* out, int cap
 ) {
     if (!out || cap <= 1 || mon_r <= mon_l || mon_b <= mon_t) return 0;
@@ -556,7 +597,7 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                             if (SUCCEEDED(uia->ElementFromHandle(fg_hwnd, fg_root.GetAddressOf())) && fg_root) {
                                 if (!collect_subtree_interactive(
                                         uia.Get(), fg_hwnd, fg_root.Get(), interactive_cond.Get(), cache_req.Get(),
-                                        mon_l, mon_t, mon_r, mon_b, ignore_pid,
+                                        mon_l, mon_t, mon_r, mon_b, ignore_pid, units_x, units_y,
                                         /*is_taskbar=*/false, fg_deadline, 28, 400, found)) {
                                     had_error = true;
                                 }
@@ -582,7 +623,7 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                             if (SUCCEEDED(uia->ElementFromHandle(tray, tray_root.GetAddressOf())) && tray_root) {
                                 if (!collect_subtree_interactive(
                                         uia.Get(), tray, tray_root.Get(), interactive_cond.Get(), cache_req.Get(),
-                                        mon_l, mon_t, mon_r, mon_b, ignore_pid,
+                                        mon_l, mon_t, mon_r, mon_b, ignore_pid, units_x, units_y,
                                         /*is_taskbar=*/true, tray_deadline, 40, 200, found)) {
                                     had_error = true;
                                 }

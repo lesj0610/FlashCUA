@@ -883,20 +883,22 @@ class Desk(Screen):
                 self._active_uia_fn = api(
                     "uia_active_elements",
                     C.c_int,
-                    W.HWND, W.LONG, W.LONG, W.LONG, W.LONG, W.DWORD, C.c_char_p, C.c_int,
+                    W.HWND, W.LONG, W.LONG, W.LONG, W.LONG, W.DWORD, C.c_int, C.c_int, C.c_char_p, C.c_int,
                     dll=native(),
                 )
             except (AttributeError, OSError):
                 self._active_uia_fn = None
         return self._active_uia_fn
 
-    def _spawn_active_uia_worker(self, fn, fg, ignore_pid, req_gen):
+    def _spawn_active_uia_worker(self, fn, fg, ignore_pid, req_gen, ux=999, uy=999):
         """Start one off-thread UIA query while holding self._active_uia_busy; returns Event or None."""
         mon_l, mon_t = int(self.left), int(self.top)
         mon_r, mon_b = int(self.left + self.W), int(self.top + self.H)
         denom_x = max(1, self.W - 1)
         denom_y = max(1, self.H - 1)
         pid = int(ignore_pid or 0)
+        ux = max(1, int(ux))
+        uy = max(1, int(uy))
         done_ev = threading.Event()
         with self._active_uia_lock:
             self._active_uia_done = done_ev
@@ -909,7 +911,7 @@ class Desk(Screen):
             try:
                 physical_pixels()
                 buf = C.create_string_buffer(24576)
-                n = fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, len(buf))
+                n = fn(fg, mon_l, mon_t, mon_r, mon_b, pid, ux, uy, buf, len(buf))
                 # Return encoding: >=0 complete bytes; -1 full error (retry); <-1 partial result ((-n)-1 bytes + retry).
                 byte_len = 0
                 if n >= 0:
@@ -973,7 +975,7 @@ class Desk(Screen):
             done_ev.set()
             return None
 
-    def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None, sync_wait_s=0.0):
+    def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None, sync_wait_s=0.0, units=None):
         """Return normalized (0..999) interactive UIA control centers for active window + monitor taskbar.
 
         Background ticks use sync_wait_s=0.0 (strictly non-blocking; returns [] on any changed or
@@ -996,6 +998,13 @@ class Desk(Screen):
         fg = fg_now
         now_s = time.monotonic()
         wait_budget = max(0.0, min(0.15, float(sync_wait_s or 0.0)))
+        ux, uy = 999, 999
+        if isinstance(units, (list, tuple)) and len(units) == 2:
+            try:
+                ux = max(1, int(units[0]))
+                uy = max(1, int(units[1]))
+            except (TypeError, ValueError):
+                ux, uy = 999, 999
         with self._active_uia_lock:
             fg_changed = fg != self._active_uia_fg
             if fg_changed:
@@ -1024,7 +1033,7 @@ class Desk(Screen):
         started_worker = False
         wait_ev = None
         if can_start and self._active_uia_busy.acquire(blocking=False):
-            wait_ev = self._spawn_active_uia_worker(fn, fg, ignore_pid, req_gen)
+            wait_ev = self._spawn_active_uia_worker(fn, fg, ignore_pid, req_gen, ux, uy)
             started_worker = wait_ev is not None
         elif wait_budget > 0.0 and dirty:
             with self._active_uia_lock:
@@ -1043,7 +1052,7 @@ class Desk(Screen):
                             and self._active_uia_gen == req_gen
                         )
                     if still_dirty and self._active_uia_busy.acquire(blocking=False):
-                        wait_ev2 = self._spawn_active_uia_worker(fn, fg, ignore_pid, req_gen)
+                        wait_ev2 = self._spawn_active_uia_worker(fn, fg, ignore_pid, req_gen, ux, uy)
                         if wait_ev2 is not None:
                             started_worker = True
                             wait_ev2.wait(timeout=max(0.005, deadline_w - time.monotonic()))

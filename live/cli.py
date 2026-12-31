@@ -641,6 +641,7 @@ class Run:
                                     changed=bool(n == 0 or win_changed or changed_pre),
                                     expected_fg=fg_after,
                                     sync_wait_s=0.14 if want_sync_uia else 0.0,
+                                    units=self.units,
                                 )
                             except TypeError:
                                 try:

@@ -250,7 +250,9 @@ def exposed_click_point(rect, occluders):
             if best_large is None or cand > best_large:
                 best_large = cand
     if best_large is None:
-        return None, True
+        # Fast piece-splitting can slice a contiguous >=16x16 region along occluder boundaries;
+        # fall back to the exact grid-merging solver before declaring no clickable region.
+        return _exposed_click_point_exact(rect, overlapping)
     return (best_large[3], best_large[4]), True
 
 
@@ -312,7 +314,7 @@ class Screen:
         """Return an opaque foreground window identifier for capture consistency checks, or None."""
         return None
 
-    def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None, sync_wait_s=0.0):
+    def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None, sync_wait_s=0.0, units=None):
         """Return compact normalized (0..999) interactive UIA controls for active window + taskbar."""
         return []
 

@@ -383,7 +383,7 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
     responses = []
     call_count = [0]
 
-    def fake_fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, cap):
+    def fake_fn(fg, mon_l, mon_t, mon_r, mon_b, pid, ux, uy, buf, cap):
         call_count[0] += 1
         worker_started.set()
         worker_release.wait(timeout=2.0)
@@ -513,7 +513,7 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
     # 2d. Partial native return (-(written+1): foreground failed/timed out, taskbar succeeded) caches
     #     taskbar controls for immediate use AND retries after 0.30s even when screen stays static (Claude R2 Blocker 1).
     partial_calls = [0]
-    def partial_then_full_fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, cap):
+    def partial_then_full_fn(fg, mon_l, mon_t, mon_r, mon_b, pid, ux, uy, buf, cap):
         partial_calls[0] += 1
         if partial_calls[0] == 1:
             raw = b"400\t960\t460\t999\tbutton\tTaskbarOnly\n"
@@ -583,7 +583,7 @@ def test_active_uia_new_foreground_slow_worker_commits_without_livelock():
     worker_release = threading.Event()
     call_count = [0]
 
-    def fake_fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, cap):
+    def fake_fn(fg, mon_l, mon_t, mon_r, mon_b, pid, ux, uy, buf, cap):
         call_count[0] += 1
         worker_started.set()
         worker_release.wait(timeout=2.0)
@@ -662,9 +662,12 @@ def test_openai_ui_elements_sanitization_frame_binding_and_live_usage_flush(tmp_
     assert "CreateOrConditionFromNativeArray" in uia_cpp
     assert "UIA_IsPasswordPropertyId" in uia_cpp
     assert "FAILED(child->get_CachedIsPassword(&is_pwd)) || is_pwd" in uia_cpp
-    assert "WindowFromPoint(center)" in uia_cpp
     assert "is_owned_xaml_island_root" in uia_cpp
-    assert "ElementFromPoint" in uia_cpp and "CompareElements" in uia_cpp
+    assert "round_half_even" in uia_cpp
+    assert "POINT click_pt{rx, ry};" in uia_cpp
+    assert "WindowFromPoint(click_pt)" in uia_cpp
+    assert "ElementFromPoint(click_pt" in uia_cpp and "CompareElements" in uia_cpp
+    assert "had_transient_err" in uia_cpp
     assert "InputSite" not in uia_cpp
     assert "ComScope" in uia_cpp
     assert "-(written + 1)" in uia_cpp
@@ -900,6 +903,11 @@ def test_exposed_click_point_os_feedback_and_observability(tmp_path):
     pt_stress, partial_stress = desk.exposed_click_point((100, 100, 500, 400), strips)
     assert partial_stress is True and pt_stress is not None
     assert not any(ol <= pt_stress[0] < or_ and ot <= pt_stress[1] < ob for ol, ot, or_, ob in strips)
+
+    # Codex R3 P2 #2 & Claude R3 P3-2 regression: <=256 fragments where occluder boundaries slice a
+    # contiguous 16x40 exposed strip into four sub-16px height pieces MUST still find ((8, 20), True)!
+    sliced_occ = [(16, 0, 40, 12), (16, 12, 40, 24), (16, 24, 40, 36), (16, 36, 40, 40)]
+    assert desk.exposed_click_point((0, 0, 40, 40), sliced_occ) == ((8, 20), True)
 
     # Codex R2 P2 #2 regression: 152x136 rect with >256 fragments + a contiguous 23x136 strip on the right
     # split across compressed x-grid lines must still find a valid >=16x16 click point inside [129, 152)!
@@ -1307,20 +1315,21 @@ def test_win32desk_window_context_occluders_and_quantization():
     assert game3["partially_covered"] is True
     assert "click" not in game3
 
-    # Codex R2 P1 #1: coarse negotiated units=(100, 100) where wire->model->Actions.point() lands on front dialog (x=1803)
-    # must omit click instead of emitting a coordinate that clicks the wrong window!
-    by_hwnd[20]["rect"] = (900, 0, 1810, 1040)
-    ns["window_at"] = lambda pt: next((w["hwnd"] for w in windows if w["rect"][0] <= pt.x < w["rect"][2] and w["rect"][1] <= pt.y < w["rect"][3]), 0)
-    # Exposed strip is [1810, 1840) -> center 1825 -> wire nx=951 -> units=100 mx=95 -> rx=1823 (inside!)
-    # Narrow exposed strip [1810, 1826) (width=16) -> center 1818 -> wire nx=947 -> units=100 mx=95 -> rx=1823 (still ok)
-    # Narrow exposed strip [1810, 1828) with dialog ending at 1824 (width=16 at [1824, 1840)):
-    # center=1832 -> wire nx=955 -> mx=96 -> rx=1842 (>=1840 outside!)
+    # Codex R2 P1 #1: coarse negotiated units=(100, 100) where wire->model->Actions.point() lands on front dialog
+    # must omit click, whereas fine units=(999, 999) on the exact same geometry emits a verified click!
     by_hwnd[40]["rect"] = (0, 0, 1840, 1080)
     by_hwnd[20]["rect"] = (900, 0, 1824, 1040)
+    ns["window_at"] = lambda pt: next((w["hwnd"] for w in windows if w["rect"][0] <= pt.x < w["rect"][2] and w["rect"][1] <= pt.y < w["rect"][3]), 0)
+    # Exposed strip [1824, 1840) has center x=1832 -> wire nx=954; with units=(100,100) mx=95 -> rx=1823 (hits dialog 20!)
     ctx4 = d.window_context(units=(100, 100))
     game4 = next(v for v in ctx4["visible"] if v["app"] == "game.exe")
     assert game4["partially_covered"] is True
     assert "click" not in game4
+    # Same geometry with default units=(999, 999): rx=1833 (inside [1824, 1840), hits game 40) -> click emitted!
+    ctx5 = d.window_context(units=(999, 999))
+    game5 = next(v for v in ctx5["visible"] if v["app"] == "game.exe")
+    assert game5["partially_covered"] is True
+    assert "click" in game5
 
 
 def test_local_next_tick_and_settle_service_zoom_crop(tmp_path):
