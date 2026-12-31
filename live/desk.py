@@ -162,7 +162,6 @@ def _exposed_click_point_exact(rect, occluders):
     sx = sorted(xs)
     sy = sorted(ys)
     best_large = None  # (area, -y, -x, cx, cy)
-    best_any = None
     for i in range(len(sx) - 1):
         x1, x2 = sx[i], sx[i + 1]
         for j in range(len(sy) - 1):
@@ -170,26 +169,21 @@ def _exposed_click_point_exact(rect, occluders):
             if any(ol <= x1 and or_ >= x2 and ot <= y1 and ob >= y2 for ol, ot, or_, ob in clipped):
                 continue
             w, h = x2 - x1, y2 - y1
-            area = w * h
-            cand = (area, -y1, -x1, (x1 + x2) // 2, (y1 + y2) // 2)
             if w >= 16 and h >= 16:
+                cand = (w * h, -y1, -x1, (x1 + x2) // 2, (y1 + y2) // 2)
                 if best_large is None or cand > best_large:
                     best_large = cand
-            if w >= 2 and h >= 2:
-                if best_any is None or cand > best_any:
-                    best_any = cand
-    chosen = best_large or best_any
-    if chosen is None:
+    if best_large is None:
         return None, True
-    return (chosen[3], chosen[4]), True
+    return (best_large[3], best_large[4]), True
 
 
 def exposed_click_point(rect, occluders):
     """Return ((cx, cy), partially_covered) strictly inside rect and outside all occluders.
 
-    Returns (None, True) if rect is completely occluded or has no clickable (>=2x2) fragment.
-    Prefers unoccluded fragments >=16x16 px by largest area so partially covered windows never
-    direct clicks into a front occluding window or a 1 px border sliver.
+    Returns (None, True) if rect is completely occluded or has no clickable (>=16x16 px) fragment.
+    Selects the largest-area unoccluded fragment >=16x16 px so partially covered windows never
+    direct clicks into a front occluding window or a narrow border sliver.
     """
     l0, t0, r0, b0 = rect
     if r0 <= l0 or b0 <= t0:
@@ -227,21 +221,15 @@ def exposed_click_point(rect, occluders):
         if len(pieces) > 256:
             return _exposed_click_point_exact(rect, overlapping)
     best_large = None
-    best_any = None
     for l, t, r, b in pieces:
         w, h = r - l, b - t
-        area = w * h
-        cand = (area, -t, -l, (l + r) // 2, (t + b) // 2)
         if w >= 16 and h >= 16:
+            cand = (w * h, -t, -l, (l + r) // 2, (t + b) // 2)
             if best_large is None or cand > best_large:
                 best_large = cand
-        if w >= 2 and h >= 2:
-            if best_any is None or cand > best_any:
-                best_any = cand
-    chosen = best_large or best_any
-    if chosen is None:
+    if best_large is None:
         return None, True
-    return (chosen[3], chosen[4]), True
+    return (best_large[3], best_large[4]), True
 
 
 def rect_occluded(rect, occluders):

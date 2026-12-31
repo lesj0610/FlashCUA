@@ -699,42 +699,56 @@ class Desk(Screen):
                 return True
             is_fg = bool(fg and hwnd == fg)
             exstyle = get_window_long(hwnd, -20)  # GWL_EXSTYLE
+            is_clickthrough = (exstyle & 0x00080020) == 0x00080020  # WS_EX_LAYERED | WS_EX_TRANSPARENT
             is_tool = bool(exstyle & 0x00000080)  # WS_EX_TOOLWINDOW
             is_app = bool(exstyle & 0x00040000)   # WS_EX_APPWINDOW
             has_owner = bool(get_owner_window(hwnd, 4))  # GW_OWNER
-            if not is_fg and (is_tool or (has_owner and not is_app)):
-                return True
             tlen = get_window_text_len(hwnd)
-            if tlen <= 0 and not is_fg:
-                return True
             title = ""
             if tlen > 0:
                 buf = C.create_unicode_buffer(min(tlen, 256) + 1)
                 get_window_text(hwnd, buf, len(buf))
                 title = _clean_text(buf.value, 60)
-            if not title and not is_fg:
-                return True
             if title in ("Program Manager", "Windows Input Experience"):
                 return True
             minimized = bool(is_iconic(hwnd))
             bounds = None if minimized else self._window_bounds(hwnd)
+            inter = None
+            if bounds is not None:
+                l, t, r, b = bounds
+                il, it, ir, ib = max(l, mon_l), max(t, mon_t), min(r, mon_r), min(b, mon_b)
+                if ir > il and ib > it:
+                    inter = (il, it, ir, ib)
+
+            def _record_occluder():
+                if inter is not None and not is_clickthrough:
+                    occluders.append(inter)
+
+            # Separate occlusion tracking from model-list filtering: untitled windows
+            # (e.g. Shell_TrayWnd taskbar), owned dialogs, tool windows, and small popups
+            # still intercept clicks and must occlude windows behind them.
+            if not is_fg and (is_tool or (has_owner and not is_app)):
+                _record_occluder()
+                return True
+            if not title and not is_fg:
+                _record_occluder()
+                return True
             on_screen = False
             rect_norm = None
-            inter = None
             if bounds is not None:
                 l, t, r, b = bounds
                 if (r - l) < 40 or (b - t) < 24:
                     if not is_fg:
+                        _record_occluder()
                         return True
-                il, it, ir, ib = max(l, mon_l), max(t, mon_t), min(r, mon_r), min(b, mon_b)
-                if ir > il and ib > it:
-                    inter = (il, it, ir, ib)
+                if inter is not None:
                     if rect_occluded(inter, occluders) and not is_fg:
                         # Completely hidden behind higher Z-order windows on this monitor:
                         # omit from both visible and offscreen lists.
+                        _record_occluder()
                         return True
                     on_screen = True
-                    rect_norm = _norm_rect(il, it, ir, ib)
+                    rect_norm = _norm_rect(*inter)
             if not on_screen and not include_offscreen:
                 if is_fg:
                     active_info = {"on_screen": False}
@@ -748,8 +762,26 @@ class Desk(Screen):
                 exposed_pt, partially_covered = (
                     exposed_click_point(inter, occluders) if inter is not None else (None, False)
                 )
-                if inter is not None and (exstyle & 0x00080020) != 0x00080020:  # exclude WS_EX_LAYERED | WS_EX_TRANSPARENT overlays
-                    occluders.append(inter)
+                verified_click = None
+                if partially_covered and exposed_pt is not None and inter is not None:
+                    nx = max(0, min(999, round((exposed_pt[0] - mon_l) * 999 / denom_x)))
+                    ny = max(0, min(999, round((exposed_pt[1] - mon_t) * 999 / denom_y)))
+                    # Verify inverse wire quantization lands strictly inside the unoccluded region
+                    # and actually hit-tests to this window's root HWND.
+                    rx = mon_l + round(nx * denom_x / 999.0)
+                    ry = mon_t + round(ny * denom_y / 999.0)
+                    il, it, ir, ib = inter
+                    if (
+                        il <= rx < ir and it <= ry < ib
+                        and not any(ol <= rx < or_ and ot <= ry < ob for ol, ot, or_, ob in occluders)
+                    ):
+                        hit = window_at(W.POINT(int(rx), int(ry)))
+                        hit_root = ancestor(hit, 2) if hit else 0  # GA_ROOT = 2
+                        if not hit_root:
+                            hit_root = hit
+                        if hit_root == hwnd:
+                            verified_click = [nx, ny]
+                _record_occluder()
                 if len(visible) < 12:
                     vis_entry = {
                         "app": app,
@@ -757,12 +789,10 @@ class Desk(Screen):
                         "rect": rect_norm,
                         "active": is_fg,
                     }
-                    if partially_covered and exposed_pt is not None:
+                    if partially_covered:
                         vis_entry["partially_covered"] = True
-                        vis_entry["click"] = [
-                            max(0, min(999, round((exposed_pt[0] - mon_l) * 999 / denom_x))),
-                            max(0, min(999, round((exposed_pt[1] - mon_t) * 999 / denom_y))),
-                        ]
+                        if verified_click is not None:
+                            vis_entry["click"] = verified_click
                     visible.append(vis_entry)
             elif include_offscreen:
                 state = "minimized" if minimized else "other_monitor"
@@ -869,8 +899,8 @@ class Desk(Screen):
                 physical_pixels()
                 buf = C.create_string_buffer(24576)
                 n = fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, len(buf))
-                # Only commit results if foreground stayed on fg throughout the UIA query.
-                if self.foreground_hwnd() == fg:
+                # Negative return signals transient COM/UIA error: keep dirty for retry instead of caching [].
+                if n >= 0 and self.foreground_hwnd() == fg:
                     valid = True
                     if n > 0:
                         text = buf.raw[:n].decode("utf-8", errors="replace")
@@ -910,8 +940,8 @@ class Desk(Screen):
                             self._active_uia_dirty = False
                     if getattr(self, "_active_uia_done", None) is done_ev:
                         self._active_uia_done = None
-                done_ev.set()
                 self._active_uia_busy.release()
+                done_ev.set()
 
         try:
             threading.Thread(target=worker, name="uia-active", daemon=True).start()
@@ -920,8 +950,8 @@ class Desk(Screen):
             with self._active_uia_lock:
                 if getattr(self, "_active_uia_done", None) is done_ev:
                     self._active_uia_done = None
-            done_ev.set()
             self._active_uia_busy.release()
+            done_ev.set()
             return None
 
     def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None, sync_wait_s=0.0):

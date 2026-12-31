@@ -362,9 +362,9 @@ def _sanitize_window_context(raw: dict | None, units: tuple[int, int]) -> dict |
                 "active": bool(item.get("active", False)),
             }
             if item.get("partially_covered"):
+                vis_out["partially_covered"] = True
                 exposed_pt = _scale_point(item.get("click"))
                 if exposed_pt is not None:
-                    vis_out["partially_covered"] = True
                     vis_out["exposed_click"] = exposed_pt
             safe_vis.append(vis_out)
         out["visible"] = safe_vis

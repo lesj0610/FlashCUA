@@ -26,6 +26,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
+
 HERE = Path(__file__).resolve().parent; ROOT = HERE.parent; sys.path[:0] = [str(HERE), str(ROOT / "ril")]
 import wire                                                    # noqa: E402
 from frame_codec import delta_frame                            # noqa: E402
@@ -591,15 +593,13 @@ class Run:
                 tc = self.ms(taken)
                 captured = self.ms()
                 if not self.capturing(): continue
-                if self.local:
-                    payload, b, share = b"", wire.NONE, int(cur is not prev)
-                elif prev is None or self.resync: payload, b, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False
-                elif cur is prev: payload, b, share = b"", base, 0
-                else:
-                    _, payload, share = delta_frame(cur, prev, "x", "y"); b = base
-                    if share == 0: payload = b""
+                need_whole = bool(not self.local and (prev is None or self.resync))
                 if not self.local:
                     ctrl_payload = {}
+                    next_last_win_ctx = last_win_ctx
+                    next_last_win_frame = last_win_frame
+                    next_last_ui_els = last_ui_els
+                    next_last_ui_frame = last_ui_frame
                     ignore_pid = getattr(self.hands, "panel_pid", 0) or 0
                     fg_stable = (fg_before == fg_after)
                     win_changed = False
@@ -615,13 +615,14 @@ class Run:
                             if fg_post_win != fg_after or not isinstance(win_ctx, dict):
                                 win_ctx = {}
                         if win_ctx != last_win_ctx:
-                            last_win_ctx = win_ctx
-                            last_win_frame = n
+                            next_last_win_ctx = win_ctx
+                            next_last_win_frame = n
                             ctrl_payload["windows"] = win_ctx
                             win_changed = True
                         elif win_ctx and last_win_frame is not None:
                             ctrl_payload["win_same"] = True
                             ctrl_payload["win_ref"] = last_win_frame
+                    changed_pre = bool(need_whole or (cur is not prev and not np.array_equal(cur, prev)))
                     if callable(ui_els_fn):
                         want_sync_uia = bool(fg_stable and (n == 0 or just_acted))
                         if not fg_stable:
@@ -633,7 +634,7 @@ class Run:
                             try:
                                 ui_els = ui_els_fn(
                                     ignore_pid=ignore_pid,
-                                    changed=bool(n == 0 or win_changed or share > 0),
+                                    changed=bool(n == 0 or win_changed or changed_pre),
                                     expected_fg=fg_after,
                                     sync_wait_s=0.14 if want_sync_uia else 0.0,
                                 )
@@ -641,7 +642,7 @@ class Run:
                                 try:
                                     ui_els = ui_els_fn(
                                         ignore_pid=ignore_pid,
-                                        changed=bool(n == 0 or win_changed or share > 0),
+                                        changed=bool(n == 0 or win_changed or changed_pre),
                                         expected_fg=fg_after,
                                     )
                                 except Exception:
@@ -649,44 +650,40 @@ class Run:
                             except Exception:
                                 ui_els = []
                         # Atomicity guard for synchronous settled-turn UIA: verify pixels AND foreground
-                        # stayed invariant across the UIA query so post-move coordinates never attach to
-                        # a pre-move screenshot.
+                        # stayed invariant across the UIA query so post-move coordinates/windows never
+                        # attach to a mismatched screenshot.
                         if want_sync_uia and isinstance(ui_els, list) and ui_els:
                             try:
                                 cur2, taken2 = self.desk.look()
                                 fg_post_uia = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
-                                moved = (fg_post_uia != fg_after)
-                                if not moved and cur2 is not cur:
-                                    _, _, diff_share = delta_frame(cur2, cur, "x", "y")
-                                    moved = diff_share > 0
+                                moved = (fg_post_uia != fg_after) or (cur2 is not cur and not np.array_equal(cur2, cur))
                                 if moved:
                                     cur, taken = cur2, taken2
                                     tc = self.ms(taken)
                                     captured = self.ms()
-                                    if prev is None or self.resync:
-                                        payload, b, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False
-                                    elif cur is prev:
-                                        payload, b, share = b"", base, 0
-                                    else:
-                                        _, payload, share = delta_frame(cur, prev, "x", "y"); b = base
-                                        if share == 0:
-                                            payload = b""
                                     inv = getattr(self.desk, "invalidate_ui_cache", None)
                                     if callable(inv):
                                         inv()
                                     ui_els = []
-                                    if fg_post_uia != fg_after and callable(win_ctx_fn):
-                                        last_win_ctx = {}
-                                        last_win_frame = n
-                                        ctrl_payload["windows"] = {}
+                                    # Expire window metadata unconditionally whenever cur2 replaces cur so
+                                    # same-HWND window moves/resizes/popups never carry stale rect/click coords.
+                                    if callable(win_ctx_fn):
                                         ctrl_payload.pop("win_same", None)
                                         ctrl_payload.pop("win_ref", None)
+                                        if {} != last_win_ctx:
+                                            next_last_win_ctx = {}
+                                            next_last_win_frame = n
+                                            ctrl_payload["windows"] = {}
+                                        else:
+                                            ctrl_payload.pop("windows", None)
+                                            next_last_win_ctx = last_win_ctx
+                                            next_last_win_frame = last_win_frame
                             except Exception:
                                 ui_els = []
                         if isinstance(ui_els, list):
                             if ui_els != last_ui_els:
-                                last_ui_els = ui_els
-                                last_ui_frame = n
+                                next_last_ui_els = ui_els
+                                next_last_ui_frame = n
                                 ctrl_payload["ui_elements"] = ui_els
                             elif ui_els and last_ui_frame is not None:
                                 ctrl_payload["ui_same"] = True
@@ -695,18 +692,33 @@ class Run:
                                 uia_ms = getattr(self.desk, "_active_uia_ms", None)
                                 if isinstance(uia_ms, (int, float)):
                                     ctrl_payload["uia_ms"] = round(float(uia_ms), 1)
+                    if not self.capturing(): continue
+                    # Encode the final selected frame ONCE; consume self.resync only after wire.FRAME is sent.
+                    encoded_whole = bool(need_whole or self.resync)
+                    if encoded_whole:
+                        payload, b, share = wire.whole(cur.tobytes()), wire.NONE, 1.0
+                    elif cur is prev:
+                        payload, b, share = b"", base, 0
+                    else:
+                        _, payload, share = delta_frame(cur, prev, "x", "y"); b = base
+                        if share == 0: payload = b""
+                    p = self.desk.pointer(); x, y = (wire.OFF, wire.OFF) if p is None else (int(p[0] / max(1, self.desk.W - 1) * 999), int(p[1] / max(1, self.desk.H - 1) * 999))
+                    if not self.capturing(): continue
                     if ctrl_payload:
-                        if not self.capturing(): continue
                         ctrl_payload["frame"] = n
                         self.link.send(wire.CTRL, wire.ctrl(**ctrl_payload))
-                p = self.desk.pointer(); x, y = (wire.OFF, wire.OFF) if p is None else (int(p[0] / max(1, self.desk.W - 1) * 999), int(p[1] / max(1, self.desk.H - 1) * 999))
-                if not self.capturing(): continue
-                if self.local:
+                        last_win_ctx, last_win_frame = next_last_win_ctx, next_last_win_frame
+                        last_ui_els, last_ui_frame = next_last_ui_els, next_last_ui_frame
+                    if encoded_whole and self.resync:
+                        self.resync = False
+                    self.link.send(wire.FRAME, wire.frame(n, tc, b, W, H, acted, payload, x, y))
+                else:
+                    payload, b, share = b"", wire.NONE, int(cur is not prev)
+                    p = self.desk.pointer(); x, y = (wire.OFF, wire.OFF) if p is None else (int(p[0] / max(1, self.desk.W - 1) * 999), int(p[1] / max(1, self.desk.H - 1) * 999))
+                    if not self.capturing(): continue
                     # The prompt needs the time we observed these pixels, not
                     # when we started waiting for the desktop to update.
                     self.link.send_frame(n, captured, acted, cur, share, x, y)
-                else:
-                    self.link.send(wire.FRAME, wire.frame(n, tc, b, W, H, acted, payload, x, y))
                 self.stats["frames"] += 1; self.stats["bytes"] += len(payload)
                 self.log("frame", n=n, requested=round(requested, 2), taken=round(tc, 2), captured=round(captured, 2),
                          present_wait=round(getattr(self.desk, "waited", 0) * 1000, 3),

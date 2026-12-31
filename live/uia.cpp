@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -336,7 +337,18 @@ bool build_interactive_condition(
     return true;
 }
 
-void collect_subtree_interactive(
+bool is_xaml_island_host_class(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t cls[96]{};
+    const int n = GetClassNameW(hwnd, cls, static_cast<int>(sizeof(cls) / sizeof(cls[0])));
+    if (n <= 0) return false;
+    return std::wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+           std::wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+           std::wcscmp(cls, L"Windows.UI.Input.InputSite.WindowClass") == 0 ||
+           std::wcscmp(cls, L"PopupHost") == 0;
+}
+
+bool collect_subtree_interactive(
     HWND root_hwnd,
     IUIAutomationElement* root,
     IUIAutomationCondition* interactive_cond,
@@ -344,13 +356,13 @@ void collect_subtree_interactive(
     LONG mon_l, LONG mon_t, LONG mon_r, LONG mon_b,
     DWORD ignore_pid,
     bool is_taskbar,
-    ULONGLONG deadline,
+    ULONGLONG start_deadline,
     size_t max_found,
     int max_scan,
     std::vector<FoundElement>& found
 ) {
-    if (!root || !root_hwnd || !interactive_cond || found.size() >= max_found) return;
-    if (GetTickCount64() >= deadline) return;
+    if (!root || !root_hwnd || !interactive_cond || found.size() >= max_found) return true;
+    if (GetTickCount64() >= start_deadline) return false;
 
     HWND expected_root = GetAncestor(root_hwnd, GA_ROOT);
     if (!expected_root) expected_root = root_hwnd;
@@ -360,15 +372,20 @@ void collect_subtree_interactive(
     // Single cross-process TreeScope_Subtree FindAllBuildCache reaches deep UI trees
     // (Windows 11 Start/Search XAML, Electron, Chromium, Office) in one IPC call.
     ComPtr<IUIAutomationElementArray> matches;
-    if (FAILED(root->FindAllBuildCache(TreeScope_Subtree, interactive_cond, cache_req, matches.GetAddressOf())) || !matches) {
-        return;
+    const HRESULT hr_find = root->FindAllBuildCache(TreeScope_Subtree, interactive_cond, cache_req, matches.GetAddressOf());
+    if (FAILED(hr_find)) {
+        return false;
     }
+    if (!matches) return true;
     int len = 0;
-    if (FAILED(matches->get_Length(&len)) || len <= 0) return;
+    if (FAILED(matches->get_Length(&len)) || len <= 0) return true;
 
+    // Grant a bounded post-IPC scan budget (25 ms) so an already-fetched array from a
+    // slower Electron/Office query is not discarded immediately when FindAllBuildCache finishes.
+    const ULONGLONG scan_deadline = GetTickCount64() + 25ULL;
     const int limit = std::min(len, max_scan);
     for (int i = 0; i < limit && found.size() < max_found; ++i) {
-        if (GetTickCount64() >= deadline) break;
+        if (GetTickCount64() >= scan_deadline) break;
         ComPtr<IUIAutomationElement> child;
         if (FAILED(matches->GetElement(i, child.GetAddressOf())) || !child) continue;
 
@@ -407,19 +424,20 @@ void collect_subtree_interactive(
             continue;
         }
 
-        // Verify the element center is not occluded by another window above root_hwnd.
+        // Strict occlusion hit-test: default requires GA_ROOT == expected_root so owned dialogs,
+        // separate same-process windows (e.g. File Explorer over Desktop), and other apps occlude.
+        // Only narrow XAML/CoreWindow island host classes of the same foreground process are exempted.
         POINT center{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
         HWND hit = WindowFromPoint(center);
         HWND hit_root = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
         if (!hit_root) hit_root = hit;
-        HWND hit_owner = hit ? GetAncestor(hit, GA_ROOTOWNER) : nullptr;
-        bool visible_hit = (hit_root == expected_root) || (hit_owner == expected_root);
+        bool visible_hit = (hit != nullptr) && (hit_root == expected_root);
         if (!visible_hit && !is_taskbar && hit && expected_pid != 0) {
             DWORD hit_pid = 0;
             GetWindowThreadProcessId(hit, &hit_pid);
-            // Allow same-process XAML/CoreWindow island hosts (e.g. Windows 11 Start/Search)
-            // while still rejecting any other process's window occluding this control.
-            visible_hit = (hit_pid == expected_pid);
+            if (hit_pid == expected_pid && (is_xaml_island_host_class(hit) || is_xaml_island_host_class(hit_root))) {
+                visible_hit = true;
+            }
         }
         if (!visible_hit) {
             continue;
@@ -436,14 +454,16 @@ void collect_subtree_interactive(
         FoundElement item{rc.left, rc.top, rc.right, rc.bottom, control_kind(ctype), std::move(name)};
         append_unique_element(found, std::move(item));
     }
+    return true;
 }
 
 }  // namespace
 
 // Collect interactive UIA controls from the foreground window (if intersecting the active monitor)
 // and from the monitor's taskbar via single-IPC TreeScope_Subtree FindAllBuildCache queries
-// (soft 100 ms loop budget: 70 ms foreground + 30 ms taskbar, with 60 ms COM timeouts; callers
-// invoke this off the capture thread).
+// (60 ms COM timeouts, 25 ms post-IPC scan cap per root; callers invoke this off the capture thread).
+// Returns bytes written (>=0), or -1 on transient COM/UIA query failure so callers retry instead of
+// caching an empty snapshot indefinitely.
 // Writes UTF-8 TSV lines: "left\ttop\tright\tbottom\tkind\tname\n".
 extern "C" __declspec(dllexport) int uia_active_elements(
     HWND fg_hwnd,
@@ -454,126 +474,140 @@ extern "C" __declspec(dllexport) int uia_active_elements(
     if (!out || cap <= 1 || mon_r <= mon_l || mon_b <= mon_t) return 0;
     out[0] = '\0';
 
-    const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool need_uninit = SUCCEEDED(hr_com);
-    if (FAILED(hr_com) && hr_com != RPC_E_CHANGED_MODE) {
-        return 0;
-    }
+    try {
+        const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool need_uninit = SUCCEEDED(hr_com);
+        if (FAILED(hr_com) && hr_com != RPC_E_CHANGED_MODE) {
+            return -1;
+        }
 
-    int written = 0;
-    {
-        ComPtr<IUIAutomation> uia;
-        HRESULT hr_uia = CoCreateInstance(
-            __uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
-            __uuidof(IUIAutomation), reinterpret_cast<void**>(uia.GetAddressOf())
-        );
-        if (FAILED(hr_uia) || !uia) {
-            hr_uia = CoCreateInstance(
-                __uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+        int written = 0;
+        bool had_error = false;
+        {
+            ComPtr<IUIAutomation> uia;
+            HRESULT hr_uia = CoCreateInstance(
+                __uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
                 __uuidof(IUIAutomation), reinterpret_cast<void**>(uia.GetAddressOf())
             );
-        }
-        if (SUCCEEDED(hr_uia) && uia) {
-            ComPtr<IUIAutomation2> uia2;
-            if (SUCCEEDED(uia.As(&uia2)) && uia2) {
-                uia2->put_ConnectionTimeout(60);
-                uia2->put_TransactionTimeout(60);
+            if (FAILED(hr_uia) || !uia) {
+                hr_uia = CoCreateInstance(
+                    __uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                    __uuidof(IUIAutomation), reinterpret_cast<void**>(uia.GetAddressOf())
+                );
             }
-            ComPtr<IUIAutomationCondition> ctrl_cond;
-            ComPtr<IUIAutomationCondition> interactive_cond;
-            ComPtr<IUIAutomationCacheRequest> cache_req;
-            if (SUCCEEDED(uia->get_ControlViewCondition(ctrl_cond.GetAddressOf())) && ctrl_cond &&
-                build_interactive_condition(uia.Get(), ctrl_cond.Get(), interactive_cond) &&
-                SUCCEEDED(uia->CreateCacheRequest(cache_req.GetAddressOf())) && cache_req) {
-                cache_req->AddProperty(UIA_NamePropertyId);
-                cache_req->AddProperty(UIA_ControlTypePropertyId);
-                cache_req->AddProperty(UIA_BoundingRectanglePropertyId);
-                cache_req->AddProperty(UIA_ProcessIdPropertyId);
-                cache_req->AddProperty(UIA_IsOffscreenPropertyId);
-                cache_req->AddProperty(UIA_IsEnabledPropertyId);
-                cache_req->AddProperty(UIA_IsPasswordPropertyId);
+            if (FAILED(hr_uia) || !uia) {
+                had_error = true;
+            } else {
+                ComPtr<IUIAutomation2> uia2;
+                if (SUCCEEDED(uia.As(&uia2)) && uia2) {
+                    uia2->put_ConnectionTimeout(60);
+                    uia2->put_TransactionTimeout(60);
+                }
+                ComPtr<IUIAutomationCondition> ctrl_cond;
+                ComPtr<IUIAutomationCondition> interactive_cond;
+                ComPtr<IUIAutomationCacheRequest> cache_req;
+                if (SUCCEEDED(uia->get_ControlViewCondition(ctrl_cond.GetAddressOf())) && ctrl_cond &&
+                    build_interactive_condition(uia.Get(), ctrl_cond.Get(), interactive_cond) &&
+                    SUCCEEDED(uia->CreateCacheRequest(cache_req.GetAddressOf())) && cache_req) {
+                    cache_req->AddProperty(UIA_NamePropertyId);
+                    cache_req->AddProperty(UIA_ControlTypePropertyId);
+                    cache_req->AddProperty(UIA_BoundingRectanglePropertyId);
+                    cache_req->AddProperty(UIA_ProcessIdPropertyId);
+                    cache_req->AddProperty(UIA_IsOffscreenPropertyId);
+                    cache_req->AddProperty(UIA_IsEnabledPropertyId);
+                    cache_req->AddProperty(UIA_IsPasswordPropertyId);
 
-                const ULONGLONG fg_deadline = GetTickCount64() + 70ULL;
-                std::vector<FoundElement> found;
-                found.reserve(40);
+                    const ULONGLONG fg_deadline = GetTickCount64() + 70ULL;
+                    std::vector<FoundElement> found;
+                    found.reserve(40);
 
-                // 1. Active foreground window (strictly when it intersects the captured monitor)
-                if (fg_hwnd && IsWindowVisible(fg_hwnd) && !IsIconic(fg_hwnd)) {
-                    DWORD fg_pid = 0;
-                    GetWindowThreadProcessId(fg_hwnd, &fg_pid);
-                    RECT fg_rc{};
-                    if ((ignore_pid == 0 || fg_pid != ignore_pid) &&
-                        GetWindowRect(fg_hwnd, &fg_rc) &&
-                        rect_intersects(fg_rc, mon_l, mon_t, mon_r, mon_b)) {
-                        ComPtr<IUIAutomationElement> fg_root;
-                        if (SUCCEEDED(uia->ElementFromHandle(fg_hwnd, fg_root.GetAddressOf())) && fg_root) {
-                            collect_subtree_interactive(
-                                fg_hwnd, fg_root.Get(), interactive_cond.Get(), cache_req.Get(),
-                                mon_l, mon_t, mon_r, mon_b, ignore_pid,
-                                /*is_taskbar=*/false, fg_deadline, 28, 400, found
-                            );
+                    // 1. Active foreground window (strictly when it intersects the captured monitor)
+                    if (fg_hwnd && IsWindowVisible(fg_hwnd) && !IsIconic(fg_hwnd)) {
+                        DWORD fg_pid = 0;
+                        GetWindowThreadProcessId(fg_hwnd, &fg_pid);
+                        RECT fg_rc{};
+                        if ((ignore_pid == 0 || fg_pid != ignore_pid) &&
+                            GetWindowRect(fg_hwnd, &fg_rc) &&
+                            rect_intersects(fg_rc, mon_l, mon_t, mon_r, mon_b)) {
+                            ComPtr<IUIAutomationElement> fg_root;
+                            if (SUCCEEDED(uia->ElementFromHandle(fg_hwnd, fg_root.GetAddressOf())) && fg_root) {
+                                if (!collect_subtree_interactive(
+                                        fg_hwnd, fg_root.Get(), interactive_cond.Get(), cache_req.Get(),
+                                        mon_l, mon_t, mon_r, mon_b, ignore_pid,
+                                        /*is_taskbar=*/false, fg_deadline, 28, 400, found)) {
+                                    had_error = true;
+                                }
+                            } else {
+                                had_error = true;
+                            }
                         }
                     }
-                }
 
-                // 2. Taskbar on this monitor (dedicated 30 ms budget so slow apps do not starve taskbar icons)
-                const ULONGLONG tray_deadline = GetTickCount64() + 30ULL;
-                const wchar_t* tray_classes[2] = {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
-                for (int tc = 0; tc < 2 && found.size() < 40 && GetTickCount64() < tray_deadline; ++tc) {
-                    HWND tray = nullptr;
-                    while ((tray = FindWindowExW(nullptr, tray, tray_classes[tc], nullptr)) != nullptr &&
-                           found.size() < 40 && GetTickCount64() < tray_deadline) {
-                        if (!IsWindowVisible(tray)) continue;
-                        RECT trc{};
-                        if (!GetWindowRect(tray, &trc) || !rect_intersects(trc, mon_l, mon_t, mon_r, mon_b)) {
-                            continue;
-                        }
-                        ComPtr<IUIAutomationElement> tray_root;
-                        if (SUCCEEDED(uia->ElementFromHandle(tray, tray_root.GetAddressOf())) && tray_root) {
-                            collect_subtree_interactive(
-                                tray, tray_root.Get(), interactive_cond.Get(), cache_req.Get(),
-                                mon_l, mon_t, mon_r, mon_b, ignore_pid,
-                                /*is_taskbar=*/true, tray_deadline, 40, 200, found
-                            );
+                    // 2. Taskbar on this monitor (dedicated 30 ms budget so slow apps do not starve taskbar icons)
+                    const ULONGLONG tray_deadline = GetTickCount64() + 30ULL;
+                    const wchar_t* tray_classes[2] = {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
+                    for (int tc = 0; tc < 2 && found.size() < 40 && GetTickCount64() < tray_deadline; ++tc) {
+                        HWND tray = nullptr;
+                        while ((tray = FindWindowExW(nullptr, tray, tray_classes[tc], nullptr)) != nullptr &&
+                               found.size() < 40 && GetTickCount64() < tray_deadline) {
+                            if (!IsWindowVisible(tray)) continue;
+                            RECT trc{};
+                            if (!GetWindowRect(tray, &trc) || !rect_intersects(trc, mon_l, mon_t, mon_r, mon_b)) {
+                                continue;
+                            }
+                            ComPtr<IUIAutomationElement> tray_root;
+                            if (SUCCEEDED(uia->ElementFromHandle(tray, tray_root.GetAddressOf())) && tray_root) {
+                                collect_subtree_interactive(
+                                    tray, tray_root.Get(), interactive_cond.Get(), cache_req.Get(),
+                                    mon_l, mon_t, mon_r, mon_b, ignore_pid,
+                                    /*is_taskbar=*/true, tray_deadline, 40, 200, found
+                                );
+                            }
                         }
                     }
-                }
 
-                std::sort(found.begin(), found.end(), [](const FoundElement& a, const FoundElement& b) {
-                    const LONG ay2 = a.top + a.bottom;
-                    const LONG by2 = b.top + b.bottom;
-                    const LONG arow = ay2 >= 0 ? (ay2 / 32) : ((ay2 - 31) / 32);
-                    const LONG brow = by2 >= 0 ? (by2 / 32) : ((by2 - 31) / 32);
-                    if (arow != brow) return arow < brow;
-                    const LONG ax2 = a.left + a.right;
-                    const LONG bx2 = b.left + b.right;
-                    if (ax2 != bx2) return ax2 < bx2;
-                    if (ay2 != by2) return ay2 < by2;
-                    if (a.left != b.left) return a.left < b.left;
-                    return a.name < b.name;
-                });
+                    std::sort(found.begin(), found.end(), [](const FoundElement& a, const FoundElement& b) {
+                        const LONG ay2 = a.top + a.bottom;
+                        const LONG by2 = b.top + b.bottom;
+                        const LONG arow = ay2 >= 0 ? (ay2 / 32) : ((ay2 - 31) / 32);
+                        const LONG brow = by2 >= 0 ? (by2 / 32) : ((by2 - 31) / 32);
+                        if (arow != brow) return arow < brow;
+                        const LONG ax2 = a.left + a.right;
+                        const LONG bx2 = b.left + b.right;
+                        if (ax2 != bx2) return ax2 < bx2;
+                        if (ay2 != by2) return ay2 < by2;
+                        if (a.left != b.left) return a.left < b.left;
+                        return a.name < b.name;
+                    });
 
-                std::string buf;
-                buf.reserve(static_cast<size_t>(std::min(cap, 6144)));
-                for (const auto& e : found) {
-                    std::string line =
-                        std::to_string(e.left) + "\t" +
-                        std::to_string(e.top) + "\t" +
-                        std::to_string(e.right) + "\t" +
-                        std::to_string(e.bottom) + "\t" +
-                        e.kind + "\t" + e.name + "\n";
-                    if (static_cast<int>(buf.size() + line.size()) >= cap) break;
-                    buf += line;
-                }
-                if (!buf.empty()) {
-                    std::memcpy(out, buf.data(), buf.size());
-                    out[buf.size()] = '\0';
-                    written = static_cast<int>(buf.size());
+                    std::string buf;
+                    buf.reserve(static_cast<size_t>(std::min(cap, 6144)));
+                    for (const auto& e : found) {
+                        std::string line =
+                            std::to_string(e.left) + "\t" +
+                            std::to_string(e.top) + "\t" +
+                            std::to_string(e.right) + "\t" +
+                            std::to_string(e.bottom) + "\t" +
+                            e.kind + "\t" + e.name + "\n";
+                        if (static_cast<int>(buf.size() + line.size()) >= cap) break;
+                        buf += line;
+                    }
+                    if (!buf.empty()) {
+                        std::memcpy(out, buf.data(), buf.size());
+                        out[buf.size()] = '\0';
+                        written = static_cast<int>(buf.size());
+                    }
+                } else {
+                    had_error = true;
                 }
             }
         }
+
+        if (need_uninit) CoUninitialize();
+        if (written == 0 && had_error) return -1;
+        return written;
+    } catch (...) {
+        out[0] = '\0';
+        return -1;
     }
-
-    if (need_uninit) CoUninitialize();
-    return written;
 }

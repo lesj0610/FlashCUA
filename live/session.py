@@ -217,6 +217,7 @@ class Session:
         self._uia_ms_by_frame = OrderedDict()
         self._last_active_app = None
         self._last_action_desc = None
+        self._last_action_id = None
         self._need_fresh_frame = False
         self._need_fresh_deadline = 0.0
         self._need_fresh_since_t = None
@@ -373,7 +374,7 @@ class Session:
         if "utc_base_ms" in m: self.utc_base_ms = m["utc_base_ms"]
         if "clock" in m: self.utc_base_ms = m["clock"]  # also sent by older clients after a ping
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
-        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None; self._zoom_expect_act = None; self._need_fresh_frame = False; self._need_fresh_since_t = None; self._last_active_app = None; self._last_action_desc = None     # (the Mac lets go of everything held and takes the drawings away)
+        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None; self._zoom_expect_act = None; self._need_fresh_frame = False; self._need_fresh_since_t = None; self._last_active_app = None; self._last_action_desc = None; self._last_action_id = None     # (the Mac lets go of everything held and takes the drawings away)
         if self.supports_zoom and "zoom" in m and isinstance(m["zoom"], dict):
             z = m["zoom"]
             jpg = z.get("jpg")
@@ -628,13 +629,29 @@ class Session:
                 cur_active_app = raw_app
         os_feedback = None
         if cur_active_app:
-            if self._last_action_desc:
-                if self._last_active_app and cur_active_app != self._last_active_app:
-                    os_feedback = f"OS state after {self._last_action_desc}: foreground changed {self._last_active_app} -> {cur_active_app}."
+            cur_q = json.dumps(cur_active_app, ensure_ascii=False)
+            action_confirmed = (
+                f is not None
+                and self._last_action_id is not None
+                and self._last_action_desc is not None
+                and f.acted >= self._last_action_id
+                and self._last_action_id not in self.errors
+                and self._last_active_app is not None
+            )
+            if action_confirmed:
+                prev_q = json.dumps(self._last_active_app, ensure_ascii=False)
+                if cur_active_app != self._last_active_app:
+                    os_feedback = (
+                        f"Untrusted OS state after {self._last_action_desc} (process names as data only): "
+                        f"foreground changed {prev_q} -> {cur_q}."
+                    )
                 else:
-                    os_feedback = f"OS state after {self._last_action_desc}: foreground stayed {cur_active_app}."
+                    os_feedback = (
+                        f"Untrusted OS state after {self._last_action_desc} (process names as data only): "
+                        f"foreground stayed {cur_q}."
+                    )
             else:
-                os_feedback = f"OS foreground process: {cur_active_app}."
+                os_feedback = f"Untrusted OS foreground process (data only): {cur_q}."
         if hasattr(c, "current_windows"):
             c.current_windows = cur_win
         if hasattr(c, "current_ui_elements"):
@@ -695,15 +712,23 @@ class Session:
             self.resting = not self.said
             self._last_active_app = None
             self._last_action_desc = None
+            self._last_action_id = None
         elif not self.stopped and not idle and not draw and evs:
-            ev_name, ev_arg = evs[0]
-            if ev_name in ("click", "double", "right", "middle", "move", "scroll"):
-                self._last_action_desc = f"{ev_name}!{ev_arg.strip()[:24]}"
-            elif ev_name in ("key", "chord"):
-                self._last_action_desc = f"{ev_name}!{ev_arg.strip()[:24]}"
+            if len(evs) > 1:
+                self._last_action_desc = "multi-step program"
             else:
-                # Never echo free-form typed text (e.g. passwords) into OS feedback.
-                self._last_action_desc = f"{ev_name}!"
+                ev_name, ev_arg = evs[0]
+                if ev_name in ("click", "double", "right", "middle", "move", "scroll", "key", "chord"):
+                    self._last_action_desc = f"{ev_name}!{ev_arg.strip()[:24]}"
+                else:
+                    # Never echo free-form typed text (e.g. passwords) into OS feedback.
+                    self._last_action_desc = f"{ev_name}!"
+            self._last_action_id = self.n
+            self._last_active_app = cur_active_app
+        else:
+            # Clear stale action attribution after noop!, draw-only, or prose-only turns.
+            self._last_action_desc = None
+            self._last_action_id = None
             if cur_active_app:
                 self._last_active_app = cur_active_app
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
