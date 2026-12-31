@@ -28,6 +28,7 @@ struct FoundElement {
     LONG bottom;
     const char* kind;
     std::string name;
+    const char* area = "window";
 };
 
 bool is_interactive_control(CONTROLTYPEID id) {
@@ -364,6 +365,37 @@ LONG round_half_even(double v) {
     return static_cast<LONG>((iv & 1LL) ? (iv + 1) : iv);
 }
 
+bool is_taskbar_hwnd(HWND h) {
+    wchar_t cls[64]{};
+    if (!h || GetClassNameW(h, cls, 64) <= 0) return false;
+    return std::wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+           std::wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+}
+
+bool is_tray_control(
+    const std::string& cls_name,
+    const std::string& auto_id,
+    const RECT& rc,
+    bool has_notify_rc,
+    const RECT& notify_rc
+) {
+    if (cls_name.find("SystemTray") != std::string::npos) return true;
+    if (auto_id.find("NotifyItem") != std::string::npos ||
+        auto_id.find("SystemTray") != std::string::npos ||
+        auto_id.find("NotificationChevron") != std::string::npos) {
+        return true;
+    }
+    if (has_notify_rc) {
+        const LONG cx = rc.left + (rc.right - rc.left) / 2;
+        const LONG cy = rc.top + (rc.bottom - rc.top) / 2;
+        if (cx >= notify_rc.left && cx < notify_rc.right &&
+            cy >= notify_rc.top && cy < notify_rc.bottom) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool collect_subtree_interactive(
     IUIAutomation* uia,
     HWND root_hwnd,
@@ -386,6 +418,15 @@ bool collect_subtree_interactive(
     if (!expected_root) expected_root = root_hwnd;
     DWORD expected_pid = 0;
     GetWindowThreadProcessId(root_hwnd, &expected_pid);
+    bool has_notify_rc = false;
+    RECT notify_rc{};
+    if (is_taskbar) {
+        HWND notify = FindWindowExW(root_hwnd, nullptr, L"TrayNotifyWnd", nullptr);
+        if (notify && IsWindowVisible(notify) && GetWindowRect(notify, &notify_rc) &&
+            notify_rc.right > notify_rc.left && notify_rc.bottom > notify_rc.top) {
+            has_notify_rc = true;
+        }
+    }
     const LONG ux = static_cast<LONG>(std::max(1, units_x));
     const LONG uy = static_cast<LONG>(std::max(1, units_y));
     const double denom_x = static_cast<double>(std::max<LONG>(1, (mon_r - mon_l) - 1));
@@ -511,7 +552,24 @@ bool collect_subtree_interactive(
         }
         if (name.empty()) continue;
 
-        FoundElement item{rc.left, rc.top, rc.right, rc.bottom, control_kind(ctype), std::move(name)};
+        const char* area = "window";
+        if (is_taskbar) {
+            std::string cls_name;
+            BSTR bcls = nullptr;
+            if (SUCCEEDED(child->get_CachedClassName(&bcls)) && bcls) {
+                cls_name = bstr_to_utf8_clean(bcls);
+                SysFreeString(bcls);
+            }
+            std::string auto_id;
+            BSTR baid = nullptr;
+            if (SUCCEEDED(child->get_CachedAutomationId(&baid)) && baid) {
+                auto_id = bstr_to_utf8_clean(baid);
+                SysFreeString(baid);
+            }
+            area = is_tray_control(cls_name, auto_id, rc, has_notify_rc, notify_rc) ? "tray" : "taskbar";
+        }
+
+        FoundElement item{rc.left, rc.top, rc.right, rc.bottom, control_kind(ctype), std::move(name), area};
         append_unique_element(found, std::move(item));
     }
     return !truncated && !had_transient_err;
@@ -527,7 +585,7 @@ bool collect_subtree_interactive(
 //   -1   : transient COM/UIA failure with 0 bytes written (caller keeps dirty and retries).
 //   < -1 : partial result with ((-ret) - 1) bytes written to out, plus transient error/truncation
 //          (caller may use returned taskbar/partial controls while scheduling a background retry).
-// Writes UTF-8 TSV lines: "left\ttop\tright\tbottom\tkind\tname\n".
+// Writes UTF-8 TSV lines: "left\ttop\tright\tbottom\tkind\tarea\tname\n".
 extern "C" __declspec(dllexport) int uia_active_elements(
     HWND fg_hwnd,
     LONG mon_l, LONG mon_t, LONG mon_r, LONG mon_b,
@@ -580,13 +638,16 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                     cache_req->AddProperty(UIA_IsOffscreenPropertyId);
                     cache_req->AddProperty(UIA_IsEnabledPropertyId);
                     cache_req->AddProperty(UIA_IsPasswordPropertyId);
+                    cache_req->AddProperty(UIA_ClassNamePropertyId);
+                    cache_req->AddProperty(UIA_AutomationIdPropertyId);
 
                     const ULONGLONG fg_deadline = GetTickCount64() + 70ULL;
                     std::vector<FoundElement> found;
                     found.reserve(40);
 
-                    // 1. Active foreground window (strictly when it intersects the captured monitor)
-                    if (fg_hwnd && IsWindowVisible(fg_hwnd) && !IsIconic(fg_hwnd)) {
+                    // 1. Active foreground window (strictly when it intersects the captured monitor;
+                    // skip taskbar roots here so step 2 classifies tray/taskbar accurately without duplicate IPC)
+                    if (fg_hwnd && !is_taskbar_hwnd(fg_hwnd) && IsWindowVisible(fg_hwnd) && !IsIconic(fg_hwnd)) {
                         DWORD fg_pid = 0;
                         GetWindowThreadProcessId(fg_hwnd, &fg_pid);
                         RECT fg_rc{};
@@ -655,7 +716,7 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                             std::to_string(e.top) + "\t" +
                             std::to_string(e.right) + "\t" +
                             std::to_string(e.bottom) + "\t" +
-                            e.kind + "\t" + e.name + "\n";
+                            e.kind + "\t" + (e.area ? e.area : "window") + "\t" + e.name + "\n";
                         if (static_cast<int>(buf.size() + line.size()) >= cap) break;
                         buf += line;
                     }

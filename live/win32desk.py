@@ -843,19 +843,33 @@ class Desk(Screen):
                         enum_hwnds.insert(slot, fg)
                         fg_inserted = True
 
+        active_reason = "no_foreground" if not fg else None
+
         def _visit(hwnd, *, active_only=False):
-            nonlocal active_info
+            nonlocal active_info, active_reason
             is_fg = bool(fg and hwnd == fg)
             if not is_window_visible(hwnd):
+                if is_fg:
+                    active_reason = "hidden"
                 return
             if hwnd == panel_hwnd:
+                if is_fg:
+                    active_reason = "own_panel"
                 return
             pid_val = W.DWORD(0)
             tid = window_thread(hwnd, C.byref(pid_val))
             pid = int(pid_val.value)
-            if (skip_pid and pid == skip_pid) or (panel_tid and tid == panel_tid):
+            if panel_tid and tid == panel_tid:
+                if is_fg:
+                    active_reason = "own_panel"
+                return
+            if skip_pid and pid == skip_pid:
+                if is_fg:
+                    active_reason = "ignored_pid"
                 return
             if self._is_cloaked(hwnd):
+                if is_fg:
+                    active_reason = "cloaked"
                 return
             exstyle = get_window_long(hwnd, -20)  # GWL_EXSTYLE
             is_clickthrough = (exstyle & 0x00080020) == 0x00080020  # WS_EX_LAYERED | WS_EX_TRANSPARENT
@@ -930,6 +944,7 @@ class Desk(Screen):
             if not on_screen and not include_offscreen:
                 if is_fg:
                     active_info = {"on_screen": False}
+                    active_reason = "minimized" if minimized else "offscreen"
                 return
             app = app_cached if app_cached is not None else _clean_text(self._process_name(pid, pid_cache), 40)
             active_app = (f"Desktop ({app})" if app else "Desktop") if is_desktop_wallpaper else app
@@ -937,6 +952,7 @@ class Desk(Screen):
                 active_info = {"app": active_app, "title": title, "on_screen": on_screen, "wid": int(hwnd)}
                 if rect_norm is not None:
                     active_info["rect"] = rect_norm
+                active_reason = None if on_screen else ("minimized" if minimized else "offscreen")
             if on_screen and rect_norm is not None:
                 if not active_only:
                     partially_covered, verified_click = _verified_exposed_click(hwnd, inter, occluders)
@@ -967,6 +983,8 @@ class Desk(Screen):
             _visit(fg, active_only=True)
 
         result = {"active": active_info, "visible": visible}
+        if active_reason:
+            result["active_reason"] = active_reason
         if include_offscreen and other:
             result["other"] = other
         return result
@@ -1098,8 +1116,12 @@ class Desk(Screen):
                     if byte_len > 0:
                         text = buf.raw[:byte_len].decode("utf-8", errors="replace")
                         for line in text.splitlines():
-                            parts = line.split("\t", 5)
-                            if len(parts) != 6:
+                            parts = line.split("\t", 6)
+                            if len(parts) == 7:
+                                kind_raw, area_raw, name_raw = parts[4], parts[5], parts[6]
+                            elif len(parts) == 6:
+                                kind_raw, area_raw, name_raw = parts[4], None, parts[5]
+                            else:
                                 continue
                             try:
                                 el_l, el_t, el_r, el_b = (int(parts[i]) for i in range(4))
@@ -1109,15 +1131,23 @@ class Desk(Screen):
                             cy = ((el_t + el_b) / 2.0) - mon_t
                             if not (0.0 <= cx < self.W and 0.0 <= cy < self.H):
                                 continue
-                            name = " ".join(parts[5].split())[:60]
+                            name = " ".join(name_raw.split())[:60]
                             if not name:
                                 continue
-                            els.append({
+                            rl = max(0, min(999, round((max(mon_l, el_l) - mon_l) * 999 / denom_x)))
+                            rt = max(0, min(999, round((max(mon_t, el_t) - mon_t) * 999 / denom_y)))
+                            rr = max(rl, min(999, round((min(mon_r, el_r) - mon_l) * 999 / denom_x)))
+                            rb = max(rt, min(999, round((min(mon_b, el_b) - mon_t) * 999 / denom_y)))
+                            el_item = {
                                 "name": name,
-                                "kind": parts[4][:20] or "control",
+                                "kind": kind_raw[:20] or "control",
                                 "x": max(0, min(999, round(cx * 999 / denom_x))),
                                 "y": max(0, min(999, round(cy * 999 / denom_y))),
-                            })
+                                "rect": [rl, rt, rr, rb],
+                            }
+                            if area_raw in ("window", "taskbar", "tray"):
+                                el_item["area"] = area_raw
+                            els.append(el_item)
                             if len(els) >= 40:
                                 break
             except Exception:

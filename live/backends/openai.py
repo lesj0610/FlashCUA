@@ -411,12 +411,16 @@ def _sanitize_ui_elements(raw: list | None, units: tuple[int, int]) -> list[dict
             continue
         cx = max(0.0, min(999.0, fx))
         cy = max(0.0, min(999.0, fy))
-        safe.append({
+        entry = {
             "name": name,
             "kind": kind,
             "x": max(0, min(ux, round(cx * ux / 999.0))),
             "y": max(0, min(uy, round(cy * uy / 999.0))),
-        })
+        }
+        area = item.get("area")
+        if area in ("window", "taskbar", "tray"):
+            entry["area"] = area
+        safe.append(entry)
     return safe
 
 
@@ -1042,9 +1046,11 @@ class Session(session.Session):
             "(in which case focus it or finish with done!). Once >= 3 s have elapsed with no busy cursor "
             "(or once OS state reports the 8 s busy wait cap reached), inspect the newest screenshot, window list, "
             "and taskbar and retry or switch strategy if the target still has not appeared.\n"
-            "- If OS state after >= 1 s (and not during an app launch) shows you focused the wrong app or stayed on "
-            "the wrong app, NEVER repeat the same failed click (x,y); for tray or desktop icons that did not open on "
-            "a single click, try double! on that icon or switch to exposed_click / UIA control centers / OS search.\n"
+            "- UI controls may carry area (window, taskbar, tray): taskbar app buttons open/switch on single click!, "
+            "whereas notification tray icons (area='tray') often require double! (or right! menu) to open/restore "
+            "their main window. If OS state after >= 1 s (and not during an app launch) shows you focused the wrong "
+            "app or no new window opened, NEVER repeat the same failed click (x,y); for tray or desktop icons try "
+            "double! on that exact icon, or switch to exposed_click / UIA control centers / OS search.\n"
             "- When an OS search/launcher overlay opens (e.g. Start/Search), type the target app name immediately "
             "with type! WITHOUT clicking the search box or guessing menu icons, then press Enter only when the "
             "highlighted best match is the target app (or click the matching app result — never a Recent search "

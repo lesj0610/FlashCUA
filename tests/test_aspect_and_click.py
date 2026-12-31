@@ -1942,7 +1942,7 @@ def test_session_launch_state_server_gate_and_os_busy_feedback(tmp_path):
         assert s._launch is not None and s._launch["act"] == 2
         t3_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
         assert "app launch may still be in progress" in t3_text
-        assert "0.90 s elapsed" in t3_text
+        assert "0.90 s elapsed (relaunch NOT allowed yet; 2.10 s remaining before 3.0 s)" in t3_text
         assert "foreground: none" in t3_text
         assert "foreground stayed" not in t3_text
 
@@ -2412,6 +2412,90 @@ def test_session_launch_state_server_gate_and_os_busy_feedback(tmp_path):
         await s.turn(session.Frame(136, 22300.0, 32, 32, s.n, "f136", None, 22300.0, 136, (0, 0), raw=raw))
         t136_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
         assert "try double!" not in t136_text
+
+        # v0.4.10 structural tests:
+        # 1) Exact UIA rect matching (no heuristic tolerance): click inside edit rect skips _launch,
+        #    while click 10px below edit rect (within old +-40 heuristic!) DOES arm _launch!
+        ui_rect_search = [
+            {"name": "Search", "kind": "edit", "area": "window", "x": 468, "y": 378, "rect": [400, 360, 580, 395]},
+        ]
+        s._launch = None
+        s._control(session.now(), {"windows": w_search_vis, "ui_elements": ui_rect_search, "frame": 137})
+        replies.append("«click!468,380»")
+        await s.turn(session.Frame(137, 22400.0, 32, 32, s.n, "f137", None, 22400.0, 137, (0, 0), raw=raw))
+        assert s._launch is None
+        s._control(session.now(), {"windows": w_search_vis, "ui_elements": ui_rect_search, "frame": 138})
+        replies.append("«click!468,405»")
+        await s.turn(session.Frame(138, 22500.0, 32, 32, s.n, "f138", None, 22500.0, 138, (0, 0), raw=raw))
+        assert s._launch is not None
+        s._launch = None
+
+        # 2) Explicit area='tray' click gives concrete double!X,Y hint after >=1.0s even if focus stayed on Moonlight!
+        ui_tray = [
+            {"name": "KakaoTalk", "kind": "button", "area": "tray", "x": 914, "y": 983, "rect": [904, 970, 924, 996]},
+        ]
+        s._control(session.now(), {"windows": w_moon, "ui_elements": ui_tray, "frame": 139})
+        replies.append("«click!914,983»")
+        await s.turn(session.Frame(139, 22600.0, 32, 32, s.n, "f139", None, 22600.0, 139, (0, 0), raw=raw))
+        tray_exact_act = s.n
+        s.done_at[tray_exact_act] = 22620.0
+        s._control(session.now(), {"windows": w_moon, "ui_elements": ui_tray, "frame": 140})
+        replies.append("«double!914,983»")
+        await s.turn(session.Frame(140, 23800.0, 32, 32, tray_exact_act, "f140", None, 23800.0, 140, (0, 0), raw=raw))
+        t140_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "No new app window opened after click!914,983 on notification tray icon" in t140_text
+        assert "double!914,983" in t140_text
+        # Confirm UIA prompt JSON includes area="tray" and omits raw internal rect!
+        assert '"area": "tray"' in t140_text
+        assert '"rect": [904, 970, 924, 996]' not in t140_text
+
+        # 3) Claude R1 P2-2 regression: if tray click raises an already-visible app (e.g. ChatGPT.exe) to
+        #    foreground, _pending_click_hint MUST clear immediately so we never emit `double!` onto a raised window!
+        s._control(session.now(), {"windows": w_moon, "ui_elements": ui_tray, "frame": 1400})
+        replies.append("«click!914,983»")
+        await s.turn(session.Frame(1400, 23820.0, 32, 32, s.n, "f1400", None, 23820.0, 1400, (0, 0), raw=raw))
+        tray_raise_act = s.n
+        s.done_at[tray_raise_act] = 23840.0
+        s._control(session.now(), {"windows": w_chatgpt, "frame": 1401})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(1401, 25000.0, 32, 32, tray_raise_act, "f1401", None, 25000.0, 1401, (0, 0), raw=raw))
+        t1401_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "double!914,983" not in t1401_text
+        assert s._pending_click_hint is None
+
+        # 4) active_reason="offscreen" and "minimized" distinguish foreground state from "none" and log active_reason!
+        w_offscreen = {
+            "active": {"on_screen": False},
+            "active_reason": "offscreen",
+            "visible": [{"app": "Moonlight.exe", "title": "Moonlight", "rect": [0, 0, 999, 999]}],
+        }
+        s._pending_click_hint = None
+        s._control(session.now(), {"windows": w_offscreen, "frame": 141})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(141, 25200.0, 32, 32, s.n, "f141", None, 25200.0, 141, (0, 0), raw=raw))
+        t141_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "foreground is offscreen (not on this monitor)" in t141_text
+        assert s.log[-1]["active_reason"] == "offscreen"
+
+        w_minimized = {
+            "active": {"on_screen": False},
+            "active_reason": "minimized",
+            "visible": [{"app": "Moonlight.exe", "title": "Moonlight", "rect": [0, 0, 999, 999]}],
+        }
+        s._control(session.now(), {"windows": w_minimized, "frame": 142})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(142, 25300.0, 32, 32, s.n, "f142", None, 25300.0, 142, (0, 0), raw=raw))
+        t142_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "foreground is minimized" in t142_text
+        assert s.log[-1]["active_reason"] == "minimized"
+
+        # 5) Verify uia.cpp structural markers for OS-backed area classification and taskbar fg skip (Claude P2-1)
+        uia_cpp = (LIVE / "uia.cpp").read_text(encoding="utf-8")
+        assert "UIA_ClassNamePropertyId" in uia_cpp
+        assert "UIA_AutomationIdPropertyId" in uia_cpp
+        assert 'L"TrayNotifyWnd"' in uia_cpp
+        assert "is_tray_control(" in uia_cpp
+        assert "!is_taskbar_hwnd(fg_hwnd)" in uia_cpp
 
         # Codex R5 P2-2: older frame 30 ("none") selected AFTER newer CTRL 31 ("wait") must NOT wipe _busy_since_t!
         s._busy_since_t = None
