@@ -1976,7 +1976,7 @@ def test_session_launch_state_server_gate_and_os_busy_feedback(tmp_path):
         s._os_busy_by_frame[41] = ("none", session.now(), None)
         s._control(session.now(), {"os_busy": "wait", "frame": 43})
         f42 = session.Frame(42, 5080.0, 32, 32, 2, "f42", None, 5080.0, 42, (512, 591), raw=raw)
-        la42, _, _ = s._active_launch(f42, session.now(), w_none, None)
+        la42, _, _, _ = s._active_launch(f42, session.now(), w_none, None)
         assert la42 is None and s._launch is None
 
         # > 2 s stale prior busy observation also expires at >= 3 s (Claude R7 deterministic gap test)
@@ -1984,7 +1984,7 @@ def test_session_launch_state_server_gate_and_os_busy_feedback(tmp_path):
         s._os_busy_by_frame[4] = ("appstarting", session.now() - 2500.0, session.now() - 2500.0)
         s._os_busy_by_frame.pop(41, None)
         s._os_busy_by_frame.pop(43, None)
-        la40_stale, _, _ = s._active_launch(f40, session.now(), w_none, None)
+        la40_stale, _, _, _ = s._active_launch(f40, session.now(), w_none, None)
         assert la40_stale is None and s._launch is None
         s._launch = saved_launch
         s._os_busy_by_frame[4] = ("appstarting", session.now(), session.now())
@@ -2233,6 +2233,185 @@ def test_session_launch_state_server_gate_and_os_busy_feedback(tmp_path):
         t118_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
         assert "OS busy cursor (wait) active — wait with noop!" in t118_text
         assert "wait cap reached" not in t118_text
+
+        # Live-log regression (T4/T5/T7/T8/T9):
+        # 1) Clicking a search input Edit box in SearchHost.exe does NOT start _launch;
+        # 2) Clicking inside SearchHost.exe that leaves SearchHost focused without os_busy after >=0.4s clears _launch;
+        # 3) A new non-launcher window appearing in `visible` (even while active=None + busy=appstarting) releases
+        #    gate immediately and reports "new window ... is now visible on screen";
+        # 4) Foreground change explicitly tells model where keyboard input goes (or to type directly into launcher).
+        s.stopped = False
+        s._launch = None
+        s._busy_since_t = None
+        s._busy_last_seen_t = None
+        s._busy_epoch_t = session.now()
+        w_chatgpt = {"active": {"app": "ChatGPT.exe", "wid": 4001, "title": "ChatGPT", "rect": [0, 0, 500, 900], "on_screen": True}, "visible": [{"app": "ChatGPT.exe", "title": "ChatGPT", "rect": [0, 0, 500, 900]}]}
+        w_search_vis = {"active": {"app": "SearchHost.exe", "wid": 2001, "title": "Search", "rect": [200, 100, 800, 800], "on_screen": True}, "visible": [{"app": "ChatGPT.exe", "title": "ChatGPT", "rect": [0, 0, 500, 900]}]}
+        ui_search = [{"name": "Search", "kind": "edit", "x": 468, "y": 378}]
+        s._control(session.now(), {"windows": w_chatgpt, "frame": 119})
+        replies.append("«key!win»")
+        await s.turn(session.Frame(119, 17400.0, 32, 32, s.n, "f119", None, 17400.0, 119, (0, 0), raw=raw))
+        s.done_at[s.n] = 17450.0
+        s._control(session.now(), {"windows": w_search_vis, "ui_elements": ui_search, "frame": 120})
+        replies.append("«click!468,378»")
+        await s.turn(session.Frame(120, 17550.0, 32, 32, s.n, "f120", None, 17550.0, 120, (0, 0), raw=raw))
+        t120_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "Launcher focused — type the target name directly with type! without clicking the search box." in t120_text
+        # Edit control click must NOT arm _launch!
+        assert s._launch is None
+
+        # Non-edit click in SearchHost that does NOT dismiss SearchHost after >=0.4s clears _launch cleanly.
+        s._control(session.now(), {"windows": w_search_vis, "ui_elements": ui_search, "frame": 121})
+        replies.append("«click!600,600»")
+        await s.turn(session.Frame(121, 17650.0, 32, 32, s.n, "f121", None, 17650.0, 121, (0, 0), raw=raw))
+        assert s._launch is not None
+        s.done_at[s.n] = 17700.0
+        s._control(session.now(), {"windows": w_search_vis, "frame": 122})
+        replies.append("«click!361,722»")
+        await s.turn(session.Frame(122, 18200.0, 32, 32, s.n, "f122", None, 18200.0, 122, (0, 0), raw=raw))
+        t122_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "app launch may still be in progress" not in t122_text
+
+        # Misclick focusing ChatGPT.exe (even when ChatGPT was pre_app) warns NOT to type search text into it;
+        # and focusing a different background app (e.g. Moonlight -> SearchHost -> ChatGPT) warns keyboard target changed!
+        s.done_at[s.n] = 18250.0
+        s._control(session.now(), {"windows": w_chatgpt, "frame": 123})
+        replies.append("«key!win»")
+        await s.turn(session.Frame(123, 18400.0, 32, 32, s.n, "f123", None, 18400.0, 123, (0, 0), raw=raw))
+        t123_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert 'Keyboard input currently goes to "ChatGPT.exe" — do NOT type search text into it.' in t123_text
+
+        w_moon = {"active": {"app": "Moonlight.exe", "wid": 5001, "title": "Moonlight", "rect": [0, 0, 999, 999], "on_screen": True}, "visible": [{"app": "Moonlight.exe", "title": "Moonlight", "rect": [0, 0, 999, 999]}, {"app": "ChatGPT.exe", "title": "ChatGPT", "rect": [0, 0, 500, 900]}]}
+        s._launch = None
+        s._control(session.now(), {"windows": w_moon, "frame": 1230})
+        replies.append("«key!win»")
+        await s.turn(session.Frame(1230, 18420.0, 32, 32, s.n, "f1230", None, 18420.0, 1230, (0, 0), raw=raw))
+        s.done_at[s.n] = 18430.0
+        s._control(session.now(), {"windows": w_search_vis, "frame": 1231})
+        replies.append("«click!361,722»")
+        await s.turn(session.Frame(1231, 18450.0, 32, 32, s.n, "f1231", None, 18450.0, 1231, (0, 0), raw=raw))
+        s.done_at[s.n] = 18460.0
+        s._control(session.now(), {"windows": w_chatgpt, "frame": 1232})
+        replies.append("«key!win»")
+        await s.turn(session.Frame(1232, 18480.0, 32, 32, s.n, "f1232", None, 18480.0, 1232, (0, 0), raw=raw))
+        t1232_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert 'Keyboard input now goes to "ChatGPT.exe", not "SearchHost.exe".' in t1232_text
+
+        # New window appearing in visible[] (while active=None and os_busy="appstarting") releases launch gate immediately!
+        s._control(session.now(), {"windows": w_search_vis, "frame": 124})
+        replies.append("«key!enter»")
+        await s.turn(session.Frame(124, 18500.0, 32, 32, s.n, "f124", None, 18500.0, 124, (0, 0), raw=raw))
+        assert s._launch is not None
+        launch_act_vis = s.n
+        s.done_at[launch_act_vis] = 18550.0
+        w_kakao_visible_unfocused = {
+            "active": None,
+            "visible": [
+                {"app": "KakaoTalk.exe", "title": "KakaoTalk", "rect": [300, 200, 700, 800]},
+                {"app": "ChatGPT.exe", "title": "ChatGPT", "rect": [0, 0, 500, 900]},
+            ],
+        }
+        s._control(session.now(), {"windows": w_kakao_visible_unfocused, "os_busy": "appstarting", "frame": 125})
+        f125 = session.Frame(125, 18750.0, 32, 32, launch_act_vis, "f125", None, 18750.0, 125, (0, 0), raw=raw)
+        assert s._launch_gate_remaining_s(f125, session.now()) == 0.0
+        replies.append("«done!»")
+        await s.turn(f125)
+        assert s._launch is None
+        t125_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert 'new window "KakaoTalk.exe" is now visible on screen' in t125_text
+        assert "verify it is the requested target" in t125_text
+        assert "wait with noop!" not in t125_text
+        # Plus #1: OS state feedback MUST appear AFTER the windows JSON block (right before generation)!
+        assert t125_text.index("Untrusted OS window list") < t125_text.index('new window "KakaoTalk.exe"')
+        s.resting = False
+
+        # Claude R1 P2-1 regression: an existing window fully occluded by the launcher (omitted from the
+        # launcher frame's visible[]) MUST NOT be treated as a "new window" when the launcher closes!
+        s._launch = None
+        s._busy_since_t = None
+        s._busy_last_seen_t = None
+        s._busy_epoch_t = session.now()
+        s._control(session.now(), {"windows": w_chatgpt, "frame": 126})
+        replies.append("«key!win»")
+        await s.turn(session.Frame(126, 18800.0, 32, 32, s.n, "f126", None, 18800.0, 126, (0, 0), raw=raw))
+        s.done_at[s.n] = 18820.0
+        # Launcher frame has visible=[] (occluding ChatGPT completely).
+        w_search_occluding = {"active": {"app": "SearchHost.exe", "wid": 2001, "title": "Search", "rect": [0, 0, 600, 950], "on_screen": True}, "visible": []}
+        s._control(session.now(), {"windows": w_search_occluding, "frame": 127})
+        replies.append("«key!enter»")
+        await s.turn(session.Frame(127, 18860.0, 32, 32, s.n, "f127", None, 18860.0, 127, (0, 0), raw=raw))
+        assert s._launch is not None
+        l_act_occ = s.n
+        s.done_at[l_act_occ] = 18880.0
+        # Launcher closes, previously-occluded ChatGPT re-appears in visible[] (same pre_app/wid).
+        s._control(session.now(), {"windows": w_chatgpt, "frame": 128})
+        f128 = session.Frame(128, 19100.0, 32, 32, l_act_occ, "f128", None, 19100.0, 128, (0, 0), raw=raw)
+        assert s._launch_gate_remaining_s(f128, session.now()) > 0.0
+        replies.append("«noop!»")
+        await s.turn(f128)
+        assert s._launch is not None
+        t128_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "new window" not in t128_text
+        assert "app launch may still be in progress" in t128_text
+        assert 'Keyboard input currently goes to "ChatGPT.exe" — do NOT type search text into it.' in t128_text
+        s._launch = None
+
+        # Claude R1 P2-2 regression: StartMenuExperienceHost.exe -> type! -> SearchHost.exe MUST NOT tell model
+        # to re-type the search query!
+        w_start = {"active": {"app": "StartMenuExperienceHost.exe", "wid": 2002, "title": "Start", "rect": [200, 100, 800, 800], "on_screen": True}, "visible": []}
+        s._control(session.now(), {"windows": w_start, "frame": 129})
+        replies.append('«type!"카카오톡"»')
+        await s.turn(session.Frame(129, 19200.0, 32, 32, s.n, "f129", None, 19200.0, 129, (0, 0), raw=raw))
+        s.done_at[s.n] = 19220.0
+        s._control(session.now(), {"windows": w_search_vis, "frame": 130})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(130, 19300.0, 32, 32, s.n, "f130", None, 19300.0, 130, (0, 0), raw=raw))
+        t130_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "Launcher still focused — inspect the current results" in t130_text
+        assert "type the target name directly" not in t130_text
+
+        # Claude R1 P3-1 regression: nearest UIA control decides text-input click (button closer than Edit starts _launch!).
+        ui_near_result = [
+            {"name": "Search", "kind": "edit", "x": 468, "y": 378},
+            {"name": "KakaoTalk App", "kind": "listitem", "x": 480, "y": 405},
+        ]
+        s._control(session.now(), {"windows": w_search_vis, "ui_elements": ui_near_result, "frame": 131})
+        replies.append("«click!480,405»")
+        await s.turn(session.Frame(131, 19400.0, 32, 32, s.n, "f131", None, 19400.0, 131, (0, 0), raw=raw))
+        assert s._launch is not None
+        s._launch = None
+
+        # Plus #2 + Claude R2 P3-1/P3-2 regression: realistic T1 click!914,983 -> T2 (+0.35s) noop! -> T3 (+1.2s)
+        # on untitled explorer.exe (tray/taskbar) or Desktop (explorer.exe) preserves click hint across noop!
+        # and does NOT misfire on a titled File Explorer window!
+        s._control(session.now(), {"windows": w_moon, "frame": 132})
+        replies.append("«click!914,983»")
+        await s.turn(session.Frame(132, 19500.0, 32, 32, s.n, "f132", None, 19500.0, 132, (0, 0), raw=raw))
+        tray_act = s.n
+        s.done_at[tray_act] = 19520.0
+        w_explorer_same = {"active": {"app": "explorer.exe", "wid": 7001, "title": "", "rect": [0, 960, 999, 999], "on_screen": True}, "visible": [{"app": "Moonlight.exe", "title": "Moonlight", "rect": [0, 0, 999, 999]}, {"app": "ChatGPT.exe", "title": "ChatGPT", "rect": [0, 0, 500, 900]}]}
+        s._control(session.now(), {"windows": w_explorer_same, "frame": 133})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(133, 19870.0, 32, 32, tray_act, "f133", None, 19870.0, 133, (0, 0), raw=raw))
+        t133_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "try double!" not in t133_text  # only 0.35s elapsed so far
+        s._control(session.now(), {"windows": w_explorer_same, "frame": 134})
+        replies.append("«double!914,983»")
+        await s.turn(session.Frame(134, 20750.0, 32, 32, tray_act, "f134", None, 20750.0, 134, (0, 0), raw=raw))
+        t134_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "No new app window opened after click!914,983 — if you clicked a tray or desktop icon, try double! on it or use OS search." in t134_text
+
+        # Titled File Explorer window must NOT trigger tray/desktop double! hint!
+        s._control(session.now(), {"windows": w_moon, "frame": 135})
+        replies.append("«click!500,500»")
+        await s.turn(session.Frame(135, 21000.0, 32, 32, s.n, "f135", None, 21000.0, 135, (0, 0), raw=raw))
+        s.done_at[s.n] = 21020.0
+        w_file_explorer = {"active": {"app": "explorer.exe", "wid": 7002, "title": "Downloads", "rect": [0, 0, 800, 600], "on_screen": True}, "visible": [{"app": "Moonlight.exe", "title": "Moonlight", "rect": [0, 0, 999, 999]}]}
+        s._control(session.now(), {"windows": w_file_explorer, "frame": 136})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(136, 22300.0, 32, 32, s.n, "f136", None, 22300.0, 136, (0, 0), raw=raw))
+        t136_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "try double!" not in t136_text
 
         # Codex R5 P2-2: older frame 30 ("none") selected AFTER newer CTRL 31 ("wait") must NOT wipe _busy_since_t!
         s._busy_since_t = None

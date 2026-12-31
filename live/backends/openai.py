@@ -473,8 +473,6 @@ class Context(session.Context):
                 text_parts.append(COLLAPSED)
             if stamp_text:
                 text_parts.append(stamp_text)
-            if os_feedback and shown:
-                text_parts.append(os_feedback)
             if windows and shown:
                 safe_win = _sanitize_window_context(windows, self.units)
                 if safe_win:
@@ -497,6 +495,10 @@ class Context(session.Context):
                         f"target appears here and matches the screenshot, click its exact (x,y) center instead of "
                         f"estimating): " + json.dumps(safe_ui, ensure_ascii=False)
                     )
+            # Place concise OS state feedback AFTER large window/UIA JSON blocks (right before generation)
+            # so small local VLMs reliably attend to focus/launch/keyboard-target cues.
+            if os_feedback and shown:
+                text_parts.append(os_feedback)
             if zoom and shown:
                 z_units = zoom.get("units")
                 if isinstance(z_units, (list, tuple)) and len(z_units) == 2:
@@ -1027,21 +1029,26 @@ class Session(session.Session):
             self.ctx.head = self.ctx.enc(self.ctx.system)
         grounding_doc = (
             "\nOS GROUNDING RULES:\n"
-            "- When an OS foreground process line is present, always verify it before acting; never mistake "
-            "the currently focused window (e.g. a chat/agent window displaying your prompt) for a different target app.\n"
+            "- Always check the OS foreground process before acting or typing: keyboard input (type!/key!) "
+            "goes ONLY to the foreground process. Never mistake a different focused app (e.g. a chat/agent window) "
+            "for your target or for an open OS search overlay — if a click focused the wrong app, NEVER type into it; "
+            "recover first (e.g. press key!win to reopen OS search).\n"
             "- When a visible target window has partially_covered=true and exposed_click is present, "
             "click its exposed_click [x,y] instead of the center of rect (if exposed_click is omitted, "
             "use taskbar/UIA/Alt+Tab instead of clicking covered areas).\n"
             "- Waiting with noop! takes priority over retrying: if OS state reports an app launch "
             "in progress, an OS busy cursor (before the 8 s wait cap), or < 1 s elapsed with no visible effect yet, "
-            "wait with noop! instead of clicking or launching again. Once >= 3 s have elapsed with no busy cursor "
+            "wait with noop! instead of clicking or launching again — UNLESS the target window is already visible on screen "
+            "(in which case focus it or finish with done!). Once >= 3 s have elapsed with no busy cursor "
             "(or once OS state reports the 8 s busy wait cap reached), inspect the newest screenshot, window list, "
             "and taskbar and retry or switch strategy if the target still has not appeared.\n"
             "- If OS state after >= 1 s (and not during an app launch) shows you focused the wrong app or stayed on "
-            "the wrong app, NEVER click the same (x,y) again; use exposed_click, UIA control centers, or another method.\n"
-            "- In OS search/launcher overlays (e.g. Start/Search), type the target app name immediately "
-            "once the overlay opens, then press Enter only when the highlighted best match is the target app "
-            "(or click the matching app result — never a Recent search history entry or a filter tab like Settings/Documents)."
+            "the wrong app, NEVER repeat the same failed click (x,y); for tray or desktop icons that did not open on "
+            "a single click, try double! on that icon or switch to exposed_click / UIA control centers / OS search.\n"
+            "- When an OS search/launcher overlay opens (e.g. Start/Search), type the target app name immediately "
+            "with type! WITHOUT clicking the search box or guessing menu icons, then press Enter only when the "
+            "highlighted best match is the target app (or click the matching app result — never a Recent search "
+            "history entry or a filter tab like Settings/Documents)."
         )
         self.ctx.system = self.ctx.system + grounding_doc
         if self.supports_zoom:
