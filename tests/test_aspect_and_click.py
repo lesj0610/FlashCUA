@@ -412,6 +412,7 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
     d._active_uia_fg = 0
     d._active_uia_ts = 0.0
     d._active_uia_dirty = True
+    d._active_uia_partial = False
     d._active_uia_gen = 0
     d._active_uia_done = None
     d._active_uia_ms = 0.0
@@ -501,15 +502,42 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
     res_sync = d.uia_active_elements(changed=True, expected_fg=101, sync_wait_s=0.14)
     assert len(res_sync) == 1 and res_sync[0]["name"] == "SettledBtn"
 
-    # 2c. Negative return from native uia_active_elements (-1 = transient COM error) keeps dirty=True (Claude F4).
+    # 2c. Negative return from native uia_active_elements (-1 = full COM error) keeps dirty=True (Claude F4).
     fake_clock[0] = 100.85
     def failing_fn(*a):
         return -1
     d._resolve_active_uia_fn = lambda: failing_fn
     assert d.uia_active_elements(changed=True, expected_fg=101, sync_wait_s=0.14) == []
     assert d._active_uia_dirty is True
+
+    # 2d. Partial native return (-(written+1): foreground failed/timed out, taskbar succeeded) caches
+    #     taskbar controls for immediate use AND retries after 0.30s even when screen stays static (Claude R2 Blocker 1).
+    partial_calls = [0]
+    def partial_then_full_fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, cap):
+        partial_calls[0] += 1
+        if partial_calls[0] == 1:
+            raw = b"400\t960\t460\t999\tbutton\tTaskbarOnly\n"
+            buf.raw = raw + b"\x00" * max(0, cap - len(raw))
+            return -(len(raw) + 1)
+        raw = b"100\t100\t200\t200\tbutton\tFullAppBtn\n400\t960\t460\t999\tbutton\tTaskbarOnly\n"
+        buf.raw = raw + b"\x00" * max(0, cap - len(raw))
+        return len(raw)
+
+    d._resolve_active_uia_fn = lambda: partial_then_full_fn
+    fake_clock[0] = 100.90
+    res_part = d.uia_active_elements(changed=True, expected_fg=101, sync_wait_s=0.14)
+    assert len(res_part) == 1 and res_part[0]["name"] == "TaskbarOnly"
+    assert d._active_uia_partial is True
+    # After >=0.30s on static screen (changed=False), retry runs automatically and upgrades to full result!
+    fake_clock[0] = 101.30
+    assert len(d.uia_active_elements(changed=False, expected_fg=101)) == 1  # keeps TaskbarOnly usable while retry runs
+    wait_idle()
+    res_full = d.uia_active_elements(changed=False, expected_fg=101)
+    assert len(res_full) == 2 and res_full[0]["name"] == "FullAppBtn"
+    assert d._active_uia_partial is False
     d._resolve_active_uia_fn = lambda: fake_fn
-    fake_clock[0] = 101.15
+    fake_clock[0] = 101.65
+    fake_clock[0] = 102.05
     worker_started.clear()
     worker_release.clear()
     responses.append("100\t100\t200\t200\tbutton\tWindowA\n")
@@ -526,7 +554,7 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
     wait_idle()
 
     # 4. Idle resume invalidation expires cached coordinates immediately
-    fake_clock[0] = 102.00
+    fake_clock[0] = 102.50
     responses.append("100\t100\t200\t200\tbutton\tBeforeIdle\n")
     d.uia_active_elements(changed=True, expected_fg=202)
     wait_idle()
@@ -582,6 +610,7 @@ def test_active_uia_new_foreground_slow_worker_commits_without_livelock():
     d._active_uia_fg = 0
     d._active_uia_ts = 0.0
     d._active_uia_dirty = True
+    d._active_uia_partial = False
     d._active_uia_gen = 0
     d._active_uia_done = None
     d._active_uia_ms = 0.0
@@ -626,7 +655,7 @@ def test_openai_ui_elements_sanitization_frame_binding_and_live_usage_flush(tmp_
     assert scaled[0]["y"] == round(468 * 735 / 999)
 
     # Verify uia.cpp exports uia_active_elements with single-IPC TreeScope_Subtree, fail-closed password check,
-    # narrow XAML island class allowlist, error signaling (-1), exception guard, and dedicated taskbar budget
+    # owned XAML root + ElementFromPoint/CompareElements check, partial error encoding, RAII ComScope, and taskbar budget
     uia_cpp = (LIVE / "uia.cpp").read_text(encoding="utf-8")
     assert "uia_active_elements" in uia_cpp
     assert "TreeScope_Subtree" in uia_cpp
@@ -634,7 +663,11 @@ def test_openai_ui_elements_sanitization_frame_binding_and_live_usage_flush(tmp_
     assert "UIA_IsPasswordPropertyId" in uia_cpp
     assert "FAILED(child->get_CachedIsPassword(&is_pwd)) || is_pwd" in uia_cpp
     assert "WindowFromPoint(center)" in uia_cpp
-    assert "is_xaml_island_host_class" in uia_cpp
+    assert "is_owned_xaml_island_root" in uia_cpp
+    assert "ElementFromPoint" in uia_cpp and "CompareElements" in uia_cpp
+    assert "InputSite" not in uia_cpp
+    assert "ComScope" in uia_cpp
+    assert "-(written + 1)" in uia_cpp
     assert "is_taskbar" in uia_cpp
     assert "scan_deadline" in uia_cpp
     assert "return -1;" in uia_cpp
@@ -860,14 +893,23 @@ def test_exposed_click_point_os_feedback_and_observability(tmp_path):
     assert desk.exposed_click_point((100, 100, 300, 300), [(0, 0, 500, 500)]) == (None, True)
     assert desk.exposed_click_point((100, 100, 105, 300), [(0, 0, 101, 500)]) == (None, True)
 
-    # 4. >256 fragment stress exercises _exposed_click_point_exact
+    # 4. >256 fragment stress exercises _exposed_click_point_exact, including merging adjacent grid cells
     strips = [(100 + i * 20, 100, 110 + i * 20, 400) for i in range(17)] + [
         (100, 100 + j * 15, 500, 108 + j * 15) for j in range(17)
     ]
-    # Use a 40x40 open block among strips so a >=16x16 fragment exists under >256 stress
     pt_stress, partial_stress = desk.exposed_click_point((100, 100, 500, 400), strips)
     assert partial_stress is True and pt_stress is not None
     assert not any(ol <= pt_stress[0] < or_ and ot <= pt_stress[1] < ob for ol, ot, or_, ob in strips)
+
+    # Codex R2 P2 #2 regression: 152x136 rect with >256 fragments + a contiguous 23x136 strip on the right
+    # split across compressed x-grid lines must still find a valid >=16x16 click point inside [129, 152)!
+    grid_occ = [(0 + i * 8, 0, 4 + i * 8, 120) for i in range(16)] + [
+        (0, j * 8, 129, 4 + j * 8) for j in range(17)
+    ] + [(129, 0, 140, 10)]  # introduces an x-grid line at x=140 splitting [129, 152) into 11px + 12px columns!
+    pt_merged, partial_merged = desk._exposed_click_point_exact((0, 0, 152, 136), grid_occ)
+    assert partial_merged is True and pt_merged is not None
+    assert 129 <= pt_merged[0] < 152 and 10 <= pt_merged[1] < 136
+    assert not any(ol <= pt_merged[0] < or_ and ot <= pt_merged[1] < ob for ol, ot, or_, ob in grid_occ)
 
     # 5. _sanitize_window_context preserves partially_covered even when click is invalid/absent (Claude F9)
     san = openai_backend._sanitize_window_context(
@@ -1139,6 +1181,35 @@ def test_cli_play_resync_moved_same_hwnd_and_capturing_guard(tmp_path):
     assert frames2[1][2] == wire.NONE and bytes(frames2[1][8][:4]) == b"KEY1"
     assert run2.resync is False
 
+    # Codex R2 P1 #2: PermissionError during the second verification desk.look() must propagate (never swallow or send frame!)
+    sent3 = []
+    look_n = [0]
+    class PermDesk(FakeDesk):
+        def look(self):
+            look_n[0] += 1
+            if look_n[0] == 2:
+                raise PermissionError("Windows denied access to the desktop")
+            return f_a, 0.0
+    class FakeLink3:
+        def waiting(self):
+            return False
+        def send(self, kind, data):
+            sent3.append((kind, data))
+        def close(self):
+            pass
+    run3 = live_cli.Run(args, "test3", tmp_path, PermDesk(), fake_hands)
+    run3.local = False
+    run3.link = FakeLink3()
+    run3.tick = 0.0
+    run3.requests = lambda _n: []
+    try:
+        with pytest.raises(PermissionError, match="Windows denied access"):
+            run3.play(timeout=5.0)
+    finally:
+        run3.ev.close()
+        run3.saver.shutdown(wait=False)
+    assert sent3 == []
+
 
 def test_win32desk_window_context_occluders_and_quantization():
     """Codex R1 P1 #3 & Claude R1 F2/F9: untitled taskbar + owned dialog occlude, and wire quantization is verified."""
@@ -1235,6 +1306,21 @@ def test_win32desk_window_context_occluders_and_quantization():
     game3 = next(v for v in ctx3["visible"] if v["app"] == "game.exe")
     assert game3["partially_covered"] is True
     assert "click" not in game3
+
+    # Codex R2 P1 #1: coarse negotiated units=(100, 100) where wire->model->Actions.point() lands on front dialog (x=1803)
+    # must omit click instead of emitting a coordinate that clicks the wrong window!
+    by_hwnd[20]["rect"] = (900, 0, 1810, 1040)
+    ns["window_at"] = lambda pt: next((w["hwnd"] for w in windows if w["rect"][0] <= pt.x < w["rect"][2] and w["rect"][1] <= pt.y < w["rect"][3]), 0)
+    # Exposed strip is [1810, 1840) -> center 1825 -> wire nx=951 -> units=100 mx=95 -> rx=1823 (inside!)
+    # Narrow exposed strip [1810, 1826) (width=16) -> center 1818 -> wire nx=947 -> units=100 mx=95 -> rx=1823 (still ok)
+    # Narrow exposed strip [1810, 1828) with dialog ending at 1824 (width=16 at [1824, 1840)):
+    # center=1832 -> wire nx=955 -> mx=96 -> rx=1842 (>=1840 outside!)
+    by_hwnd[40]["rect"] = (0, 0, 1840, 1080)
+    by_hwnd[20]["rect"] = (900, 0, 1824, 1040)
+    ctx4 = d.window_context(units=(100, 100))
+    game4 = next(v for v in ctx4["visible"] if v["app"] == "game.exe")
+    assert game4["partially_covered"] is True
+    assert "click" not in game4
 
 
 def test_local_next_tick_and_settle_service_zoom_crop(tmp_path):

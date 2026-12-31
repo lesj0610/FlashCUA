@@ -144,7 +144,11 @@ def _rect_occluded_exact(rect, occluders):
 
 
 def _exposed_click_point_exact(rect, occluders):
-    """Exact coordinate-compressed fallback for >256 unoccluded fragments."""
+    """Exact coordinate-compressed fallback for >256 unoccluded fragments.
+
+    Merges adjacent unoccluded grid cells (via per-row vertical span histograms) so
+    contiguous >=16x16 regions split across coordinate grid lines are found accurately.
+    """
     l0, t0, r0, b0 = rect
     clipped = []
     xs = {l0, r0}
@@ -161,18 +165,36 @@ def _exposed_click_point_exact(rect, occluders):
         return ((l0 + r0) // 2, (t0 + b0) // 2), False
     sx = sorted(xs)
     sy = sorted(ys)
+    nx = len(sx) - 1
+    ny = len(sy) - 1
+    # height_start[i] = top y-coordinate of the contiguous unoccluded vertical run ending at row j+1, or None
+    height_start = [None] * nx
     best_large = None  # (area, -y, -x, cx, cy)
-    for i in range(len(sx) - 1):
-        x1, x2 = sx[i], sx[i + 1]
-        for j in range(len(sy) - 1):
-            y1, y2 = sy[j], sy[j + 1]
-            if any(ol <= x1 and or_ >= x2 and ot <= y1 and ob >= y2 for ol, ot, or_, ob in clipped):
-                continue
-            w, h = x2 - x1, y2 - y1
-            if w >= 16 and h >= 16:
-                cand = (w * h, -y1, -x1, (x1 + x2) // 2, (y1 + y2) // 2)
-                if best_large is None or cand > best_large:
-                    best_large = cand
+    for j in range(ny):
+        y1, y2 = sy[j], sy[j + 1]
+        for i in range(nx):
+            x1, x2 = sx[i], sx[i + 1]
+            covered = any(ol <= x1 and or_ >= x2 and ot <= y1 and ob >= y2 for ol, ot, or_, ob in clipped)
+            if covered:
+                height_start[i] = None
+            elif height_start[i] is None:
+                height_start[i] = y1
+        # Maximal rectangle over column runs ending at y2 (stack holds (start_col, run_top_y))
+        stack = []
+        for i in range(nx + 1):
+            cur_top = height_start[i] if i < nx else None
+            start_col = i
+            while stack and (cur_top is None or stack[-1][1] < cur_top):
+                sc, top_y = stack.pop()
+                rx1, rx2 = sx[sc], sx[i]
+                w, h = rx2 - rx1, y2 - top_y
+                if w >= 16 and h >= 16:
+                    cand = (w * h, -top_y, -rx1, (rx1 + rx2) // 2, (top_y + y2) // 2)
+                    if best_large is None or cand > best_large:
+                        best_large = cand
+                start_col = sc
+            if cur_top is not None and (not stack or stack[-1][1] > cur_top):
+                stack.append((start_col, cur_top))
     if best_large is None:
         return None, True
     return (best_large[3], best_large[4]), True

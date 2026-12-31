@@ -500,6 +500,7 @@ class Desk(Screen):
         self._active_uia_fg = 0
         self._active_uia_ts = 0.0
         self._active_uia_dirty = True
+        self._active_uia_partial = False
         self._active_uia_gen = 0
         self._active_uia_done = None
         self._active_uia_ms = 0.0
@@ -648,12 +649,19 @@ class Desk(Screen):
             return bool(cloaked.value)
         return False
 
-    def window_context(self, ignore_pid=0, *, include_offscreen=None):
+    def window_context(self, ignore_pid=0, *, include_offscreen=None, units=None):
         """Enumerate foreground and visible top-level windows on this monitor via Win32 APIs (<1 ms)."""
         from desk import exposed_click_point, rect_occluded
         physical_pixels()
         if include_offscreen is None:
             include_offscreen = os.getenv("LIVE_OFFSCREEN_WINDOWS", "").strip().lower() in ("1", "true", "yes")
+        ux, uy = 999, 999
+        if isinstance(units, (list, tuple)) and len(units) == 2:
+            try:
+                ux = max(1, int(units[0]))
+                uy = max(1, int(units[1]))
+            except (TypeError, ValueError):
+                ux, uy = 999, 999
         fg = foreground()
         mon_l, mon_t, mon_r, mon_b = self.left, self.top, self.left + self.W, self.top + self.H
         denom_x = max(1, self.W - 1)
@@ -766,10 +774,12 @@ class Desk(Screen):
                 if partially_covered and exposed_pt is not None and inter is not None:
                     nx = max(0, min(999, round((exposed_pt[0] - mon_l) * 999 / denom_x)))
                     ny = max(0, min(999, round((exposed_pt[1] - mon_t) * 999 / denom_y)))
-                    # Verify inverse wire quantization lands strictly inside the unoccluded region
-                    # and actually hit-tests to this window's root HWND.
-                    rx = mon_l + round(nx * denom_x / 999.0)
-                    ry = mon_t + round(ny * denom_y / 999.0)
+                    # Verify full round-trip: wire 0..999 -> negotiated model units (ux,uy) -> Actions.point()
+                    # physical pixel lands strictly inside the unoccluded region and hit-tests to hwnd.
+                    mx = max(0, min(ux, round(nx * ux / 999.0)))
+                    my = max(0, min(uy, round(ny * uy / 999.0)))
+                    rx = mon_l + round(min(max(mx, 0), ux) / float(ux) * denom_x)
+                    ry = mon_t + round(min(max(my, 0), uy) / float(uy) * denom_y)
                     il, it, ir, ib = inter
                     if (
                         il <= rx < ir and it <= ry < ib
@@ -895,15 +905,22 @@ class Desk(Screen):
             t0 = time.monotonic()
             els = []
             valid = False
+            partial = False
             try:
                 physical_pixels()
                 buf = C.create_string_buffer(24576)
                 n = fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, len(buf))
-                # Negative return signals transient COM/UIA error: keep dirty for retry instead of caching [].
-                if n >= 0 and self.foreground_hwnd() == fg:
+                # Return encoding: >=0 complete bytes; -1 full error (retry); <-1 partial result ((-n)-1 bytes + retry).
+                byte_len = 0
+                if n >= 0:
+                    byte_len = n
+                elif n < -1:
+                    byte_len = (-n) - 1
+                    partial = True
+                if (n >= 0 or partial) and self.foreground_hwnd() == fg:
                     valid = True
-                    if n > 0:
-                        text = buf.raw[:n].decode("utf-8", errors="replace")
+                    if byte_len > 0:
+                        text = buf.raw[:byte_len].decode("utf-8", errors="replace")
                         for line in text.splitlines():
                             parts = line.split("\t", 5)
                             if len(parts) != 6:
@@ -938,19 +955,21 @@ class Desk(Screen):
                             self._active_uia_cache = els
                             self._active_uia_ms = q_ms
                             self._active_uia_dirty = False
+                            self._active_uia_partial = partial
+                self._active_uia_busy.release()
+                with self._active_uia_lock:
                     if getattr(self, "_active_uia_done", None) is done_ev:
                         self._active_uia_done = None
-                self._active_uia_busy.release()
                 done_ev.set()
 
         try:
             threading.Thread(target=worker, name="uia-active", daemon=True).start()
             return done_ev
         except Exception:
+            self._active_uia_busy.release()
             with self._active_uia_lock:
                 if getattr(self, "_active_uia_done", None) is done_ev:
                     self._active_uia_done = None
-            self._active_uia_busy.release()
             done_ev.set()
             return None
 
@@ -986,13 +1005,20 @@ class Desk(Screen):
                 self._active_uia_cache = []
                 self._active_uia_ts = 0.0
                 self._active_uia_dirty = True
+                self._active_uia_partial = False
                 self._active_uia_gen += 1
             elif changed:
                 self._active_uia_dirty = True
+                self._active_uia_partial = False
                 self._active_uia_gen += 1
             dirty = self._active_uia_dirty
+            partial = bool(getattr(self, "_active_uia_partial", False))
+            prev_partial_cache = list(self._active_uia_cache) if (not dirty and partial) else None
             elapsed = now_s - self._active_uia_ts
-            can_start = dirty and (wait_budget > 0.0 or self._active_uia_ts == 0.0 or elapsed >= 0.30)
+            can_start = (
+                (dirty and (wait_budget > 0.0 or self._active_uia_ts == 0.0 or elapsed >= 0.30))
+                or (partial and elapsed >= 0.30)
+            )
             req_gen = self._active_uia_gen
 
         started_worker = False
@@ -1023,8 +1049,11 @@ class Desk(Screen):
                             wait_ev2.wait(timeout=max(0.005, deadline_w - time.monotonic()))
 
         # For non-sync background frames, never attach newly queried controls to the triggering frame:
-        # return a completed snapshot only on a subsequent static frame with the same foreground.
+        # return [] on changed/dirty triggers, or the previously verified partial snapshot during a
+        # static-screen partial retry (upgrading to the new result on the next static frame).
         if wait_budget <= 0.0 and (started_worker or changed or fg_changed):
+            if started_worker and not changed and not fg_changed and prev_partial_cache is not None and self.foreground_hwnd() == fg:
+                return prev_partial_cache
             return []
         if self.foreground_hwnd() != fg:
             return []
@@ -1091,6 +1120,7 @@ class Desk(Screen):
         with self._active_uia_lock:
             self._active_uia_cache = []
             self._active_uia_dirty = True
+            self._active_uia_partial = False
             self._active_uia_gen += 1
             self._active_uia_ts = 0.0
 

@@ -337,18 +337,25 @@ bool build_interactive_condition(
     return true;
 }
 
-bool is_xaml_island_host_class(HWND hwnd) {
-    if (!hwnd) return false;
+struct ComScope {
+    bool need_uninit;
+    ~ComScope() {
+        if (need_uninit) CoUninitialize();
+    }
+};
+
+bool is_owned_xaml_island_root(HWND hit_root, HWND expected_root) {
+    if (!hit_root || !expected_root) return false;
+    if (GetWindow(hit_root, GW_OWNER) != expected_root) return false;
     wchar_t cls[96]{};
-    const int n = GetClassNameW(hwnd, cls, static_cast<int>(sizeof(cls) / sizeof(cls[0])));
+    const int n = GetClassNameW(hit_root, cls, static_cast<int>(sizeof(cls) / sizeof(cls[0])));
     if (n <= 0) return false;
     return std::wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
-           std::wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
-           std::wcscmp(cls, L"Windows.UI.Input.InputSite.WindowClass") == 0 ||
-           std::wcscmp(cls, L"PopupHost") == 0;
+           std::wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0;
 }
 
 bool collect_subtree_interactive(
+    IUIAutomation* uia,
     HWND root_hwnd,
     IUIAutomationElement* root,
     IUIAutomationCondition* interactive_cond,
@@ -361,7 +368,7 @@ bool collect_subtree_interactive(
     int max_scan,
     std::vector<FoundElement>& found
 ) {
-    if (!root || !root_hwnd || !interactive_cond || found.size() >= max_found) return true;
+    if (!uia || !root || !root_hwnd || !interactive_cond || found.size() >= max_found) return true;
     if (GetTickCount64() >= start_deadline) return false;
 
     HWND expected_root = GetAncestor(root_hwnd, GA_ROOT);
@@ -378,14 +385,21 @@ bool collect_subtree_interactive(
     }
     if (!matches) return true;
     int len = 0;
-    if (FAILED(matches->get_Length(&len)) || len <= 0) return true;
+    if (FAILED(matches->get_Length(&len))) {
+        return false;
+    }
+    if (len <= 0) return true;
 
     // Grant a bounded post-IPC scan budget (25 ms) so an already-fetched array from a
     // slower Electron/Office query is not discarded immediately when FindAllBuildCache finishes.
     const ULONGLONG scan_deadline = GetTickCount64() + 25ULL;
     const int limit = std::min(len, max_scan);
+    bool truncated = false;
     for (int i = 0; i < limit && found.size() < max_found; ++i) {
-        if (GetTickCount64() >= scan_deadline) break;
+        if (GetTickCount64() >= scan_deadline) {
+            truncated = true;
+            break;
+        }
         ComPtr<IUIAutomationElement> child;
         if (FAILED(matches->GetElement(i, child.GetAddressOf())) || !child) continue;
 
@@ -426,17 +440,23 @@ bool collect_subtree_interactive(
 
         // Strict occlusion hit-test: default requires GA_ROOT == expected_root so owned dialogs,
         // separate same-process windows (e.g. File Explorer over Desktop), and other apps occlude.
-        // Only narrow XAML/CoreWindow island host classes of the same foreground process are exempted.
+        // Only an owned XAML/CoreWindow island root whose ElementFromPoint(center) resolves to
+        // this exact control is exempted.
         POINT center{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
         HWND hit = WindowFromPoint(center);
         HWND hit_root = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
         if (!hit_root) hit_root = hit;
         bool visible_hit = (hit != nullptr) && (hit_root == expected_root);
-        if (!visible_hit && !is_taskbar && hit && expected_pid != 0) {
+        if (!visible_hit && !is_taskbar && hit_root && expected_pid != 0) {
             DWORD hit_pid = 0;
-            GetWindowThreadProcessId(hit, &hit_pid);
-            if (hit_pid == expected_pid && (is_xaml_island_host_class(hit) || is_xaml_island_host_class(hit_root))) {
-                visible_hit = true;
+            GetWindowThreadProcessId(hit_root, &hit_pid);
+            if (hit_pid == expected_pid && is_owned_xaml_island_root(hit_root, expected_root)) {
+                ComPtr<IUIAutomationElement> pt_elem;
+                BOOL same = FALSE;
+                if (SUCCEEDED(uia->ElementFromPoint(center, pt_elem.GetAddressOf())) && pt_elem &&
+                    SUCCEEDED(uia->CompareElements(pt_elem.Get(), child.Get(), &same)) && same) {
+                    visible_hit = true;
+                }
             }
         }
         if (!visible_hit) {
@@ -454,7 +474,7 @@ bool collect_subtree_interactive(
         FoundElement item{rc.left, rc.top, rc.right, rc.bottom, control_kind(ctype), std::move(name)};
         append_unique_element(found, std::move(item));
     }
-    return true;
+    return !truncated;
 }
 
 }  // namespace
@@ -462,8 +482,11 @@ bool collect_subtree_interactive(
 // Collect interactive UIA controls from the foreground window (if intersecting the active monitor)
 // and from the monitor's taskbar via single-IPC TreeScope_Subtree FindAllBuildCache queries
 // (60 ms COM timeouts, 25 ms post-IPC scan cap per root; callers invoke this off the capture thread).
-// Returns bytes written (>=0), or -1 on transient COM/UIA query failure so callers retry instead of
-// caching an empty snapshot indefinitely.
+// Return value encoding:
+//   >= 0 : complete result, bytes written to out.
+//   -1   : transient COM/UIA failure with 0 bytes written (caller keeps dirty and retries).
+//   < -1 : partial result with ((-ret) - 1) bytes written to out, plus transient error/truncation
+//          (caller may use returned taskbar/partial controls while scheduling a background retry).
 // Writes UTF-8 TSV lines: "left\ttop\tright\tbottom\tkind\tname\n".
 extern "C" __declspec(dllexport) int uia_active_elements(
     HWND fg_hwnd,
@@ -476,10 +499,10 @@ extern "C" __declspec(dllexport) int uia_active_elements(
 
     try {
         const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        const bool need_uninit = SUCCEEDED(hr_com);
         if (FAILED(hr_com) && hr_com != RPC_E_CHANGED_MODE) {
             return -1;
         }
+        ComScope com_guard{SUCCEEDED(hr_com)};
 
         int written = 0;
         bool had_error = false;
@@ -532,7 +555,7 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                             ComPtr<IUIAutomationElement> fg_root;
                             if (SUCCEEDED(uia->ElementFromHandle(fg_hwnd, fg_root.GetAddressOf())) && fg_root) {
                                 if (!collect_subtree_interactive(
-                                        fg_hwnd, fg_root.Get(), interactive_cond.Get(), cache_req.Get(),
+                                        uia.Get(), fg_hwnd, fg_root.Get(), interactive_cond.Get(), cache_req.Get(),
                                         mon_l, mon_t, mon_r, mon_b, ignore_pid,
                                         /*is_taskbar=*/false, fg_deadline, 28, 400, found)) {
                                     had_error = true;
@@ -557,11 +580,14 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                             }
                             ComPtr<IUIAutomationElement> tray_root;
                             if (SUCCEEDED(uia->ElementFromHandle(tray, tray_root.GetAddressOf())) && tray_root) {
-                                collect_subtree_interactive(
-                                    tray, tray_root.Get(), interactive_cond.Get(), cache_req.Get(),
-                                    mon_l, mon_t, mon_r, mon_b, ignore_pid,
-                                    /*is_taskbar=*/true, tray_deadline, 40, 200, found
-                                );
+                                if (!collect_subtree_interactive(
+                                        uia.Get(), tray, tray_root.Get(), interactive_cond.Get(), cache_req.Get(),
+                                        mon_l, mon_t, mon_r, mon_b, ignore_pid,
+                                        /*is_taskbar=*/true, tray_deadline, 40, 200, found)) {
+                                    had_error = true;
+                                }
+                            } else {
+                                had_error = true;
                             }
                         }
                     }
@@ -603,8 +629,7 @@ extern "C" __declspec(dllexport) int uia_active_elements(
             }
         }
 
-        if (need_uninit) CoUninitialize();
-        if (written == 0 && had_error) return -1;
+        if (had_error) return -(written + 1);
         return written;
     } catch (...) {
         out[0] = '\0';

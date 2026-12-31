@@ -585,7 +585,6 @@ class Run:
                         cur, taken = self.desk.look_after_action(drawn - self.settle)
                     else:
                         cur, taken = getattr(self.desk, "look_after_action", self.desk.look)()
-                    last_drawn = drawn
                 except Exception:
                     if self.result is not None: break                                     # (it has ended: the desktop may be gone already)
                     raise
@@ -608,7 +607,12 @@ class Run:
                             win_ctx = {}
                         else:
                             try:
-                                win_ctx = win_ctx_fn(ignore_pid=ignore_pid)
+                                win_ctx = win_ctx_fn(ignore_pid=ignore_pid, units=self.units)
+                            except TypeError:
+                                try:
+                                    win_ctx = win_ctx_fn(ignore_pid=ignore_pid)
+                                except Exception:
+                                    win_ctx = {}
                             except Exception:
                                 win_ctx = {}
                             fg_post_win = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
@@ -655,31 +659,32 @@ class Run:
                         if want_sync_uia and isinstance(ui_els, list) and ui_els:
                             try:
                                 cur2, taken2 = self.desk.look()
-                                fg_post_uia = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
-                                moved = (fg_post_uia != fg_after) or (cur2 is not cur and not np.array_equal(cur2, cur))
-                                if moved:
-                                    cur, taken = cur2, taken2
-                                    tc = self.ms(taken)
-                                    captured = self.ms()
-                                    inv = getattr(self.desk, "invalidate_ui_cache", None)
-                                    if callable(inv):
-                                        inv()
-                                    ui_els = []
-                                    # Expire window metadata unconditionally whenever cur2 replaces cur so
-                                    # same-HWND window moves/resizes/popups never carry stale rect/click coords.
-                                    if callable(win_ctx_fn):
-                                        ctrl_payload.pop("win_same", None)
-                                        ctrl_payload.pop("win_ref", None)
-                                        if {} != last_win_ctx:
-                                            next_last_win_ctx = {}
-                                            next_last_win_frame = n
-                                            ctrl_payload["windows"] = {}
-                                        else:
-                                            ctrl_payload.pop("windows", None)
-                                            next_last_win_ctx = last_win_ctx
-                                            next_last_win_frame = last_win_frame
                             except Exception:
+                                if self.result is not None: break
+                                raise
+                            fg_post_uia = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
+                            moved = (fg_post_uia != fg_after) or (cur2 is not cur and not np.array_equal(cur2, cur))
+                            if moved:
+                                cur, taken = cur2, taken2
+                                tc = self.ms(taken)
+                                captured = self.ms()
+                                inv = getattr(self.desk, "invalidate_ui_cache", None)
+                                if callable(inv):
+                                    inv()
                                 ui_els = []
+                                # Expire window metadata unconditionally whenever cur2 replaces cur so
+                                # same-HWND window moves/resizes/popups never carry stale rect/click coords.
+                                if callable(win_ctx_fn):
+                                    ctrl_payload.pop("win_same", None)
+                                    ctrl_payload.pop("win_ref", None)
+                                    if {} != last_win_ctx:
+                                        next_last_win_ctx = {}
+                                        next_last_win_frame = n
+                                        ctrl_payload["windows"] = {}
+                                    else:
+                                        ctrl_payload.pop("windows", None)
+                                        next_last_win_ctx = last_win_ctx
+                                        next_last_win_frame = last_win_frame
                         if isinstance(ui_els, list):
                             if ui_els != last_ui_els:
                                 next_last_ui_els = ui_els
@@ -719,6 +724,7 @@ class Run:
                     # The prompt needs the time we observed these pixels, not
                     # when we started waiting for the desktop to update.
                     self.link.send_frame(n, captured, acted, cur, share, x, y)
+                last_drawn = drawn
                 self.stats["frames"] += 1; self.stats["bytes"] += len(payload)
                 self.log("frame", n=n, requested=round(requested, 2), taken=round(tc, 2), captured=round(captured, 2),
                          present_wait=round(getattr(self.desk, "waited", 0) * 1000, 3),
