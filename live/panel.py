@@ -393,6 +393,10 @@ class Conversation(cli.Run):
         # it releases Esc even though this session remains open.
         return contextlib.nullcontext()
 
+    def has_pending_request(self):
+        with self.state:
+            return not self.over.is_set() and bool(self.words)
+
     def requests(self, frame):
         with self.state:
             words, self.words = self.words, []

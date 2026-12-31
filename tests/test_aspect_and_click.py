@@ -2475,7 +2475,21 @@ def test_session_launch_state_server_gate_and_os_busy_feedback(tmp_path):
         await s.turn(session.Frame(141, 25200.0, 32, 32, s.n, "f141", None, 25200.0, 141, (0, 0), raw=raw))
         t141_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
         assert "foreground is offscreen (not on this monitor)" in t141_text
+        assert "key!win,shift,left" in t141_text
+        assert "If the active window on another monitor" in t141_text
         assert s.log[-1]["active_reason"] == "offscreen"
+
+        # 4b) Offscreen hint ALSO surfaces during launch_active (when a launched app opens on another monitor)
+        s.done_at[s.n] = 25200.0
+        s.done_rx_at[s.n] = session.now()
+        s._launch = {"act": s.n, "desc": "key!enter", "from_app": "SearchHost.exe", "vis": {"Moonlight.exe"}, "t": 25200.0}
+        s._control(session.now(), {"windows": w_offscreen, "frame": 1411})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(1411, 25800.0, 32, 32, s.n, "f1411", None, 25800.0, 1411, (0, 0), raw=raw))
+        t1411_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "key!win,shift,left" in t1411_text
+        assert "If the active window on another monitor" in t1411_text
+        s._launch = None
 
         w_minimized = {
             "active": {"on_screen": False},
@@ -3163,3 +3177,183 @@ def test_win32desk_dxgi_runtime_recovery_and_error_classification():
     d_native_topo.size = (1920, 1080)
     with pytest.raises(RuntimeError, match="display configuration changed"):
         d_native_topo.look()
+
+
+def test_program_strips_stray_json_brace_and_double_quote_and_cli_say_sync_uia(tmp_path):
+    """Verify v0.4.11 RIL stray `}`/`\"\"` cleanup, 2048 max_tokens default, and cli say-triggered sync UIA."""
+    # 1) RIL program() strips trailing stray `}` and `""}"` outside quotes while preserving valid JSON/quotes inside!
+    assert session.program('«type!"계산기"}»', True, one=True) == ('«type!"계산기"»', True)
+    assert session.program('«type!"123+456"}»', True, one=True) == ('«type!"123+456"»', True)
+    assert session.program('«type!"PowerPoint""}"»', True, one=True) == ('«type!"PowerPoint"»', True)
+    assert session.program('«click!100,200}»', True, one=True) == ('«click!100,200»', True)
+    assert session.program('«type!"{a: 1}"»', True, one=True) == ('«type!"{a: 1}"»', True)
+    assert session.program('«key!"}"»', True, one=True) == ('«key!"}"»', True)
+    assert session.program('«key!}»', True, one=True) == ('«key!}»', True)
+    assert session.program('«key!ctrl, }»', True, one=True) == ('«key!ctrl, }»', True)
+    assert session.program('«type!""»', True, one=True) == ('«type!""»', True)
+    assert session.program('«key!"a","b"»', True, one=True) == ('«key!"a","b"»', True)
+    assert session.program('«type!"say \\"hi\\""»', True, one=True) == ('«type!"say \\"hi\\""»', True)
+    # Unescaped "" mid-string (e.g. Excel formulas / code) must NOT silently truncate; Reader must catch bad RIL!
+    import ril as live_ril
+    for broken in ('«type!"=IF(A1="","empty",B1)"»', '«type!"a""b"»', '«type!"""hello"""»'):
+        prog, done = session.program(broken, True, one=True)
+        assert done is True
+        steps = live_ril.Reader().feed(prog)
+        assert any(s[0] == "bad" for s in steps), f"expected RIL bad for {broken!r}, got {prog!r} -> {steps!r}"
+    # Streaming over=False: wait for next token after trailing duplicate quote before closing
+    assert session.program('«type!"PowerPoint""', False, one=True) == ('«type!"PowerPoint"', False)
+    assert session.program('«type!"PowerPoint""}', False, one=True) == ('«type!"PowerPoint"»', True)
+
+    # 2) OpenAI backend default max_tokens >= 2048 so complex multi-step reasoning doesn't truncate actions
+    assert openai_backend.DEFAULTS["max_tokens"] >= 2048
+
+    # 2b) panel.Conversation.has_pending_request() real method check (extracted via AST on Linux)
+    import ast
+    import threading
+    panel_src = (LIVE / "panel.py").read_text(encoding="utf-8")
+    panel_tree = ast.parse(panel_src)
+    conv_cls = next(n for n in panel_tree.body if isinstance(n, ast.ClassDef) and n.name == "Conversation")
+    hpr_fn = next(n for n in conv_cls.body if isinstance(n, ast.FunctionDef) and n.name == "has_pending_request")
+    hpr_ns = {}
+    exec(compile(ast.Module(body=[hpr_fn], type_ignores=[]), str(LIVE / "panel.py"), "exec"), hpr_ns)
+    conv = types.SimpleNamespace(state=threading.Lock(), over=threading.Event(), words=[])
+    assert hpr_ns["has_pending_request"](conv) is False
+    conv.words.append((100.0, "hello"))
+    assert hpr_ns["has_pending_request"](conv) is True
+    conv.over.set()
+    assert hpr_ns["has_pending_request"](conv) is False
+
+    # 3) CLI: pending user request triggers 1x sync UIA even on n > 0; downscaled capture (1920x1080 -> 128x128)
+    #    pixel-only animation in upper game canvas keeps visually invariant taskbar/tray controls AND re-observes
+    #    windows metadata, drops window-interior & pixel-changed tray controls, drops all on HWND bounce,
+    #    and advances tc to taken2 when pixels stay identical.
+    import time
+    import numpy as np
+    import cli as live_cli
+    import wire
+
+    def _make_frame(canvas_val, taskbar_val=200, tray_val=200):
+        img = np.full((128, 128, 3), canvas_val, dtype=np.uint8)
+        img[120:128, 0:108] = taskbar_val
+        img[120:128, 108:128] = tray_val
+        return img
+
+    # Frame 0 (look 0->1): upper canvas animates (10->20), taskbar & tray unchanged -> both kept + windows re-observed
+    # Frame 1 (look 2): async UIA (no pending say) -> no cur2
+    # Frame 2 (look 3->4): upper canvas animates (30->40) AND tray occluded/changed (200->77) -> only Chrome kept
+    # Frame 3 (look 5->6): foreground HWND bounces during UIA -> all controls dropped AND windows={}
+    # Frame 4 (look 7->8): identical pixels & stable HWND -> tc advances to taken2 (+0.2s)
+    seq_imgs = [
+        _make_frame(10, 200, 200),
+        _make_frame(20, 200, 200),
+        _make_frame(25, 200, 200),
+        _make_frame(30, 200, 200),
+        _make_frame(40, 200, 77),
+        _make_frame(50, 200, 200),
+        _make_frame(50, 200, 200),
+        _make_frame(60, 200, 200),
+        _make_frame(60, 200, 200),
+    ]
+    sync_waits = []
+    sent_ctrls = []
+    sent_frames = []
+
+    class _Link:
+        def waiting(self):
+            return False
+        def send(self, kind, data):
+            if kind == wire.CTRL:
+                sent_ctrls.append(json.loads(data.decode()))
+            elif kind == wire.FRAME:
+                sent_frames.append(wire.parse_frame(data))
+        def close(self):
+            pass
+        def rtt(self):
+            return 1.0
+
+    class _DynGameDesk:
+        name = "test"
+        W, H = 1920, 1080
+        size = (128, 128)
+        waited = 0.0
+        def __init__(self):
+            self.fg = 100
+            self.look_i = 0
+            self.base_t = time.perf_counter()
+        def foreground_hwnd(self):
+            return self.fg
+        def look(self):
+            idx = self.look_i
+            px = seq_imgs[min(idx, len(seq_imgs) - 1)]
+            self.look_i += 1
+            # On frame 4 cur2 (idx==8), advance timestamp by +0.25s to verify tc advances on identical cur2
+            dt = 0.25 if idx == 8 else 0.0
+            return px, self.base_t + idx * 0.01 + dt
+        def window_context(self, ignore_pid=0, units=None):
+            return {"active": {"app": "Game.exe", "wid": self.fg, "on_screen": True}, "visible": []}
+        def cursor_busy(self):
+            return "none"
+        def uia_active_elements(self, *a, **kw):
+            sync_waits.append(kw.get("sync_wait_s", 0.0))
+            if len(sync_waits) == 4:
+                # Simulate foreground HWND bounce during UIA on frame 3
+                self.fg = 200
+            return [
+                {"name": "InGameBtn", "kind": "button", "area": "window", "x": 200, "y": 200, "rect": [180, 180, 220, 220]},
+                {"name": "KakaoTalk", "kind": "button", "area": "tray", "x": 914, "y": 983, "rect": [904, 970, 924, 996]},
+                {"name": "Chrome", "kind": "button", "area": "taskbar", "x": 455, "y": 983, "rect": [440, 970, 470, 996]},
+            ]
+        def invalidate_ui_cache(self):
+            pass
+        def pointer(self):
+            return (16, 16)
+        def close(self):
+            pass
+
+    class _Hands:
+        def __init__(self):
+            self.desk = None
+        def drop(self):
+            return None
+        def close(self):
+            pass
+
+    args = types.SimpleNamespace(
+        frames="none",
+        timeout=5.0,
+        settle_ms=0,
+        fps=60.0,
+        after_action=True,
+        record=False,
+        dump=False,
+        one=True,
+    )
+    run = live_cli.Run(args, "test", tmp_path, _DynGameDesk(), _Hands())
+    run.local = False
+    run.link = _Link()
+    run.units = [999, 999]
+    ticks = [0]
+    # next_tick runs at loop top: tick 1->frame 0 (sync), tick 2->frame 1 (async),
+    # tick 3->frame 2 (pending say -> sync), tick 4->frame 3 (pending say + HWND bounce -> sync),
+    # tick 5->frame 4 (pending say + identical cur2 -> sync, tc advances).
+    run.has_pending_request = lambda: ticks[0] in (3, 4, 5)
+    run.next_tick = lambda nxt: (ticks.__setitem__(0, ticks[0] + 1), run.over.set() if ticks[0] > 5 else None, nxt)[2]
+    run._wait_settle = lambda sc: run.over.is_set()
+    run.play(5.0)
+    run.saver.shutdown(wait=False)
+    assert sync_waits[:5] == [0.14, 0.0, 0.14, 0.14, 0.14]
+    by_f = {c["frame"]: c for c in sent_ctrls if "frame" in c}
+    # Frame 0: upper canvas animated, taskbar+tray pixels identical -> KakaoTalk + Chrome survive, InGameBtn dropped,
+    # and windows metadata expires to {} per moved-cur2 atomicity contract.
+    assert [e["name"] for e in by_f[0].get("ui_elements", [])] == ["KakaoTalk", "Chrome"]
+    assert by_f[0].get("windows") == {}
+    # Frame 2: upper canvas animated AND tray pixel region changed -> only Chrome survives
+    assert [e["name"] for e in by_f[2].get("ui_elements", [])] == ["Chrome"]
+    # Frame 3: foreground HWND bounced during UIA -> all controls dropped (and windows stays expired {})
+    assert by_f[3].get("ui_elements", []) == []
+    assert by_f[3].get("windows", {}) == {}
+    # Frame 4: identical cur2 -> all 3 controls kept AND frame timestamp advanced by ~250 ms over frame 3
+    assert [e["name"] for e in by_f[4].get("ui_elements", [])] == ["InGameBtn", "KakaoTalk", "Chrome"]
+    f3_ts = next(fr[1] for fr in sent_frames if fr[0] == 3)
+    f4_ts = next(fr[1] for fr in sent_frames if fr[0] == 4)
+    assert f4_ts - f3_ts >= 200.0

@@ -39,7 +39,7 @@ DEFAULTS = {
     "shrink_ahead": False,
     "settle_ms": 250,
     "keep": [12, 24],
-    "max_tokens": 1024,
+    "max_tokens": 2048,
 }
 MIN_CONTEXT = 8192
 DEFAULT_CONTEXT = 131072
@@ -1051,6 +1051,9 @@ class Session(session.Session):
             "their main window. If OS state after >= 1 s (and not during an app launch) shows you focused the wrong "
             "app or no new window opened, NEVER repeat the same failed click (x,y); for tray or desktop icons try "
             "double! on that exact icon, or switch to exposed_click / UIA control centers / OS search.\n"
+            "- When OS state reports foreground is offscreen (another monitor), if it is the target window move it "
+            "onto this monitor with key!win,shift,left or key!win,shift,right (otherwise focus a window on this "
+            "monitor). On Windows, maximize the focused window with key!win,up (never alt+f10).\n"
             "- When an OS search/launcher overlay opens (e.g. Start/Search), type the target app name immediately "
             "with type! WITHOUT clicking the search box or guessing menu icons, then press Enter only when the "
             "highlighted best match is the target app (or click the matching app result — never a Recent search "
@@ -1072,7 +1075,7 @@ class Session(session.Session):
             self.ctx.system = self.ctx.system + zoom_doc
         self.ctx.head = self.ctx.enc(self.ctx.system)
         self.link.send(wire.LOG, wire.ctrl(units=self.units, after_input_ms=self.settle))
-        self.history_room = max(2048, self.engine.context - int(self.o.get("max_tokens", 1024)) - 2500)
+        self.history_room = max(2048, self.engine.context - int(self.o.get("max_tokens", 2048)) - 2500)
         self.full = min(self.full, self.history_room)
 
     def _control(self, t, m, **options):

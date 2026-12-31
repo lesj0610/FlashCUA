@@ -416,6 +416,9 @@ class Run:
     def requests(self, frame):
         return ((self.ms(), self.task),) if frame == 0 else ()
 
+    def has_pending_request(self):
+        return False
+
     def next_tick(self, nxt):
         service_crop = getattr(self.desk, "_service_pending_crop", None)
         if self.local:
@@ -647,7 +650,8 @@ class Run:
                                 os_busy_obs = b_val
                     if callable(ui_els_fn):
                         fg_switched = bool(fg_stable and fg_after is not None and fg_after != last_sync_fg)
-                        want_sync_uia = bool(fg_stable and (n == 0 or just_acted or fg_switched))
+                        pending_say = bool(self.has_pending_request())
+                        want_sync_uia = bool(fg_stable and (n == 0 or just_acted or fg_switched or pending_say))
                         if fg_stable and fg_after is not None:
                             last_sync_fg = fg_after
                         if not fg_stable:
@@ -692,15 +696,52 @@ class Run:
                                 or (cur2 is not cur and not np.array_equal(cur2, cur))
                             )
                             if moved:
+                                prev_cur = cur
                                 cur, taken = cur2, taken2
                                 tc = self.ms(taken)
                                 captured = self.ms()
-                                if fg_pre_cur2 != fg_after or fg_post_uia != fg_after:
+                                fg_bounced = (fg_pre_cur2 != fg_after or fg_post_uia != fg_after)
+                                if fg_bounced:
                                     last_sync_fg = None
                                 inv = getattr(self.desk, "invalidate_ui_cache", None)
                                 if callable(inv):
                                     inv()
-                                ui_els = []
+                                if fg_bounced:
+                                    ui_els = []
+                                else:
+                                    # Same foreground HWND moved/animated (e.g. live game/video): discard
+                                    # window-interior controls so stale coords never attach, while preserving
+                                    # taskbar/tray controls whose own rect pixels stayed identical across cur->cur2.
+                                    kept_ui = []
+                                    if (
+                                        isinstance(prev_cur, np.ndarray)
+                                        and isinstance(cur2, np.ndarray)
+                                        and prev_cur.shape == cur2.shape
+                                        and prev_cur.ndim >= 2
+                                        and prev_cur.shape[0] > 0
+                                        and prev_cur.shape[1] > 0
+                                    ):
+                                        H, W = prev_cur.shape[0], prev_cur.shape[1]
+                                        for e in ui_els:
+                                            if not (isinstance(e, dict) and e.get("area") in ("taskbar", "tray")):
+                                                continue
+                                            r = e.get("rect")
+                                            if not (
+                                                isinstance(r, (list, tuple))
+                                                and len(r) == 4
+                                                and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in r)
+                                            ):
+                                                continue
+                                            rl, rt, rr, rb = (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+                                            if not (0 <= rl <= rr <= 999 and 0 <= rt <= rb <= 999):
+                                                continue
+                                            px1 = max(0, min(W - 1, rl * (W - 1) // 999))
+                                            px2 = max(px1 + 1, min(W, (rr * (W - 1) + 998) // 999 + 1))
+                                            py1 = max(0, min(H - 1, rt * (H - 1) // 999))
+                                            py2 = max(py1 + 1, min(H, (rb * (H - 1) + 998) // 999 + 1))
+                                            if np.array_equal(prev_cur[py1:py2, px1:px2], cur2[py1:py2, px1:px2]):
+                                                kept_ui.append(e)
+                                    ui_els = kept_ui
                                 # Expire window metadata unconditionally whenever cur2 replaces cur so
                                 # same-HWND window moves/resizes/popups never carry stale rect/click coords.
                                 if callable(win_ctx_fn):
@@ -726,6 +767,12 @@ class Run:
                                         fg_post_busy2 = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
                                         if fg_post_busy2 == fg_after and b_val in ("appstarting", "wait", "none"):
                                             os_busy_obs = b_val
+                            else:
+                                # Pixels and foreground stayed identical across sync UIA: advance tc to taken2
+                                # so server freshness checks reflect the verified post-UIA capture time.
+                                taken = taken2
+                                tc = self.ms(taken2)
+                                captured = self.ms()
                         if isinstance(ui_els, list):
                             if ui_els != last_ui_els:
                                 next_last_ui_els = ui_els

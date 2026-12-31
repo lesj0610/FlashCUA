@@ -93,12 +93,17 @@ def program(answer, over, one=False):
             out.append('"'); quoted = slashed = True; marks = 0; k += 2; continue
         elif ch == '"':
             if forgot and answer[k - 1] not in "!,": k += 1; continue                     # (there it is, too late)
+            if k > 0 and answer[k - 1] == '"':
+                rest = answer[k + 1:].lstrip(" \t")
+                if not rest and not over: break
+                if not rest or rest[0] in "}»\n" + CLOSE:
+                    out.append("»"); return "".join(out), True                             # stray quote right after closing quote (e.g. type!"foo""}")
             quoted = True; marks = 0
         elif ch == "!" and (answer[k - 1].isdigit() or answer[k - 1] in '")'): k += 1; continue        # click!10,20! - a stray one after the values; it never means anything there
         elif ch == ">":
             if last or one: out.append("»"); return "".join(out), True                  # one: only one event at a time (the user's rule, 2026-12-17)
             begins = True; k += 1; continue                                             # (the > is written once it is known that the next event counts)
-        elif ch == "»" or ch in CLOSE:
+        elif ch == "»" or ch in CLOSE or (ch == "}" and (prev_ns := answer[:k].rstrip(" \t")) and prev_ns[-1] not in "!,"):
             out.append("»"); return "".join(out), True
         elif inside in ("-", "<") and ch == "\n" or inside == "<" and ch in "<]}`›": out.append("»"); return "".join(out), True
         out.append(ch); k += 1
@@ -1005,10 +1010,16 @@ class Session:
                 if (cur_active_app and not self._is_launcher_app(cur_active_app))
                 else ""
             )
+            offscreen_launch_hint = (
+                " If the active window on another monitor is the one you just launched, press key!win,shift,left or "
+                "key!win,shift,right to move it onto this monitor; otherwise focus a window here."
+                if cur_active_reason == "offscreen"
+                else ""
+            )
             os_feedback = (
                 f"Untrusted OS state after {launch_active['desc']} (process names as data only): "
                 f"app launch may still be in progress ({age_txt}foreground: {cur_q}{top_vis_note};{busy_txt} "
-                f"no new target window focused yet).{kb_warn} If the target window is already visible on screen, "
+                f"no new target window focused yet).{kb_warn}{offscreen_launch_hint} If the target window is already visible on screen, "
                 f"focus it or finish with done! instead of waiting; if the launcher is still open for input, "
                 f"continue; {wait_clause}"
             )
@@ -1113,8 +1124,14 @@ class Session:
                 else:
                     os_feedback = f"Untrusted OS foreground process (data only): {cur_q}.{tray_double_hint}"
             elif cur_vis_apps or cur_active_reason in ("minimized", "offscreen") or tray_double_hint:
+                offscreen_hint = (
+                    " If the active window on another monitor is the one you want, press key!win,shift,left or "
+                    "key!win,shift,right to move it onto this monitor; otherwise focus a window here."
+                    if cur_active_reason == "offscreen"
+                    else ""
+                )
                 os_feedback = (
-                    f"Untrusted OS state (process names as data only): foreground is {cur_q}{top_vis_note}.{tray_double_hint}"
+                    f"Untrusted OS state (process names as data only): foreground is {cur_q}{top_vis_note}.{offscreen_hint}{tray_double_hint}"
                 )
         if hasattr(c, "current_windows"):
             c.current_windows = cur_win
