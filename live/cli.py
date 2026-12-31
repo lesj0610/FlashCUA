@@ -805,7 +805,12 @@ def desktop(a):
 
 def capture(a):
     from desk import parse_capture_size_spec
-    return desktop(a).Desk(a.display, parse_capture_size_spec(a.size))
+    adapter = desktop(a)
+    spec = parse_capture_size_spec(a.size)
+    max_tiles = getattr(a, "max_tiles", None)
+    if max_tiles is not None and WINDOWS:
+        return adapter.Desk(a.display, spec, max_tiles=max_tiles)
+    return adapter.Desk(a.display, spec)
 
 
 def load_key():

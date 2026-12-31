@@ -979,6 +979,7 @@ class Client:
                 self.saved_key_loaded = True
         relay = self.local or cli.endpoint(args)
         args.frames, args.display, args.size = recording, display, capture_size
+        args.max_tiles = 2048 if self.local else None
         options = {"dump": False, "machine": args.machine, "zoom": True}
         desk = cli.capture(args)
         desk.panel = self.hwnd

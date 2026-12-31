@@ -281,7 +281,7 @@ def _default_capture_size():
         screens = win32desk.monitors()
         primary = next((m for m in screens if m.get("is_primary")), screens[0] if screens else None)
         if primary:
-            return list(fit_capture_size(primary["width"], primary["height"], "auto"))
+            return list(fit_capture_size(primary["width"], primary["height"], "auto", max_tiles=2048))
     except Exception:
         pass
     return [1280, 736]

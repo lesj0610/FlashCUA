@@ -219,6 +219,8 @@ def test_session_flush_live_log_writes_compact_atomic_json(tmp_path):
     dummy._live_log_path = live_path
     dummy._live_log_lock = threading.Lock()
     dummy._live_log_warned = False
+    dummy._live_log_seq = 0
+    dummy._live_log_written_seq = 0
     dummy._live_log_entries = [
         {"n": 1, "text": "«click!500,500»", "jpg": "HUGE_BASE64", "asked": "PROMPT_DUMP"},
         {"did": 1, "at": 123.4},
@@ -231,6 +233,29 @@ def test_session_flush_live_log_writes_compact_atomic_json(tmp_path):
     assert loaded[0] == {"n": 1, "text": "«click!500,500»"}
     assert "jpg" not in loaded[0] and "asked" not in loaded[0]
     assert loaded[1] == {"did": 1, "at": 123.4}
+
+    # Out-of-order async flush [seq=3, seq=2] must NOT overwrite newer snapshot with older data
+    dummy._write_live_log(live_path, 3, [{"n": 3, "text": "newer"}])
+    dummy._write_live_log(live_path, 2, [{"n": 2, "text": "stale"}])
+    loaded2 = json.loads(live_path.read_text(encoding="utf-8"))
+    assert loaded2 == [{"n": 3, "text": "newer"}]
+
+
+def test_fit_capture_size_max_tiles_and_rect_occluded_union():
+    # 5120x2160 high with local NInfer 2048-tile cap must satisfy (w//32)*(h//32) <= 2048
+    for nw, nh in ((5120, 2160), (5120, 1440), (3840, 2160), (3440, 1440), (7680, 2160)):
+        for tier in ("auto", "fast", "balanced", "high", "ultra"):
+            w, h = desk.fit_capture_size(nw, nh, tier, max_tiles=2048)
+            assert w % 32 == 0 and h % 32 == 0
+            assert (w // 32) * (h // 32) <= 2048, f"{nw}x{nh} {tier} -> {w}x{h}"
+
+    # Two side-by-side windows covering a background window completely -> occluded
+    bg = (100, 100, 500, 400)
+    assert desk.rect_occluded(bg, [(100, 100, 300, 400), (300, 100, 500, 400)]) is True
+    # Gap of 1px in the middle -> NOT occluded
+    assert desk.rect_occluded(bg, [(100, 100, 299, 400), (300, 100, 500, 400)]) is False
+    # Three-window L-shape + corner tile union -> occluded
+    assert desk.rect_occluded(bg, [(100, 100, 500, 250), (100, 250, 300, 400), (300, 250, 500, 400)]) is True
 
 
 def test_win32desk_grab_crop_never_spawns_second_window_filter():

@@ -480,7 +480,7 @@ def panel_overlaps_rect(panel_hwnd, vx, vy, width, height):
 class Desk(Screen):
     """Capture one monitor, or a fixed foreground client area for desktop tests."""
 
-    def __init__(self, display=None, size="auto", *, window=None):
+    def __init__(self, display=None, size="auto", *, window=None, max_tiles=None):
         from desk import fit_capture_size, parse_capture_size_spec
         physical_pixels()
         parsed_size = parse_capture_size_spec(size)
@@ -516,7 +516,7 @@ class Desk(Screen):
         self.left, self.top, self.W, self.H = self.box
         if min(self.W, self.H) <= 0:
             raise RuntimeError("no visible desktop")
-        self.size = fit_capture_size(self.W, self.H, parsed_size)
+        self.size = fit_capture_size(self.W, self.H, parsed_size, max_tiles=max_tiles)
         self.check()
 
     def check(self):
@@ -640,6 +640,7 @@ class Desk(Screen):
 
     def window_context(self, ignore_pid=0, *, include_offscreen=None):
         """Enumerate foreground and visible top-level windows on this monitor via Win32 APIs (<1 ms)."""
+        from desk import rect_occluded
         physical_pixels()
         if include_offscreen is None:
             include_offscreen = os.getenv("LIVE_OFFSCREEN_WINDOWS", "").strip().lower() in ("1", "true", "yes")
@@ -718,13 +719,12 @@ class Desk(Screen):
                 il, it, ir, ib = max(l, mon_l), max(t, mon_t), min(r, mon_r), min(b, mon_b)
                 if ir > il and ib > it:
                     inter = (il, it, ir, ib)
-                    occluded = any(
-                        ol <= il and ot <= it and or_ >= ir and ob >= ib
-                        for ol, ot, or_, ob in occluders
-                    )
-                    if not occluded or is_fg:
-                        on_screen = True
-                        rect_norm = _norm_rect(il, it, ir, ib)
+                    if rect_occluded(inter, occluders) and not is_fg:
+                        # Completely hidden behind higher Z-order windows on this monitor:
+                        # omit from both visible and offscreen lists.
+                        return True
+                    on_screen = True
+                    rect_norm = _norm_rect(il, it, ir, ib)
             if not on_screen and not include_offscreen:
                 if is_fg:
                     active_info = {"on_screen": False}

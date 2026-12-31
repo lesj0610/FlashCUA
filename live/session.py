@@ -197,6 +197,8 @@ class Session:
         self._live_log_entries = []
         self._live_log_warned = False
         self._live_log_lock = threading.Lock()
+        self._live_log_seq = 0
+        self._live_log_written_seq = 0
         self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.shrunk = None; self.gaps = []; self.prime_ms = 60.0; self.last_end = 0.0
         if id(self.ctx.tok) not in DUMP_TOK: import copy; DUMP_TOK[id(self.ctx.tok)] = copy.deepcopy(self.ctx.tok)     # (the dump decodes in a thread: a tokenizer of its own)
         self.pressed = []                                                                  # what keydown! and mousedown! hold down now, for the screenshots to say
@@ -607,13 +609,16 @@ class Session:
         self._flush_live_log()
         self.link.send(wire.LOG, wire.ctrl(turn=wire_rec))
 
-    def _write_live_log(self, path, snapshot):
+    def _write_live_log(self, path, seq, snapshot):
         with self._live_log_lock:
+            if seq <= self._live_log_written_seq:
+                return
             try:
                 compact = [{k: v for k, v in entry.items() if k not in ("jpg", "asked")} for entry in snapshot]
                 tmp = path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(compact), encoding="utf-8")
                 tmp.replace(path)
+                self._live_log_written_seq = seq
             except Exception as exc:
                 if not self._live_log_warned:
                     self._live_log_warned = True
@@ -623,14 +628,16 @@ class Session:
         path = self._live_log_path
         if path is None:
             return
+        self._live_log_seq += 1
+        seq = self._live_log_seq
         snapshot = list(self._live_log_entries)
         loop = getattr(self, "loop", None)
         if loop is not None and loop.is_running():
-            fut = loop.run_in_executor(None, self._write_live_log, path, snapshot)
+            fut = loop.run_in_executor(None, self._write_live_log, path, seq, snapshot)
             if hasattr(self, "dumping"):
                 self.dumping.append(fut)
         else:
-            self._write_live_log(path, snapshot)
+            self._write_live_log(path, seq, snapshot)
 
     def _small_size_for(self, w, h):
         return self.small

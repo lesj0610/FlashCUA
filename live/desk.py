@@ -50,8 +50,12 @@ def parse_capture_size_spec(spec):
     raise ValueError(f"invalid capture size: {spec!r}")
 
 
-def fit_capture_size(native_w, native_h, spec="auto"):
-    """Compute a 32-aligned (W, H) capture resolution preserving the native aspect ratio."""
+def fit_capture_size(native_w, native_h, spec="auto", *, max_tiles=None):
+    """Compute a 32-aligned (W, H) capture resolution preserving the native aspect ratio.
+
+    When max_tiles is given (e.g. 2048 for local NInfer --vision-max-merged), auto/tier
+    selection guarantees (W // 32) * (H // 32) <= max_tiles.
+    """
     parsed = parse_capture_size_spec(spec)
     if isinstance(parsed, tuple):
         return parsed
@@ -59,6 +63,8 @@ def fit_capture_size(native_w, native_h, spec="auto"):
     if nw <= 0 or nh <= 0:
         return (1280, 736)
     target_px, max_edge = CAPTURE_TIERS[parsed]
+    if max_tiles is not None and max_tiles > 0:
+        target_px = min(target_px, int(max_tiles) * 1024)
     scale = min(1.0, math.sqrt(target_px / float(nw * nh)), max_edge / float(max(nw, nh)))
     ideal_w = max(32.0, nw * scale)
     ideal_h = max(32.0, nh * scale)
@@ -68,9 +74,8 @@ def fit_capture_size(native_w, native_h, spec="auto"):
     def _cands(val, limit):
         lo = max(32, min(limit, (int(val) // 32) * 32))
         hi = max(32, min(limit, ((int(math.ceil(val)) + 31) // 32) * 32))
-        # Also include +/- 32 neighbors so odd aspect ratios can minimize distortion.
         out = set()
-        for v in (lo - 32, lo, hi, hi + 32):
+        for v in (lo - 64, lo - 32, lo, hi, hi + 32):
             if 32 <= v <= limit and v % 32 == 0:
                 out.add(v)
         return sorted(out) or [max(32, min(limit, 32))]
@@ -81,13 +86,58 @@ def fit_capture_size(native_w, native_h, spec="auto"):
     best_score = None
     for w in _cands(ideal_w, max_w):
         for h in _cands(ideal_h, max_h):
+            if max_tiles is not None and (w // 32) * (h // 32) > max_tiles:
+                continue
             aspect_err = abs((w / float(h)) / native_ratio - 1.0)
             area_err = abs((w * h) / ideal_area - 1.0)
             score = aspect_err + 0.08 * area_err
             if best_score is None or score < best_score:
                 best_score = score
                 best = (w, h)
+    if best is None and max_tiles is not None and max_tiles > 0:
+        # Guaranteed fallback within tile budget even for degenerate aspect ratios.
+        w = max(32, min(max_w, (int(ideal_w) // 32) * 32))
+        h = max(32, min(max_h, (int(ideal_h) // 32) * 32))
+        while (w // 32) * (h // 32) > max_tiles and (w > 32 or h > 32):
+            if w >= h and w > 32:
+                w -= 32
+            elif h > 32:
+                h -= 32
+            else:
+                break
+        best = (w, h)
     return best or (1280, 736)
+
+
+def rect_occluded(rect, occluders):
+    """Return True iff rect (l, t, r, b) is completely covered by the union of occluders."""
+    l0, t0, r0, b0 = rect
+    if r0 <= l0 or b0 <= t0:
+        return True
+    pieces = [(l0, t0, r0, b0)]
+    for ol, ot, or_, ob in occluders:
+        if or_ <= ol or ob <= ot:
+            continue
+        nxt = []
+        for l, t, r, b in pieces:
+            if or_ <= l or ol >= r or ob <= t or ot >= b:
+                nxt.append((l, t, r, b))
+                continue
+            if ot > t:
+                nxt.append((l, t, r, ot))
+            if ob < b:
+                nxt.append((l, ob, r, b))
+            mid_t, mid_b = max(t, ot), min(b, ob)
+            if ol > l:
+                nxt.append((l, mid_t, ol, mid_b))
+            if or_ < r:
+                nxt.append((or_, mid_t, r, mid_b))
+        pieces = nxt
+        if not pieces:
+            return True
+        if len(pieces) > 256:
+            return False
+    return False
 
 SYMS = {"return": "Return", "enter": "Return", "kp_enter": "KP_Enter", "tab": "Tab", "space": "space", "backspace": "BackSpace", "delete": "Delete",
         "forwarddelete": "Delete", "escape": "Escape", "esc": "Escape", "left": "Left", "right": "Right", "up": "Up", "down": "Down", "home": "Home", "end": "End",
