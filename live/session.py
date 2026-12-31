@@ -214,6 +214,7 @@ class Session:
         self._ui_by_frame = OrderedDict()
         self._need_fresh_frame = False
         self._need_fresh_deadline = 0.0
+        self._need_fresh_since_t = None
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
@@ -348,10 +349,12 @@ class Session:
 
     def _say(self, t, t_mac, text):
         if self.resting:
-            # Waking from idle: wait briefly for a fresh screenshot rather than answering
-            # against stale history with frame=None if SAY beats FRAME on the wire.
+            # Waking from idle: wait briefly for a screenshot captured near or after this request
+            # (preserving the normal FRAME-before-SAY client ordering within 250 ms) rather than
+            # answering against stale history with frame=None or an old unconsumed frame.
             self._need_fresh_frame = True
             self._need_fresh_deadline = now() + 800.0
+            self._need_fresh_since_t = float(t_mac) - 250.0 if t_mac else None
         self.said.append(text.strip()); self.sentences.append((t, t_mac)); self.resting = False; self.hold = 0; self.wake.set()
 
     def heard(self, m):
@@ -365,7 +368,7 @@ class Session:
         if "utc_base_ms" in m: self.utc_base_ms = m["utc_base_ms"]
         if "clock" in m: self.utc_base_ms = m["clock"]  # also sent by older clients after a ping
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
-        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None; self._zoom_expect_act = None; self._need_fresh_frame = False     # (the Mac lets go of everything held and takes the drawings away)
+        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []; self._pending_zoom = None; self._zoom_expect_act = None; self._need_fresh_frame = False; self._need_fresh_since_t = None     # (the Mac lets go of everything held and takes the drawings away)
         if self.supports_zoom and "zoom" in m and isinstance(m["zoom"], dict):
             z = m["zoom"]
             jpg = z.get("jpg")
@@ -452,12 +455,15 @@ class Session:
         if f is None or self._waiting_for_zoom() or (self.resting and not self.said) or (not fresh and not self.said) or (t < self.hold and not self.said):
             return False, None
         if self._need_fresh_frame:
-            if fresh:
+            recent = fresh and (self._need_fresh_since_t is None or f.t >= self._need_fresh_since_t)
+            if recent:
                 self._need_fresh_frame = False
+                self._need_fresh_since_t = None
             elif t < self._need_fresh_deadline:
                 return False, None
             else:
                 self._need_fresh_frame = False
+                self._need_fresh_since_t = None
         return True, f if fresh else None
 
     async def run(self):
@@ -470,7 +476,7 @@ class Session:
                 wait_s = .5
                 if self._waiting_for_zoom():
                     wait_s = min(wait_s, max(.005, (self.need_at + 1500 - t) / 1e3))
-                elif self._need_fresh_frame and self.said:
+                elif self._need_fresh_frame and self.said and f is not None:
                     wait_s = min(wait_s, max(.005, (self._need_fresh_deadline - t) / 1e3))
                 elif t < self.hold and fresh and not self.resting:
                     wait_s = max(.001, (self.hold - t) / 1e3)

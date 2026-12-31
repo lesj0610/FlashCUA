@@ -197,7 +197,11 @@ class Screen:
         """Return compact labeled OS UI elements inside physical monitor pixels (x1, y1, x2, y2)."""
         return []
 
-    def uia_active_elements(self, ignore_pid=0, *, force=False, wait_s=0.0):
+    def foreground_hwnd(self):
+        """Return an opaque foreground window identifier for capture consistency checks, or None."""
+        return None
+
+    def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None):
         """Return compact normalized (0..999) interactive UIA controls for active window + taskbar."""
         return []
 

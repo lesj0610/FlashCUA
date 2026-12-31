@@ -292,7 +292,7 @@ void append_unique_element(std::vector<FoundElement>& found, FoundElement&& item
 }
 
 void collect_bounded_bfs(
-    IUIAutomation* uia,
+    HWND root_hwnd,
     IUIAutomationElement* root,
     IUIAutomationCondition* ctrl_cond,
     IUIAutomationCacheRequest* cache_req,
@@ -304,7 +304,9 @@ void collect_bounded_bfs(
     int max_visits,
     std::vector<FoundElement>& found
 ) {
-    if (!root || found.size() >= max_found) return;
+    if (!root || !root_hwnd || found.size() >= max_found) return;
+    HWND expected_root = GetAncestor(root_hwnd, GA_ROOT);
+    if (!expected_root) expected_root = root_hwnd;
     struct Node {
         ComPtr<IUIAutomationElement> elem;
         int depth;
@@ -340,8 +342,9 @@ void collect_bounded_bfs(
             if (SUCCEEDED(child->get_CachedIsOffscreen(&offscreen)) && offscreen) {
                 continue;
             }
-            BOOL is_pwd = FALSE;
-            if (SUCCEEDED(child->get_CachedIsPassword(&is_pwd)) && is_pwd) {
+            // Fail-closed on password check: if property query fails, skip the control.
+            BOOL is_pwd = TRUE;
+            if (FAILED(child->get_CachedIsPassword(&is_pwd)) || is_pwd) {
                 continue;
             }
             RECT rc{};
@@ -361,15 +364,22 @@ void collect_bounded_bfs(
                 const LONG rh = rc.bottom - rc.top;
                 // Exclude giant container widgets while keeping real buttons, tabs, edits, menu/list items.
                 if (rw >= 6 && rh >= 6 && !(rw > 900 && rh > 420)) {
-                    BSTR bname = nullptr;
-                    std::string name;
-                    if (SUCCEEDED(child->get_CachedName(&bname)) && bname) {
-                        name = bstr_to_utf8_clean(bname);
-                        SysFreeString(bname);
-                    }
-                    if (!name.empty()) {
-                        FoundElement item{rc.left, rc.top, rc.right, rc.bottom, control_kind(ctype), std::move(name)};
-                        append_unique_element(found, std::move(item));
+                    // Verify the element center is not occluded by another window above root_hwnd.
+                    POINT center{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+                    HWND hit = WindowFromPoint(center);
+                    HWND hit_root = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
+                    if (!hit_root) hit_root = hit;
+                    if (hit_root == expected_root) {
+                        BSTR bname = nullptr;
+                        std::string name;
+                        if (SUCCEEDED(child->get_CachedName(&bname)) && bname) {
+                            name = bstr_to_utf8_clean(bname);
+                            SysFreeString(bname);
+                        }
+                        if (!name.empty()) {
+                            FoundElement item{rc.left, rc.top, rc.right, rc.bottom, control_kind(ctype), std::move(name)};
+                            append_unique_element(found, std::move(item));
+                        }
                     }
                 }
             }
@@ -384,7 +394,8 @@ void collect_bounded_bfs(
 }  // namespace
 
 // Collect interactive UIA controls from the foreground window (if intersecting the active monitor)
-// and from the monitor's taskbar via bounded cached BFS (<90 ms hard deadline).
+// and from the monitor's taskbar via bounded cached BFS (soft 90 ms loop budget between COM calls,
+// with 60 ms COM connection/transaction timeouts; callers invoke this off the capture thread).
 // Writes UTF-8 TSV lines: "left\ttop\tright\tbottom\tkind\tname\n".
 extern "C" __declspec(dllexport) int uia_active_elements(
     HWND fg_hwnd,
@@ -432,7 +443,7 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                 cache_req->AddProperty(UIA_IsEnabledPropertyId);
                 cache_req->AddProperty(UIA_IsPasswordPropertyId);
 
-                const ULONGLONG deadline = GetTickCount64() + 90ULL;
+                const ULONGLONG fg_deadline = GetTickCount64() + 70ULL;
                 std::vector<FoundElement> found;
                 found.reserve(40);
 
@@ -447,20 +458,21 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                         ComPtr<IUIAutomationElement> fg_root;
                         if (SUCCEEDED(uia->ElementFromHandle(fg_hwnd, fg_root.GetAddressOf())) && fg_root) {
                             collect_bounded_bfs(
-                                uia.Get(), fg_root.Get(), ctrl_cond.Get(), cache_req.Get(),
+                                fg_hwnd, fg_root.Get(), ctrl_cond.Get(), cache_req.Get(),
                                 mon_l, mon_t, mon_r, mon_b, ignore_pid,
-                                deadline, 28, 6, 180, found
+                                fg_deadline, 28, 6, 180, found
                             );
                         }
                     }
                 }
 
-                // 2. Taskbar on this monitor (Shell_TrayWnd / Shell_SecondaryTrayWnd)
+                // 2. Taskbar on this monitor (dedicated 30 ms budget so slow apps do not starve taskbar icons)
+                const ULONGLONG tray_deadline = GetTickCount64() + 30ULL;
                 const wchar_t* tray_classes[2] = {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
-                for (int tc = 0; tc < 2 && found.size() < 40 && GetTickCount64() < deadline; ++tc) {
+                for (int tc = 0; tc < 2 && found.size() < 40 && GetTickCount64() < tray_deadline; ++tc) {
                     HWND tray = nullptr;
                     while ((tray = FindWindowExW(nullptr, tray, tray_classes[tc], nullptr)) != nullptr &&
-                           found.size() < 40 && GetTickCount64() < deadline) {
+                           found.size() < 40 && GetTickCount64() < tray_deadline) {
                         if (!IsWindowVisible(tray)) continue;
                         RECT trc{};
                         if (!GetWindowRect(tray, &trc) || !rect_intersects(trc, mon_l, mon_t, mon_r, mon_b)) {
@@ -469,9 +481,9 @@ extern "C" __declspec(dllexport) int uia_active_elements(
                         ComPtr<IUIAutomationElement> tray_root;
                         if (SUCCEEDED(uia->ElementFromHandle(tray, tray_root.GetAddressOf())) && tray_root) {
                             collect_bounded_bfs(
-                                uia.Get(), tray_root.Get(), ctrl_cond.Get(), cache_req.Get(),
+                                tray, tray_root.Get(), ctrl_cond.Get(), cache_req.Get(),
                                 mon_l, mon_t, mon_r, mon_b, ignore_pid,
-                                deadline, 40, 5, 120, found
+                                tray_deadline, 40, 5, 120, found
                             );
                         }
                     }

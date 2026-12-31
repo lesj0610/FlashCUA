@@ -332,20 +332,26 @@ def test_idle_resume_waits_for_fresh_frame_instead_of_answering_with_none():
         s.used = 5
         s.resting = True
 
-        # User closes PowerPoint during idle, then says "파워포인트 열어줘"; SAY beats new FRAME
+        # 1. User closes PowerPoint during idle, then says "파워포인트 열어줘"; SAY beats new FRAME
         s._say(session.now(), 92000.0, "파워포인트 열어줘")
         assert s._need_fresh_frame is True
         t_now = session.now()
         ready, picked = s._select_turn(stale, t_now, fresh=False)
         assert (ready, picked) == (False, None)
 
-        # Once a fresh frame arrives, _select_turn immediately picks it and clears the wait flag
-        fresh_frame = session.Frame(6, 200.0, 1760, 736, 5, "f6", None, 200.0, 2, (491, 24), raw=b"\x00" * 12)
-        ready2, picked2 = s._select_turn(fresh_frame, session.now(), fresh=True)
-        assert ready2 is True and picked2 is fresh_frame
+        # 2. A stale unconsumed frame captured 9 s earlier (even with f.n > used) must be rejected
+        old_unconsumed = session.Frame(6, 83000.0, 1760, 736, 5, "f6-old", None, 100.0, 2, (443, 467), raw=b"\x00" * 12)
+        ready_old, picked_old = s._select_turn(old_unconsumed, session.now(), fresh=True)
+        assert (ready_old, picked_old) == (False, None)
+        assert s._need_fresh_frame is True
+
+        # 3. Normal FRAME-before-SAY client ordering (captured 20 ms before SAY) passes immediately
+        recent_frame = session.Frame(7, 91980.0, 1760, 736, 5, "f7", None, 200.0, 3, (491, 24), raw=b"\x00" * 12)
+        ready2, picked2 = s._select_turn(recent_frame, session.now(), fresh=True)
+        assert ready2 is True and picked2 is recent_frame
         assert s._need_fresh_frame is False
 
-        # If no frame arrives within the 800 ms grace deadline, release wait so session never deadlocks
+        # 4. If no frame arrives within the 800 ms grace deadline, release wait so session never deadlocks
         s.resting = True
         s._say(session.now(), 95000.0, "again")
         ready3, picked3 = s._select_turn(stale, s._need_fresh_deadline + 1.0, fresh=False)
@@ -354,6 +360,125 @@ def test_idle_resume_waits_for_fresh_frame_instead_of_answering_with_none():
 
     import asyncio
     asyncio.run(_run())
+
+
+def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monkeypatch):
+    """Exercise win32desk.Desk.uia_active_elements directly (same-HWND change, throttle, busy, fg race, idle pause)."""
+    import time as time_mod
+
+    # Build a minimal Desk instance without calling Win32 DLL constructors
+    import ast
+    src = (LIVE / "win32desk.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    desk_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Desk")
+    method_names = {"foreground_hwnd", "uia_active_elements", "invalidate_ui_cache"}
+    selected = [m for m in desk_cls.body if isinstance(m, ast.FunctionDef) and m.name in method_names]
+    assert len(selected) == 3
+
+    fake_clock = [100.0]
+    fake_fg = [101]
+    worker_started = threading.Event()
+    worker_release = threading.Event()
+    worker_release.set()
+    responses = []
+    call_count = [0]
+
+    def fake_fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, cap):
+        call_count[0] += 1
+        worker_started.set()
+        worker_release.wait(timeout=2.0)
+        payload = responses.pop(0) if responses else ""
+        raw = payload.encode("utf-8")
+        buf.raw = raw + b"\x00" * max(0, cap - len(raw))
+        return len(raw)
+
+    ns = {
+        "C": ctypes,
+        "threading": threading,
+        "time": types.SimpleNamespace(monotonic=lambda: fake_clock[0]),
+        "foreground": lambda: fake_fg[0],
+        "physical_pixels": lambda: None,
+    }
+    mod = ast.Module(body=[ast.ClassDef(name="MiniDesk", bases=[], keywords=[], body=selected, decorator_list=[])], type_ignores=[])
+    ast.fix_missing_locations(mod)
+    exec(compile(mod, "win32desk_subset", "exec"), ns)
+    MiniDesk = ns["MiniDesk"]
+
+    d = MiniDesk()
+    d.left, d.top, d.W, d.H = 0, 0, 1000, 1000
+    d._active_uia_busy = threading.Lock()
+    d._active_uia_lock = threading.Lock()
+    d._active_uia_cache = []
+    d._active_uia_fg = 0
+    d._active_uia_ts = 0.0
+    d._active_uia_dirty = True
+    d._active_uia_gen = 0
+    d._resolve_active_uia_fn = lambda: fake_fn
+
+    def wait_idle():
+        deadline = time_mod.perf_counter() + 2.0
+        while time_mod.perf_counter() < deadline:
+            if d._active_uia_busy.acquire(blocking=False):
+                d._active_uia_busy.release()
+                return
+            time_mod.sleep(0.005)
+        raise AssertionError("worker did not finish")
+
+    # 1. Initial population on fg=101 (gate worker to verify non-blocking [] while in-flight)
+    worker_started.clear()
+    worker_release.clear()
+    responses.append("100\t200\t300\t400\tbutton\tOldBtn\n")
+    assert d.uia_active_elements(changed=True, expected_fg=101) == []
+    assert worker_started.wait(timeout=1.0)
+    worker_release.set()
+    wait_idle()
+    res1 = d.uia_active_elements(changed=False, expected_fg=101)
+    assert len(res1) == 1 and res1[0]["name"] == "OldBtn"
+
+    # 2. Same-HWND scroll/change within 0.30s throttle immediately expires stale coords and preserves dirty
+    fake_clock[0] = 100.10
+    assert d.uia_active_elements(changed=True, expected_fg=101) == []
+    # Subsequent static frames during throttle still return [] (never stale OldBtn)
+    fake_clock[0] = 100.20
+    assert d.uia_active_elements(changed=False, expected_fg=101) == []
+    # Once >= 0.30s elapses, pending dirty triggers refresh even though screen is now static
+    fake_clock[0] = 100.45
+    worker_started.clear()
+    worker_release.clear()
+    responses.append("500\t600\t700\t800\tbutton\tNewBtn\n")
+    assert d.uia_active_elements(changed=False, expected_fg=101) == []
+    assert worker_started.wait(timeout=1.0)
+    worker_release.set()
+    wait_idle()
+    res2 = d.uia_active_elements(changed=False, expected_fg=101)
+    assert len(res2) == 1 and res2[0]["name"] == "NewBtn"
+
+    # 3. Worker busy + mid-query foreground switch (101 -> 202) never commits or leaks 101's list
+    fake_clock[0] = 101.00
+    worker_started.clear()
+    worker_release.clear()
+    responses.append("100\t100\t200\t200\tbutton\tWindowA\n")
+    assert d.uia_active_elements(changed=True, expected_fg=101) == []
+    assert worker_started.wait(timeout=1.0)
+    # While worker is busy, calls return []
+    assert d.uia_active_elements(changed=False, expected_fg=101) == []
+    # Switch foreground to 202 before worker finishes
+    fake_fg[0] = 202
+    worker_release.set()
+    wait_idle()
+    # 101's stale list must NOT be attached to 202
+    assert d.uia_active_elements(changed=False, expected_fg=202) == []
+    wait_idle()
+
+    # 4. Idle resume invalidation expires cached coordinates immediately
+    fake_clock[0] = 102.00
+    responses.append("100\t100\t200\t200\tbutton\tBeforeIdle\n")
+    d.uia_active_elements(changed=True, expected_fg=202)
+    wait_idle()
+    assert len(d.uia_active_elements(changed=False, expected_fg=202)) == 1
+    d.invalidate_ui_cache()
+    assert d.uia_active_elements(changed=False, expected_fg=202) == []
+    wait_idle()
 
 
 def test_openai_ui_elements_sanitization_frame_binding_and_live_usage_flush(tmp_path):
@@ -373,11 +498,13 @@ def test_openai_ui_elements_sanitization_frame_binding_and_live_usage_flush(tmp_
     assert scaled[0]["x"] == round(444 * 1279 / 999)
     assert scaled[0]["y"] == round(468 * 735 / 999)
 
-    # Verify uia.cpp exports uia_active_elements with password filtering and taskbar support
+    # Verify uia.cpp exports uia_active_elements with fail-closed password check, hit-test, and taskbar budget
     uia_cpp = (LIVE / "uia.cpp").read_text(encoding="utf-8")
     assert "uia_active_elements" in uia_cpp
     assert "UIA_IsPasswordPropertyId" in uia_cpp
-    assert "get_CachedIsPassword" in uia_cpp
+    assert "FAILED(child->get_CachedIsPassword(&is_pwd)) || is_pwd" in uia_cpp
+    assert "WindowFromPoint(center)" in uia_cpp
+    assert "tray_deadline" in uia_cpp
     assert "Shell_TrayWnd" in uia_cpp and "Shell_SecondaryTrayWnd" in uia_cpp
 
     class FakeLink:

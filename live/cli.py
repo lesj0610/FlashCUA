@@ -556,6 +556,7 @@ class Run:
         last_ui_els = None
         win_ctx_fn = getattr(self.desk, "window_context", None)
         ui_els_fn = getattr(self.desk, "uia_active_elements", None)
+        fg_hwnd_fn = getattr(self.desk, "foreground_hwnd", None)
         service_crop = getattr(self.desk, "_service_pending_crop", None)
         if self.local: self.kick.set()
         try:
@@ -571,6 +572,7 @@ class Run:
                 # acknowledge actions already complete when this look started.
                 acted, drawn = self.acted, self.drawn
                 requested = self.ms()
+                fg_before = fg_hwnd_fn() if (not self.local and callable(fg_hwnd_fn)) else None
                 try:
                     if drawn == last_drawn:
                         cur, taken = self.desk.look()
@@ -582,38 +584,10 @@ class Run:
                 except Exception:
                     if self.result is not None: break                                     # (it has ended: the desktop may be gone already)
                     raise
+                fg_after = fg_hwnd_fn() if (not self.local and callable(fg_hwnd_fn)) else None
                 tc = self.ms(taken)
                 captured = self.ms()
                 if not self.capturing(): continue
-                if not self.local:
-                    ctrl_payload = {}
-                    ignore_pid = getattr(self.hands, "panel_pid", 0) or 0
-                    win_changed = False
-                    if callable(win_ctx_fn):
-                        try:
-                            win_ctx = win_ctx_fn(ignore_pid=ignore_pid)
-                        except Exception:
-                            win_ctx = None
-                        if isinstance(win_ctx, dict) and win_ctx != last_win_ctx:
-                            last_win_ctx = win_ctx
-                            ctrl_payload["windows"] = win_ctx
-                            win_changed = True
-                    if callable(ui_els_fn):
-                        try:
-                            wait_s = 0.09 if (n == 0 or win_changed) else 0.0
-                            ui_els = ui_els_fn(
-                                ignore_pid=ignore_pid,
-                                force=bool(n == 0 or win_changed or share > 0.005),
-                                wait_s=wait_s,
-                            )
-                        except Exception:
-                            ui_els = None
-                        if isinstance(ui_els, list) and ui_els != last_ui_els:
-                            last_ui_els = ui_els
-                            ctrl_payload["ui_elements"] = ui_els
-                    if ctrl_payload:
-                        ctrl_payload["frame"] = n
-                        self.link.send(wire.CTRL, wire.ctrl(**ctrl_payload))
                 if self.local:
                     payload, b, share = b"", wire.NONE, int(cur is not prev)
                 elif prev is None or self.resync: payload, b, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False
@@ -621,6 +595,42 @@ class Run:
                 else:
                     _, payload, share = delta_frame(cur, prev, "x", "y"); b = base
                     if share == 0: payload = b""
+                if not self.local:
+                    ctrl_payload = {}
+                    ignore_pid = getattr(self.hands, "panel_pid", 0) or 0
+                    fg_stable = (fg_before == fg_after)
+                    win_changed = False
+                    if fg_stable and callable(win_ctx_fn):
+                        try:
+                            win_ctx = win_ctx_fn(ignore_pid=ignore_pid)
+                        except Exception:
+                            win_ctx = None
+                        fg_post_win = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
+                        if fg_post_win == fg_after and isinstance(win_ctx, dict) and win_ctx != last_win_ctx:
+                            last_win_ctx = win_ctx
+                            ctrl_payload["windows"] = win_ctx
+                            win_changed = True
+                    if callable(ui_els_fn):
+                        if not fg_stable:
+                            inv = getattr(self.desk, "invalidate_ui_cache", None)
+                            if callable(inv):
+                                inv()
+                            ui_els = []
+                        else:
+                            try:
+                                ui_els = ui_els_fn(
+                                    ignore_pid=ignore_pid,
+                                    changed=bool(n == 0 or win_changed or share > 0),
+                                    expected_fg=fg_after,
+                                )
+                            except Exception:
+                                ui_els = []
+                        if isinstance(ui_els, list) and ui_els != last_ui_els:
+                            last_ui_els = ui_els
+                            ctrl_payload["ui_elements"] = ui_els
+                    if ctrl_payload:
+                        ctrl_payload["frame"] = n
+                        self.link.send(wire.CTRL, wire.ctrl(**ctrl_payload))
                 p = self.desk.pointer(); x, y = (wire.OFF, wire.OFF) if p is None else (int(p[0] / max(1, self.desk.W - 1) * 999), int(p[1] / max(1, self.desk.H - 1) * 999))
                 if not self.capturing(): continue
                 if self.local:
