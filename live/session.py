@@ -211,6 +211,7 @@ class Session:
         self._windows = None
         self._windows_by_frame = OrderedDict()
         self._ui_elements = None
+        self._ui_last_frame = None
         self._ui_by_frame = OrderedDict()
         self._need_fresh_frame = False
         self._need_fresh_deadline = 0.0
@@ -390,13 +391,28 @@ class Session:
                 self._windows_by_frame[w_frame] = m["windows"]
                 while len(self._windows_by_frame) > 32:
                     self._windows_by_frame.popitem(last=False)
+        u_frame = m.get("frame")
+        has_u_frame = isinstance(u_frame, int) and not isinstance(u_frame, bool)
         if "ui_elements" in m and isinstance(m["ui_elements"], list):
             self._ui_elements = m["ui_elements"]
-            u_frame = m.get("frame")
-            if isinstance(u_frame, int) and not isinstance(u_frame, bool):
+            if has_u_frame:
+                self._ui_last_frame = u_frame
                 self._ui_by_frame[u_frame] = m["ui_elements"]
                 while len(self._ui_by_frame) > 32:
                     self._ui_by_frame.popitem(last=False)
+            else:
+                self._ui_last_frame = None
+        elif (
+            m.get("ui_same") is True
+            and has_u_frame
+            and self._ui_last_frame is not None
+            and m.get("ui_ref") == self._ui_last_frame
+            and isinstance(self._ui_elements, list)
+            and self._ui_elements
+        ):
+            self._ui_by_frame[u_frame] = self._ui_elements
+            while len(self._ui_by_frame) > 32:
+                self._ui_by_frame.popitem(last=False)
         if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
         if "clock" in m or "did" in m:
             ev = dict(m, at=now())
@@ -412,7 +428,7 @@ class Session:
                 del self.done_at[oldest]
         if "options" in m: self.o.update(m["options"]); self._settings()
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
-        if not set(m).issubset({"windows", "ui_elements", "frame"}):
+        if not set(m).issubset({"windows", "ui_elements", "ui_same", "ui_ref", "frame"}):
             self.wake.set()
 
     def windows_for_frame(self, f):
@@ -429,13 +445,7 @@ class Session:
     def ui_for_frame(self, f):
         if f is None:
             return None
-        if self._ui_by_frame:
-            best = None
-            for fn, snap in self._ui_by_frame.items():
-                if fn <= f.n:
-                    best = snap
-            return best
-        return self._ui_elements
+        return self._ui_by_frame.get(f.n)
 
     def _waiting_for_zoom(self):
         return (

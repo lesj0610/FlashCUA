@@ -862,16 +862,23 @@ class Desk(Screen):
         now_s = time.monotonic()
         with self._active_uia_lock:
             fg_changed = fg != self._active_uia_fg
-            if fg_changed or changed:
+            if fg_changed:
+                # Commit the new foreground identity immediately so subsequent static ticks
+                # while this window's worker is running do not bump generation and discard it.
+                self._active_uia_fg = fg
+                self._active_uia_cache = []
+                self._active_uia_ts = 0.0
                 self._active_uia_dirty = True
                 self._active_uia_gen += 1
-                if fg_changed:
-                    self._active_uia_cache = []
+            elif changed:
+                self._active_uia_dirty = True
+                self._active_uia_gen += 1
             dirty = self._active_uia_dirty
             elapsed = now_s - self._active_uia_ts
-            can_start = dirty and (fg_changed or self._active_uia_ts == 0.0 or elapsed >= 0.30)
+            can_start = dirty and (self._active_uia_ts == 0.0 or elapsed >= 0.30)
             req_gen = self._active_uia_gen
 
+        started_worker = False
         if can_start and self._active_uia_busy.acquire(blocking=False):
             mon_l, mon_t = int(self.left), int(self.top)
             mon_r, mon_b = int(self.left + self.W), int(self.top + self.H)
@@ -918,21 +925,23 @@ class Desk(Screen):
                     pass
                 finally:
                     with self._active_uia_lock:
-                        self._active_uia_ts = time.monotonic()
-                        if valid and self._active_uia_gen == req_gen:
-                            self._active_uia_cache = els
-                            self._active_uia_fg = fg
-                            self._active_uia_dirty = False
-                        elif valid and fg != self._active_uia_fg:
-                            self._active_uia_cache = []
+                        if self._active_uia_fg == fg:
+                            self._active_uia_ts = time.monotonic()
+                            if valid and self._active_uia_gen == req_gen:
+                                self._active_uia_cache = els
+                                self._active_uia_dirty = False
                     self._active_uia_busy.release()
 
             try:
                 threading.Thread(target=worker, name="uia-active", daemon=True).start()
+                started_worker = True
             except Exception:
                 self._active_uia_busy.release()
 
-        # Re-verify foreground right before returning so a mid-call switch never leaks stale controls.
+        # Never attach freshly queried controls to the frame that triggered the query (or any changed/fg-switch frame):
+        # return a completed snapshot only on a subsequent static frame with the same foreground window.
+        if started_worker or changed or fg_changed:
+            return []
         if self.foreground_hwnd() != fg:
             return []
         with self._active_uia_lock:

@@ -424,37 +424,66 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
             time_mod.sleep(0.005)
         raise AssertionError("worker did not finish")
 
-    # 1. Initial population on fg=101 (gate worker to verify non-blocking [] while in-flight)
+    # 1. Initial population on fg=101: even if worker completes immediately before return,
+    #    the frame that triggered the worker MUST return [] (never attach post-capture UIA to pre-move frame).
     worker_started.clear()
-    worker_release.clear()
+    worker_release.set()
     responses.append("100\t200\t300\t400\tbutton\tOldBtn\n")
     assert d.uia_active_elements(changed=True, expected_fg=101) == []
     assert worker_started.wait(timeout=1.0)
-    worker_release.set()
     wait_idle()
     res1 = d.uia_active_elements(changed=False, expected_fg=101)
     assert len(res1) == 1 and res1[0]["name"] == "OldBtn"
 
-    # 2. Same-HWND scroll/change within 0.30s throttle immediately expires stale coords and preserves dirty
-    fake_clock[0] = 100.10
-    assert d.uia_active_elements(changed=True, expected_fg=101) == []
-    # Subsequent static frames during throttle still return [] (never stale OldBtn)
-    fake_clock[0] = 100.20
-    assert d.uia_active_elements(changed=False, expected_fg=101) == []
-    # Once >= 0.30s elapses, pending dirty triggers refresh even though screen is now static
-    fake_clock[0] = 100.45
+    # 1b. New foreground window with slow worker (>1 tick): repeated changed=False polls while worker runs
+    #     must NOT bump generation and discard the worker's result (Claude R2 H1 livelock regression).
+    fake_fg[0] = 155
+    fake_clock[0] = 100.05
     worker_started.clear()
     worker_release.clear()
+    responses.append("120\t220\t320\t420\tbutton\tSlowWindowBtn\n")
+    assert d.uia_active_elements(changed=False, expected_fg=155) == []
+    assert worker_started.wait(timeout=1.0)
+    # Two static ticks arrive while worker is still running (e.g. 100ms tick vs 130ms worker)
+    fake_clock[0] = 100.15
+    assert d.uia_active_elements(changed=False, expected_fg=155) == []
+    fake_clock[0] = 100.25
+    assert d.uia_active_elements(changed=False, expected_fg=155) == []
+    worker_release.set()
+    wait_idle()
+    res_slow = d.uia_active_elements(changed=False, expected_fg=155)
+    assert len(res_slow) == 1 and res_slow[0]["name"] == "SlowWindowBtn"
+
+    # Switch back to fg=101 and populate cleanly for throttle tests
+    fake_fg[0] = 101
+    fake_clock[0] = 100.30
+    worker_started.clear()
+    worker_release.set()
+    responses.append("100\t200\t300\t400\tbutton\tOldBtn\n")
+    assert d.uia_active_elements(changed=True, expected_fg=101) == []
+    wait_idle()
+    assert len(d.uia_active_elements(changed=False, expected_fg=101)) == 1
+
+    # 2. Same-HWND scroll/change within 0.30s throttle immediately expires stale coords and preserves dirty
+    fake_clock[0] = 100.40
+    assert d.uia_active_elements(changed=True, expected_fg=101) == []
+    # Subsequent static frames during throttle still return [] (never stale OldBtn)
+    fake_clock[0] = 100.50
+    assert d.uia_active_elements(changed=False, expected_fg=101) == []
+    # Once >= 0.30s elapses, pending dirty triggers refresh even though screen is now static,
+    # and the refresh-triggering call itself still returns [] even if worker finishes fast.
+    fake_clock[0] = 100.75
+    worker_started.clear()
+    worker_release.set()
     responses.append("500\t600\t700\t800\tbutton\tNewBtn\n")
     assert d.uia_active_elements(changed=False, expected_fg=101) == []
     assert worker_started.wait(timeout=1.0)
-    worker_release.set()
     wait_idle()
     res2 = d.uia_active_elements(changed=False, expected_fg=101)
     assert len(res2) == 1 and res2[0]["name"] == "NewBtn"
 
     # 3. Worker busy + mid-query foreground switch (101 -> 202) never commits or leaks 101's list
-    fake_clock[0] = 101.00
+    fake_clock[0] = 101.15
     worker_started.clear()
     worker_release.clear()
     responses.append("100\t100\t200\t200\tbutton\tWindowA\n")
@@ -479,6 +508,75 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
     d.invalidate_ui_cache()
     assert d.uia_active_elements(changed=False, expected_fg=202) == []
     wait_idle()
+
+
+def test_active_uia_new_foreground_slow_worker_commits_without_livelock():
+    """Claude R2 H1 regression: repeated changed=False ticks on a new fg while worker runs must not discard commit."""
+    import ast
+    import time as time_mod
+
+    src = (LIVE / "win32desk.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    desk_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Desk")
+    selected = [
+        m for m in desk_cls.body
+        if isinstance(m, ast.FunctionDef) and m.name in {"foreground_hwnd", "uia_active_elements", "invalidate_ui_cache"}
+    ]
+    fake_clock = [100.0]
+    fake_fg = [202]
+    worker_started = threading.Event()
+    worker_release = threading.Event()
+    call_count = [0]
+
+    def fake_fn(fg, mon_l, mon_t, mon_r, mon_b, pid, buf, cap):
+        call_count[0] += 1
+        worker_started.set()
+        worker_release.wait(timeout=2.0)
+        raw = b"100\t100\t200\t200\tbutton\tSlowAppBtn\n"
+        buf.raw = raw + b"\x00" * max(0, cap - len(raw))
+        return len(raw)
+
+    ns = {
+        "C": ctypes,
+        "threading": threading,
+        "time": types.SimpleNamespace(monotonic=lambda: fake_clock[0]),
+        "foreground": lambda: fake_fg[0],
+        "physical_pixels": lambda: None,
+    }
+    mod = ast.Module(body=[ast.ClassDef(name="MiniDesk", bases=[], keywords=[], body=selected, decorator_list=[])], type_ignores=[])
+    ast.fix_missing_locations(mod)
+    exec(compile(mod, "win32desk_h1", "exec"), ns)
+
+    d = ns["MiniDesk"]()
+    d.left, d.top, d.W, d.H = 0, 0, 1000, 1000
+    d._active_uia_busy = threading.Lock()
+    d._active_uia_lock = threading.Lock()
+    d._active_uia_cache = []
+    d._active_uia_fg = 0
+    d._active_uia_ts = 0.0
+    d._active_uia_dirty = True
+    d._active_uia_gen = 0
+    d._resolve_active_uia_fn = lambda: fake_fn
+
+    # Tick 0 (0ms): new foreground 202 starts worker A (blocked for >1 tick)
+    assert d.uia_active_elements(changed=False, expected_fg=202) == []
+    assert worker_started.wait(timeout=1.0)
+    # Tick 1 (100ms) & Tick 2 (200ms): static polls while worker A is still running
+    fake_clock[0] = 100.10
+    assert d.uia_active_elements(changed=False, expected_fg=202) == []
+    fake_clock[0] = 100.20
+    assert d.uia_active_elements(changed=False, expected_fg=202) == []
+    # Worker A finishes: result must commit (not be discarded by spurious gen bumps)
+    worker_release.set()
+    deadline = time_mod.perf_counter() + 2.0
+    while time_mod.perf_counter() < deadline:
+        if d._active_uia_busy.acquire(blocking=False):
+            d._active_uia_busy.release()
+            break
+        time_mod.sleep(0.005)
+    res = d.uia_active_elements(changed=False, expected_fg=202)
+    assert call_count[0] == 1
+    assert len(res) == 1 and res[0]["name"] == "SlowAppBtn"
 
 
 def test_openai_ui_elements_sanitization_frame_binding_and_live_usage_flush(tmp_path):
@@ -550,8 +648,21 @@ def test_openai_ui_elements_sanitization_frame_binding_and_live_usage_flush(tmp_
 
         f1 = session.Frame(1, 100.0, 1760, 736, 0, "f1", None, 100.0, 1, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
         f5 = session.Frame(5, 200.0, 1760, 736, 0, "f5", None, 200.0, 2, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
+        f6 = session.Frame(6, 250.0, 1760, 736, 0, "f6", None, 250.0, 3, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
+        f7 = session.Frame(7, 300.0, 1760, 736, 0, "f7", None, 300.0, 4, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
         assert s.ui_for_frame(f1) == ui_f1
         assert s.ui_for_frame(f5) == ui_f5
+        # Exact frame matching: if FRAME 6 arrives before CTRL 6, never reuse frame 5's UIA coordinates!
+        assert s.ui_for_frame(f6) is None
+        # Static-frame confirmation (ui_same + ui_ref) binds frame 6 to frame 5's verified UIA snapshot.
+        s._control(0.0, {"ui_same": True, "ui_ref": 5, "frame": 6})
+        assert s.ui_for_frame(f6) == ui_f5
+        # Once frame 6 is invalidated with empty list, a stale ui_ref=5 confirmation must not revive old coords.
+        s._control(0.0, {"ui_elements": [], "frame": 6})
+        s._control(0.0, {"ui_same": True, "ui_ref": 5, "frame": 7})
+        assert s.ui_for_frame(f7) is None
+        # Empty window context ({}) sent on unstable foreground cleanly yields None (no stale window block).
+        assert openai_backend._sanitize_window_context({}, (999, 999)) is None
 
         await s.turn(f5)
         if s.dumping:

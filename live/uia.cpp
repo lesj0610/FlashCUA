@@ -394,8 +394,9 @@ void collect_bounded_bfs(
 }  // namespace
 
 // Collect interactive UIA controls from the foreground window (if intersecting the active monitor)
-// and from the monitor's taskbar via bounded cached BFS (soft 90 ms loop budget between COM calls,
-// with 60 ms COM connection/transaction timeouts; callers invoke this off the capture thread).
+// and from the monitor's taskbar via bounded cached BFS (soft 100 ms loop budget: 70 ms foreground
+// + 30 ms taskbar between COM calls, with 60 ms COM connection/transaction timeouts; callers invoke
+// this off the capture thread).
 // Writes UTF-8 TSV lines: "left\ttop\tright\tbottom\tkind\tname\n".
 extern "C" __declspec(dllexport) int uia_active_elements(
     HWND fg_hwnd,

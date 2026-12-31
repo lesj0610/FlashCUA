@@ -554,6 +554,7 @@ class Run:
         last_drawn = 0
         last_win_ctx = None
         last_ui_els = None
+        last_ui_frame = None
         win_ctx_fn = getattr(self.desk, "window_context", None)
         ui_els_fn = getattr(self.desk, "uia_active_elements", None)
         fg_hwnd_fn = getattr(self.desk, "foreground_hwnd", None)
@@ -600,13 +601,18 @@ class Run:
                     ignore_pid = getattr(self.hands, "panel_pid", 0) or 0
                     fg_stable = (fg_before == fg_after)
                     win_changed = False
-                    if fg_stable and callable(win_ctx_fn):
-                        try:
-                            win_ctx = win_ctx_fn(ignore_pid=ignore_pid)
-                        except Exception:
-                            win_ctx = None
-                        fg_post_win = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
-                        if fg_post_win == fg_after and isinstance(win_ctx, dict) and win_ctx != last_win_ctx:
+                    if callable(win_ctx_fn):
+                        if not fg_stable:
+                            win_ctx = {}
+                        else:
+                            try:
+                                win_ctx = win_ctx_fn(ignore_pid=ignore_pid)
+                            except Exception:
+                                win_ctx = {}
+                            fg_post_win = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
+                            if fg_post_win != fg_after or not isinstance(win_ctx, dict):
+                                win_ctx = {}
+                        if win_ctx != last_win_ctx:
                             last_win_ctx = win_ctx
                             ctrl_payload["windows"] = win_ctx
                             win_changed = True
@@ -625,9 +631,14 @@ class Run:
                                 )
                             except Exception:
                                 ui_els = []
-                        if isinstance(ui_els, list) and ui_els != last_ui_els:
-                            last_ui_els = ui_els
-                            ctrl_payload["ui_elements"] = ui_els
+                        if isinstance(ui_els, list):
+                            if ui_els != last_ui_els:
+                                last_ui_els = ui_els
+                                last_ui_frame = n
+                                ctrl_payload["ui_elements"] = ui_els
+                            elif ui_els and last_ui_frame is not None:
+                                ctrl_payload["ui_same"] = True
+                                ctrl_payload["ui_ref"] = last_ui_frame
                     if ctrl_payload:
                         ctrl_payload["frame"] = n
                         self.link.send(wire.CTRL, wire.ctrl(**ctrl_payload))
