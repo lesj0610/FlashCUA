@@ -119,6 +119,9 @@ def test_openai_small_size_and_prompt_adapt_to_any_aspect_ratio():
             assert "PRECISION CLICK RULE" not in s2.ctx.system
             assert "OS GROUNDING RULES" in s2.ctx.system
             assert "Recent search history" in s2.ctx.system
+            assert "Waiting with noop! takes priority" in s2.ctx.system
+            assert ">= 3 s" in s2.ctx.system
+            assert ">= 1 s" in s.ctx.system
         finally:
             pass
 
@@ -1376,6 +1379,8 @@ def test_win32desk_window_context_occluders_and_quantization():
     d._process_name = lambda pid, cache: next(w["app"] for w in by_hwnd.values() if w["pid"] == pid)
     ctx_start = d.window_context()
     assert ctx_start["active"]["app"] == "SearchHost.exe"
+    assert ctx_start["active"]["wid"] == 99
+    assert "wid" not in openai_backend._sanitize_window_context(ctx_start, (999, 999))["active"]
     assert ctx_start["active"]["on_screen"] is True
     assert ctx_start["visible"][0]["app"] == "SearchHost.exe" and ctx_start["visible"][0]["active"] is True
     # Browser [0, 0, 900, 1040] is now partially covered by SearchHost [400, 200, 1200, 950] -> click must stay outside SearchHost!
@@ -1715,3 +1720,890 @@ def test_local_next_tick_and_settle_service_zoom_crop(tmp_path):
         t.join(timeout=1.0)
         run.ev.close()
         run.saver.shutdown(wait=False)
+
+
+def test_win32desk_cursor_busy():
+    """Verify GetCursorInfo + LoadCursorW shared handle matching and flag/error handling."""
+    import ast
+    src = (LIVE / "win32desk.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    desk_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Desk")
+    selected = [m for m in desk_cls.body if isinstance(m, ast.FunctionDef) and m.name == "cursor_busy"]
+    assert len(selected) == 1
+
+    class FakeCursorInfo:
+        def __init__(self):
+            self.cbSize = 0
+            self.flags = 0
+            self.hCursor = 0
+
+    state = {"ok": True, "flags": 1, "hCursor": 0xA001, "cb_seen": 0}
+    shared = {32650: 0xA001, 32514: 0xA002}
+
+    def fake_get_cursor_info(ci):
+        state["cb_seen"] = ci.cbSize
+        if not state["ok"]:
+            return 0
+        ci.flags = state["flags"]
+        ci.hCursor = state["hCursor"]
+        return 1
+
+    def fake_load_cursor(hinst, res_id):
+        assert hinst is None
+        return shared.get(res_id.value, 0)
+
+    ns = {
+        "C": types.SimpleNamespace(
+            sizeof=lambda cls: 24,
+            byref=lambda obj: obj,
+            c_void_p=lambda v: types.SimpleNamespace(value=v),
+        ),
+        "CursorInfo": FakeCursorInfo,
+        "get_cursor_info": fake_get_cursor_info,
+        "load_cursor": fake_load_cursor,
+    }
+    mod = ast.Module(body=[ast.ClassDef(name="MiniDesk", bases=[], keywords=[], body=selected, decorator_list=[])], type_ignores=[])
+    ast.fix_missing_locations(mod)
+    exec(compile(mod, "win32desk_cursor_busy", "exec"), ns)
+    d = ns["MiniDesk"]()
+
+    assert d.cursor_busy() == "appstarting"
+    assert state["cb_seen"] == 24
+    state["hCursor"] = 0xA002
+    assert d.cursor_busy() == "wait"
+    state["hCursor"] = 0x9999  # normal arrow -> explicitly observed "none"
+    assert d.cursor_busy() == "none"
+    # Codex R6 P2-2: if LoadCursorW(IDC_WAIT) fails (NULL) and hCursor doesn't match IDC_APPSTARTING, return None (unreadable)
+    shared[32514] = 0
+    assert d.cursor_busy() is None
+    state["hCursor"] = 0xA001  # still matches IDC_APPSTARTING
+    assert d.cursor_busy() == "appstarting"
+    shared[32514] = 0xA002
+    state["flags"] = 0  # not CURSOR_SHOWING -> unreadable None
+    assert d.cursor_busy() is None
+    state["flags"] = 0x3  # CURSOR_SHOWING | CURSOR_SUPPRESSED
+    assert d.cursor_busy() is None
+    state["flags"] = 0x1
+    state["ok"] = False  # API failure
+    assert d.cursor_busy() is None
+    state["ok"] = True
+    state["hCursor"] = 0  # NULL hCursor
+    assert d.cursor_busy() is None
+
+
+def test_session_launch_state_server_gate_and_os_busy_feedback(tmp_path):
+    """Verify v0.4.8 launch state persistence across noop!, active=None feedback, server gate, and os_busy CTRL."""
+    class FakeLink:
+        def __init__(self):
+            self.sent = []
+        def recv(self, timeout=200):
+            return None
+        def send(self, kind, data):
+            self.sent.append((kind, data))
+        def rtt(self):
+            return 5.0
+
+    captured = []
+    # Replies:
+    # T1 (chrome.exe): key!win (opens launcher, NOT a launch action)
+    # T2 (SearchHost.exe): click!512,591 (LAUNCH action #2!)
+    # T3 (active=None after launch gate): noop! (launch must persist!)
+    # T4 (active=None + os_busy=appstarting at 3.5s): noop! (still active due to os_busy!)
+    # T5 (active=None, explicit os_busy="none" at 3.6s -> expired)
+    # T6 (chrome.exe, 0.3s after non-launch click): neutral "foreground is still"
+    # T7 (chrome.exe, 1.2s after non-launch click): "foreground stayed"
+    replies = [
+        "«key!win»",
+        "«click!512,591»",
+        "«noop!»",
+        "«noop!»",
+        "«click!100,100»",
+        "«click!200,200»",
+        "«noop!»",
+    ]
+    idx = [0]
+
+    class StubEngine:
+        context = 16384
+        profile = "mistral"
+        model = "Mistral-5-Nano"
+        supports_zoom = True
+        last_usage = None
+        reasoning_effort = "low"
+        def _has_cached_or_inflight(self, f):
+            return True
+        def preencode_async(self, f):
+            return None
+        async def generate(self, messages, max_tokens, sample=None, **kw):
+            captured.append(messages)
+            txt = replies[idx[0]]
+            idx[0] += 1
+            yield types.SimpleNamespace(
+                text=txt,
+                token_ids=[txt],
+                finished=True,
+                num_cached_tokens=0,
+                prompt_tokens=400,
+                answer_tokens=8,
+            )
+
+    async def _run():
+        engine = StubEngine()
+        _, frames = openai_backend.bind(engine, {})
+        s = openai_backend.Session(engine, FakeLink(), frames, {"zoom": False, "dump": False, "small": [], "settle_ms": 0, "effort": "off", "one": False})
+        s.closed = True
+        s.resting = False
+
+        w_chrome = {"active": {"app": "chrome.exe", "title": "Chrome", "wid": 1001, "on_screen": True, "rect": [0, 0, 999, 999]}, "visible": []}
+        w_search = {"active": {"app": "SearchHost.exe", "title": "Search", "wid": 2001, "on_screen": True, "rect": [200, 100, 800, 800]}, "visible": []}
+        w_none = {"active": None, "visible": []}
+        w_kakao = {"active": {"app": "KakaoTalkUI.exe", "title": "KakaoTalk", "wid": 3001, "on_screen": True, "rect": [100, 100, 600, 700]}, "visible": []}
+
+        # Metadata-only os_busy CTRL must NOT set wake, and unknown values must be ignored
+        s.wake.clear()
+        s._control(0.0, {"os_busy": "appstarting", "frame": 4})
+        assert not s.wake.is_set()
+        assert s._os_busy_by_frame[4][0] == "appstarting"
+        s._control(0.0, {"os_busy": "evil_injected", "frame": 5})
+        assert 5 not in s._os_busy_by_frame
+
+        s._control(0.0, {"windows": w_chrome, "frame": 1})
+        s._control(0.0, {"windows": w_search, "frame": 2})
+        s._control(0.0, {"windows": w_none, "frame": 3})
+        s._control(0.0, {"windows": w_none, "frame": 4})
+        s._control(0.0, {"windows": w_none, "frame": 5})
+        s._control(0.0, {"windows": w_chrome, "frame": 6})
+        s._control(0.0, {"windows": w_chrome, "frame": 7})
+        s._control(0.0, {"windows": w_kakao, "frame": 99})
+
+        raw = b"\x00" * (32 * 32 * 3)
+        f1 = session.Frame(1, 1000.0, 32, 32, 0, "f1", None, 1000.0, 1, (500, 500), raw=raw)
+        await s.turn(f1)  # act #1 = key!win on chrome.exe (NOT launch)
+        assert s._launch is None
+        assert s._prev_non_launcher_app == "chrome.exe"
+
+        f2 = session.Frame(2, 1400.0, 32, 32, 1, "f2", None, 1400.0, 2, (500, 500), raw=raw)
+        await s.turn(f2)  # act #2 = click!512,591 on SearchHost.exe (STARTS launch!)
+        assert s._launch is not None and s._launch["act"] == 2 and s._launch["pre_app"] == "chrome.exe"
+
+        # Simulate receipt for act #2 at t=1500 ms via _control(did=2) so gate_deadline anchors once
+        t_did = session.now()
+        s._control(t_did, {"did": 2, "done": 1500.0})
+
+        # Server gate holds frame at age=250 ms (1750 ms) with active=None
+        f_early = session.Frame(3, 1750.0, 32, 32, 2, "f3e", None, 1750.0, 3, (512, 591), raw=raw)
+        ready, _ = s._select_turn(f_early, t_did + 250.0, True)
+        assert ready is False
+
+        # Codex R1 P2-3: even if frame stays stuck at age=250 ms and a later did bumps need_at,
+        # fixed launch gate_deadline releases promptly at t_did + 850 ms!
+        s._control(t_did + 500.0, {"did": 99, "done": 2000.0})
+        ready_stuck, _ = s._select_turn(f_early, t_did + 851.0, True)
+        assert ready_stuck is True
+
+        # Codex R2 P2-4 & Claude L1: HWND wid comparison distinguishes same-HWND title/rect change (stays gated)
+        # from a distinct-HWND same-exe new window even with identical title/rect (releases immediately),
+        # and untitled explorer.exe (taskbar) does NOT release the launch gate!
+        w_chrome_same_hwnd = {"active": {"app": "chrome.exe", "title": "(1) New Mail - Chrome", "wid": 1001, "on_screen": True, "rect": [10, 10, 900, 900]}, "visible": []}
+        s._control(0.0, {"windows": w_chrome_same_hwnd, "frame": 97})
+        f_chrome_same = session.Frame(97, 1800.0, 32, 32, 2, "f97", None, 1800.0, 4, (512, 591), raw=raw)
+        ready_same, _ = s._select_turn(f_chrome_same, t_did + 300.0, True)
+        assert ready_same is False
+
+        w_taskbar = {"active": {"app": "explorer.exe", "title": "", "wid": 4001, "on_screen": True, "rect": [0, 960, 999, 999]}, "visible": []}
+        s._control(0.0, {"windows": w_taskbar, "frame": 96})
+        f_tb = session.Frame(96, 1800.0, 32, 32, 2, "f96", None, 1800.0, 4, (512, 591), raw=raw)
+        ready_tb, _ = s._select_turn(f_tb, t_did + 300.0, True)
+        assert ready_tb is False
+
+        w_chrome_new = {"active": {"app": "chrome.exe", "title": "Chrome", "wid": 1002, "on_screen": True, "rect": [0, 0, 999, 999]}, "visible": []}
+        s._control(0.0, {"windows": w_chrome_new, "frame": 98})
+        f_chrome_new = session.Frame(98, 1800.0, 32, 32, 2, "f98", None, 1800.0, 4, (512, 591), raw=raw)
+        ready_cn, _ = s._select_turn(f_chrome_new, t_did + 300.0, True)
+        assert ready_cn is True
+
+        # User speech bypasses launch gate immediately
+        s.said.append("stop")
+        ready_said, _ = s._select_turn(f_early, t_did + 250.0, True)
+        assert ready_said is True
+        s.said.clear()
+
+        # New target window (KakaoTalkUI.exe) releases launch gate immediately even at age=400 ms!
+        f_kakao = session.Frame(99, 1900.0, 32, 32, 2, "f99", None, 1900.0, 4, (512, 591), raw=raw)
+        ready_k, _ = s._select_turn(f_kakao, t_did + 400.0, True)
+        assert ready_k is True
+
+        # At age=900 ms (>= 850 ms), gate releases with active=None and emits launch-in-progress feedback!
+        f3 = session.Frame(3, 2400.0, 32, 32, 2, "f3", None, 2400.0, 3, (512, 591), raw=raw)
+        ready3, _ = s._select_turn(f3, t_did + 900.0, True)
+        assert ready3 is True
+        await s.turn(f3)  # T3 emits noop!; launch MUST persist!
+        assert s._launch is not None and s._launch["act"] == 2
+        t3_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "app launch may still be in progress" in t3_text
+        assert "0.90 s elapsed" in t3_text
+        assert "foreground: none" in t3_text
+        assert "foreground stayed" not in t3_text
+
+        # T4 at age=3.50 s WITH os_busy=appstarting on frame 4: launch stays alive (< 8 s), reports busy cursor,
+        # and uses 3..8 s busy wording (NOT "before 3 s")!
+        f4 = session.Frame(4, 5000.0, 32, 32, 2, "f4", None, 5000.0, 4, (512, 591), raw=raw)
+        await s.turn(f4)  # T4 emits noop!
+        assert s._launch is not None
+        t4_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "app launch may still be in progress" in t4_text
+        assert "OS busy cursor (appstarting) active" in t4_text
+        assert "before 3 s" not in t4_text
+
+        # Codex R6/R7 & Claude R7 P3: at age=3.55 s on frame 40 (omitted os_busy),
+        # even if a FUTURE CTRL 41 ("none") already arrived, frame 40 only consults k <= 40 (frame 4 "appstarting"),
+        # keeps _launch alive, and uses non-"before 3 s" loading wording!
+        s._os_busy_by_frame[4] = ("appstarting", session.now(), session.now())
+        s._control(0.0, {"windows": w_none, "frame": 40})  # no os_busy key (unreadable frame)
+        s._control(session.now(), {"os_busy": "none", "frame": 41})  # future CTRL 41 must NOT flip frame 40!
+        replies.insert(4, "«noop!»")
+        f40 = session.Frame(40, 5050.0, 32, 32, 2, "f40", None, 5050.0, 40, (512, 591), raw=raw)
+        await s.turn(f40)
+        assert s._launch is not None and s._launch["act"] == 2
+        t40_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "before 3 s" not in t40_text
+        assert "still loading (up to 8 s)" in t40_text
+
+        # Opposite Codex R7 direction: frame 42 (latest observation <= 42 is frame 41 "none") must expire at >= 3 s
+        # even if future CTRL 43 ("wait") already arrived!
+        saved_launch = dict(s._launch)
+        s._os_busy_by_frame[41] = ("none", session.now(), None)
+        s._control(session.now(), {"os_busy": "wait", "frame": 43})
+        f42 = session.Frame(42, 5080.0, 32, 32, 2, "f42", None, 5080.0, 42, (512, 591), raw=raw)
+        la42, _, _ = s._active_launch(f42, session.now(), w_none, None)
+        assert la42 is None and s._launch is None
+
+        # > 2 s stale prior busy observation also expires at >= 3 s (Claude R7 deterministic gap test)
+        s._launch = dict(saved_launch)
+        s._os_busy_by_frame[4] = ("appstarting", session.now() - 2500.0, session.now() - 2500.0)
+        s._os_busy_by_frame.pop(41, None)
+        s._os_busy_by_frame.pop(43, None)
+        la40_stale, _, _ = s._active_launch(f40, session.now(), w_none, None)
+        assert la40_stale is None and s._launch is None
+        s._launch = saved_launch
+        s._os_busy_by_frame[4] = ("appstarting", session.now(), session.now())
+
+        # T5 at age=3.60 s WITH explicit os_busy="none" on frame 5: launch expires (>= 3 s & explicitly cleared)
+        s._control(session.now(), {"os_busy": "none", "frame": 5})
+        f5 = session.Frame(5, 5100.0, 32, 32, 2, "f5", None, 5100.0, 5, (512, 591), raw=raw)
+        await s.turn(f5)  # T5 emits click!100,100 (act #5) on active=None
+        assert s._launch is None
+        t5_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "app launch may still be in progress" not in t5_text
+
+        # T6: click!200,200 (act #6) on chrome.exe, then check < 1 s neutral vs >= 1 s stayed
+        s._last_active_app = "chrome.exe"
+        s._last_action_desc = "click!100,100"
+        s._last_action_id = 5
+        s.done_at[5] = 5200.0
+        f6 = session.Frame(6, 5500.0, 32, 32, 5, "f6", None, 5500.0, 6, (100, 100), raw=raw)
+        await s.turn(f6)  # age = 0.30 s -> neutral "foreground is still"
+        t6_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert 'foreground is still "chrome.exe" (0.30 s elapsed' in t6_text
+        assert "foreground stayed" not in t6_text
+
+        # T7: age = 1.20 s after act from T6 -> "foreground stayed"
+        t6_act = s.n
+        s.done_at[t6_act] = 5600.0
+        f7 = session.Frame(7, 6800.0, 32, 32, t6_act, "f7", None, 6800.0, 7, (200, 200), raw=raw)
+        await s.turn(f7)
+        t7_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert 'foreground stayed "chrome.exe".' in t7_text
+
+        # Verify key!escape, key!ctrl,enter, and held control_l/super_l + key!enter on SearchHost do NOT start _launch
+        s._launch = None
+        for bad_reply in ("«key!escape»", "«key!ctrl,enter»"):
+            s._control(0.0, {"windows": w_search, "frame": 10})
+            replies.append(bad_reply)
+            await s.turn(session.Frame(10, 7000.0, 32, 32, 7, "f10", None, 7000.0, 10, (0, 0), raw=raw))
+            assert s._launch is None
+        for held_mod in ("ctrl", "control_l", "super_l"):
+            s.pressed = [held_mod]
+            s._control(0.0, {"windows": w_search, "frame": 11})
+            replies.append("«key!enter»")
+            await s.turn(session.Frame(11, 7100.0, 32, 32, 7, "f11", None, 7100.0, 11, (0, 0), raw=raw))
+            assert s._launch is None
+        s.pressed = []
+
+        # Claude R2 M1: zoom! is observation-only — does NOT emit "wait with noop!" on next < 1 s frame
+        # and preserves active _launch + _busy_since_t!
+        s._control(0.0, {"windows": w_search, "frame": 12})
+        replies.append("«key!enter»")
+        await s.turn(session.Frame(12, 7200.0, 32, 32, 7, "f12", None, 7200.0, 12, (0, 0), raw=raw))
+        assert s._launch is not None
+        launch_id_before_zoom = s._launch["act"]
+        s._busy_since_t = session.now() - 2000.0
+        busy_t_before_zoom = s._busy_since_t
+        s._control(0.0, {"windows": w_none, "os_busy": "appstarting", "frame": 15})
+        replies.append("«zoom!0,0,400,400»")
+        await s.turn(session.Frame(15, 7600.0, 32, 32, launch_id_before_zoom, "f15", None, 7600.0, 15, (0, 0), raw=raw))
+        assert s._launch is not None and s._launch["act"] == launch_id_before_zoom
+        assert s._busy_since_t == busy_t_before_zoom
+        # Outside launch, zoom! on chrome.exe followed < 1 s later must NOT tell model "wait with noop!"
+        s._launch = None
+        s._busy_since_t = None
+        s._control(0.0, {"windows": w_chrome, "frame": 16})
+        s._control(0.0, {"windows": w_chrome, "frame": 17})
+        replies.extend(["«zoom!0,0,400,400»", "«noop!»"])
+        await s.turn(session.Frame(16, 8000.0, 32, 32, 12, "f16", None, 8000.0, 16, (0, 0), raw=raw))
+        s.done_at[s.n] = 8050.0
+        await s.turn(session.Frame(17, 8300.0, 32, 32, s.n, "f17", None, 8300.0, 17, (0, 0), raw=raw))
+        t17_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "wait with noop!" not in t17_text
+
+        # Codex R1/R2 P2-2: stop between turns AND mid-turn stop both leave _launch/_prev_non_launcher_* cleared
+        s._control(0.0, {"windows": w_search, "frame": 12})
+        replies.append("«key!enter»")
+        await s.turn(session.Frame(12, 7200.0, 32, 32, 7, "f12", None, 7200.0, 12, (0, 0), raw=raw))
+        assert s._launch is not None
+        s._control(session.now(), {"stop": True})
+        assert s._launch is None
+        assert s._prev_non_launcher_app is None
+        assert s._prev_non_launcher_sig is None
+
+        # Simulate stop arriving mid-generation: turn finishes with stopped=True and must NOT repopulate _prev_non_launcher_*
+        s.resting = False
+        s._control(0.0, {"windows": w_chrome, "frame": 18})
+        orig_gen = engine.generate
+
+        async def _stopping_gen(messages, max_tokens, sample=None, **kw):
+            captured.append(messages)
+            s._control(session.now(), {"stop": True})
+            yield types.SimpleNamespace(text="«noop!»", token_ids=["«noop!»"], finished=True, num_cached_tokens=0, prompt_tokens=100, answer_tokens=2)
+
+        engine.generate = _stopping_gen
+        await s.turn(session.Frame(18, 8500.0, 32, 32, 12, "f18", None, 8500.0, 18, (0, 0), raw=raw))
+        engine.generate = orig_gen
+        assert s._prev_non_launcher_app is None
+        assert s._prev_non_launcher_sig is None
+        assert s._launch is None
+
+        # Codex R1/R2/R3/R4:
+        # 1) Actual persistent busy cursor (>= 8 s) stays capped across move! and frameless speech turns;
+        # 2) Explicit os_busy="none" on an unselected intermediate frame resets _busy_since_t immediately;
+        # 3) Launch 8 s wait cap with a newly-started busy cursor reports launch cap (NOT >= 8 s cursor persistence)
+        #    and does NOT retroactively forge _busy_since_t!
+        s.resting = False
+        s._launch = None
+        s._busy_since_t = session.now() - 9000.0
+        s._control(0.0, {"windows": w_none, "os_busy": "appstarting", "frame": 13})
+        s._control(0.0, {"windows": w_none, "os_busy": "appstarting", "frame": 14})
+        replies.extend(["«move!100,100»", "«noop!»", "«noop!»"])
+        await s.turn(session.Frame(13, 15500.0, 32, 32, 12, "f13", None, 15500.0, 13, (0, 0), raw=raw))
+        t13_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "OS busy cursor (appstarting) has persisted for >= 8 s — wait cap reached" in t13_text
+        assert "wait with noop!" not in t13_text
+        # Frameless user-speech turn (frame=None) must NOT reset _busy_since_t!
+        s.said.append("still waiting?")
+        await s.turn(None)
+        assert s._busy_since_t is not None
+        await s.turn(session.Frame(14, 16000.0, 32, 32, s.n, "f14", None, 16000.0, 14, (0, 0), raw=raw))
+        t14_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "OS busy cursor (appstarting) has persisted for >= 8 s — wait cap reached" in t14_text
+
+        # Intermediate unselected frame reports explicit os_busy="none" -> resets _busy_since_t before next busy frame!
+        s._control(session.now(), {"os_busy": "none", "frame": 19})
+        assert s._busy_since_t is None
+        s._control(session.now(), {"windows": w_none, "os_busy": "appstarting", "frame": 24})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(24, 16200.0, 32, 32, s.n, "f24", None, 16200.0, 24, (0, 0), raw=raw))
+        t24_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "OS busy cursor (appstarting) active — wait with noop!" in t24_text
+        assert "wait cap reached" not in t24_text
+
+        # Codex R8 P2: future CTRL 110 ("none") arriving before frame 109 is turned MUST NOT clear
+        # frame 109's snapshotted 8 s busy cap, while subsequent frame 111 ("appstarting") starts a fresh timer!
+        s._busy_since_t = session.now() - 9000.0
+        s._busy_last_seen_t = session.now()
+        s._control(session.now(), {"windows": w_none, "os_busy": "appstarting", "frame": 109})
+        s._control(session.now(), {"windows": w_none, "os_busy": "none", "frame": 110})
+        assert s._busy_since_t is None
+        replies.append("«noop!»")
+        await s.turn(session.Frame(109, 16250.0, 32, 32, s.n, "f109", None, 16250.0, 109, (0, 0), raw=raw))
+        t109_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "OS busy cursor (appstarting) has persisted for >= 8 s — wait cap reached" in t109_text
+        s._control(session.now(), {"windows": w_none, "os_busy": "appstarting", "frame": 111})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(111, 16280.0, 32, 32, s.n, "f111", None, 16280.0, 111, (0, 0), raw=raw))
+        t111_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "OS busy cursor (appstarting) active — wait with noop!" in t111_text
+        assert "wait cap reached" not in t111_text
+
+        # Claude R13 P3-1/P3-3: pause! (normalized to noop! by program()) and move! both preserve active _launch,
+        # and outside launch/busy a <1s frame after either must NOT claim "wait with noop! before retrying".
+        s.stopped = False
+        s._launch = None
+        s._busy_since_t = None
+        s._busy_last_seen_t = None
+        s._busy_epoch_t = session.now()
+        s._control(session.now(), {"windows": w_search, "frame": 1120})
+        replies.append("«key!enter»")
+        await s.turn(session.Frame(1120, 16290.0, 32, 32, s.n, "f1120", None, 16290.0, 1120, (0, 0), raw=raw))
+        assert s._launch is not None
+        s._control(session.now(), {"windows": w_none, "frame": 112})
+        replies.append("«pause!0.1»")
+        await s.turn(session.Frame(112, 16300.0, 32, 32, s.n, "f112", None, 16300.0, 112, (0, 0), raw=raw))
+        assert s._launch is not None
+        s._launch = None
+        w_code = {"active": {"app": "Code.exe", "wid": 909, "title": "Main", "rect": [0, 0, 500, 500], "on_screen": True}, "visible": []}
+        s._control(session.now(), {"windows": w_code, "frame": 113})
+        replies.append("«pause!0.1»")
+        await s.turn(session.Frame(113, 16400.0, 32, 32, s.n, "f113", None, 16400.0, 113, (0, 0), raw=raw))
+        s.done_at[s.n] = 16500.0
+        s._control(session.now(), {"windows": w_code, "frame": 114})
+        replies.append("«move!120,120»")
+        await s.turn(session.Frame(114, 16700.0, 32, 32, s.n, "f114", None, 16700.0, 114, (0, 0), raw=raw))
+        t114_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert '"Code.exe"' in t114_text
+        assert "wait with noop! before retrying" not in t114_text
+        assert s._last_action_desc == "move!120,120"
+        s.done_at[s.n] = 16750.0
+        s._control(session.now(), {"windows": w_code, "frame": 115})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(115, 16950.0, 32, 32, s.n, "f115", None, 16950.0, 115, (0, 0), raw=raw))
+        t115_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert 'foreground stayed "Code.exe"' in t115_text
+        assert "wait with noop! before retrying" not in t115_text
+
+        # Codex R14 P2 regression: when the client executes a streamed launch action and sends `did`
+        # BEFORE `_generate_turn()` finishes and registers `self._launch`, the first server receipt time
+        # (`done_rx_at`) MUST still tighten `gate_deadline` to `min(t_end + 1000, did_rx + 850)`!
+        s.stopped = False
+        s._launch = None
+        s._control(session.now(), {"windows": w_search, "frame": 116})
+        early_did_box = []
+        orig_gen2 = engine.generate
+
+        async def _early_did_gen(messages, max_tokens, sample=None, **kw):
+            captured.append(messages)
+            # First yield increments s.n before program closes; client sends `did` while turn is still finishing.
+            yield types.SimpleNamespace(
+                text="«key!enter",
+                token_ids=["«key!enter"],
+                finished=False,
+                num_cached_tokens=0,
+                prompt_tokens=100,
+                answer_tokens=1,
+            )
+            t_early_did = session.now() - 250.0
+            early_did_box.append(t_early_did)
+            s._control(t_early_did, {"did": s.n, "done": 17100.0})
+            yield types.SimpleNamespace(
+                text="»",
+                token_ids=["»"],
+                finished=True,
+                num_cached_tokens=0,
+                prompt_tokens=100,
+                answer_tokens=2,
+            )
+
+        engine.generate = _early_did_gen
+        await s.turn(session.Frame(116, 17000.0, 32, 32, s.n, "f116", None, 17000.0, 116, (0, 0), raw=raw))
+        engine.generate = orig_gen2
+        assert s._launch is not None and early_did_box
+        t_early_did = early_did_box[0]
+        assert s._launch.get("did_at") == t_early_did
+        assert s._launch["gate_deadline"] <= t_early_did + 850.0 + 1e-6
+        # With no newer frame (f_wait has acted == s.n, active=None), gate still holds at +800ms
+        # and releases at +851ms (NOT stuck waiting until t_end + 1000ms).
+        s._control(session.now(), {"windows": w_none, "frame": 117})
+        f_wait = session.Frame(117, 17200.0, 32, 32, s.n, "f117", None, 17200.0, 117, (0, 0), raw=raw)
+        assert s._launch_gate_remaining_s(f_wait, t_early_did + 800.0) > 0.0
+        assert s._launch_gate_remaining_s(f_wait, t_early_did + 851.0) == 0.0
+        ready_after_early, _ = s._select_turn(f_wait, t_early_did + 851.0, True)
+        assert ready_after_early is True
+        s._launch = None
+
+        # Codex R15 P2 regression: cursor_busy_cap MUST measure duration at the selected frame's observation
+        # time (`cur_entry[1] - frame_busy_since`), NOT `t_turn - frame_busy_since`, so a single `wait` frame
+        # delayed > 8 s before being turned never falsely triggers ">= 8 s — wait cap reached"!
+        s._busy_since_t = None
+        s._busy_last_seen_t = None
+        t_single_obs = session.now() - 8050.0
+        s._busy_epoch_t = t_single_obs - 10.0
+        s._control(t_single_obs, {"windows": w_none, "os_busy": "wait", "frame": 118})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(118, 17300.0, 32, 32, s.n, "f118", None, 17300.0, 118, (0, 0), raw=raw))
+        t118_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "OS busy cursor (wait) active — wait with noop!" in t118_text
+        assert "wait cap reached" not in t118_text
+
+        # Codex R5 P2-2: older frame 30 ("none") selected AFTER newer CTRL 31 ("wait") must NOT wipe _busy_since_t!
+        s._busy_since_t = None
+        s._control(session.now(), {"windows": w_none, "os_busy": "none", "frame": 30})
+        s._control(session.now(), {"windows": w_none, "os_busy": "wait", "frame": 31})
+        assert s._busy_since_t is not None
+        saved_busy_t = s._busy_since_t
+        replies.append("«noop!»")
+        await s.turn(session.Frame(30, 16300.0, 32, 32, s.n, "f30", None, 16300.0, 30, (0, 0), raw=raw))
+        assert s._busy_since_t == saved_busy_t
+
+        # Claude R5 F1: older busy frame 32 selected AFTER newer CTRL 33 ("none") must NOT re-arm _busy_since_t!
+        s._control(session.now(), {"windows": w_none, "os_busy": "wait", "frame": 32})
+        s._control(session.now(), {"windows": w_none, "os_busy": "none", "frame": 33})
+        assert s._busy_since_t is None
+        replies.append("«noop!»")
+        await s.turn(session.Frame(32, 16350.0, 32, 32, s.n, "f32", None, 16350.0, 32, (0, 0), raw=raw))
+        assert s._busy_since_t is None
+
+        # Claude R5 F2 + R6 P3/nit-3 + R8 P3: busy CTRL while resting ignored for timer,
+        # _say() waking from resting clears stale timer while os_busy_for_frame still sees frame 34's cursor hint,
+        # and a > 2 s unobserved cursor gap restarts _busy_since_t fresh!
+        s.resting = True
+        s._control(session.now(), {"os_busy": "appstarting", "frame": 34})
+        assert s._busy_since_t is None
+        s._busy_since_t = session.now() - 5000.0
+        s._say(session.now(), 16400.0, "wake up")
+        assert s._busy_since_t is None
+        assert s.os_busy_for_frame(session.Frame(34, 16390.0, 32, 32, s.n, "f34", None, 16390.0, 34, (0, 0), raw=raw)) == "appstarting"
+        s.said.clear()
+        s._need_fresh_frame = False
+        t_gap0 = session.now() - 5000.0
+        s._control(t_gap0, {"os_busy": "wait", "frame": 35})
+        assert s._busy_since_t == t_gap0
+        t_gap1 = t_gap0 + 3000.0  # > 2 s unobserved gap -> restarts timer at t_gap1
+        s._control(t_gap1, {"os_busy": "wait", "frame": 36})
+        assert s._busy_since_t == t_gap1
+
+        # Launch hitting 8.1 s when busy cursor JUST appeared reports app launch wait cap (NOT cursor persisted >= 8 s),
+        # and does NOT backdate _busy_since_t for subsequent turns!
+        s._busy_since_t = None
+        s._launch = {"act": 12, "desc": "key!enter", "from_app": "SearchHost.exe", "from_sig": None, "pre_app": "chrome.exe", "pre_sig": None, "started_at": session.now() - 8500.0, "gate_deadline": session.now() - 7500.0}
+        s.done_at[12] = 7200.0
+        s._control(session.now(), {"windows": w_none, "os_busy": "appstarting", "frame": 25})
+        s._control(session.now(), {"windows": w_none, "os_busy": "appstarting", "frame": 26})
+        replies.extend(["«noop!»", "«noop!»"])
+        await s.turn(session.Frame(25, 15300.0, 32, 32, 12, "f25", None, 15300.0, 25, (0, 0), raw=raw))
+        t25_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "app launch wait cap (>= 8 s) reached" in t25_text
+        assert "has persisted for >= 8 s" not in t25_text
+        assert s._launch is None
+        await s.turn(session.Frame(26, 15700.0, 32, 32, s.n, "f26", None, 15700.0, 26, (0, 0), raw=raw))
+        t26_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "OS busy cursor (appstarting) active — wait with noop!" in t26_text
+        assert "wait cap reached" not in t26_text
+
+        # Codex R3 P2-1 + P3 & Claude R3 #1/#3:
+        # 1) key!kp_enter on SearchHost starts _launch;
+        # 2) move! during < 3 s launch preserves _launch;
+        # 3) fresh launch (< 3 s) takes priority over an older >= 8 s busy cursor;
+        # 4) untitled explorer.exe taskbar never overwrites _prev_non_launcher_app!
+        s._prev_non_launcher_app = "chrome.exe"
+        s._prev_non_launcher_sig = ("chrome.exe", 1001, "Chrome", (0, 0, 999, 999))
+        s._control(0.0, {"windows": w_taskbar, "frame": 20})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(20, 16500.0, 32, 32, s.n, "f20", None, 16500.0, 20, (0, 0), raw=raw))
+        assert s._prev_non_launcher_app == "chrome.exe"
+
+        s._control(0.0, {"windows": w_search, "frame": 21})
+        replies.append("«key!kp_enter»")
+        await s.turn(session.Frame(21, 17000.0, 32, 32, s.n, "f21", None, 17000.0, 21, (0, 0), raw=raw))
+        assert s._launch is not None and s._launch["desc"] == "key!kp_enter"
+        kp_act = s._launch["act"]
+        s.done_at[kp_act] = 17100.0
+        # Even with an older >= 8 s _busy_since_t, fresh launch (< 3 s) shows launch wait wording first
+        s._busy_since_t = session.now() - 10000.0
+        s._control(0.0, {"windows": w_none, "os_busy": "appstarting", "frame": 22})
+        replies.append("«move!300,300»")
+        await s.turn(session.Frame(22, 18100.0, 32, 32, kp_act, "f22", None, 18100.0, 22, (0, 0), raw=raw))
+        t22_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "app launch may still be in progress" in t22_text
+        # move! preserved _launch!
+        assert s._launch is not None and s._launch["act"] == kp_act
+        s._control(0.0, {"windows": w_none, "frame": 23})
+        replies.append("«noop!»")
+        await s.turn(session.Frame(23, 18500.0, 32, 32, s.n, "f23", None, 18500.0, 23, (0, 0), raw=raw))
+        t23_text = [p["text"] for p in captured[-1][-1]["content"] if p.get("type") == "text"][0]
+        assert "app launch may still be in progress" in t23_text
+
+    import asyncio
+    asyncio.run(_run())
+
+
+def test_cli_play_os_busy_moved_recheck_and_win_changed_sync_uia(tmp_path):
+    """Verify live/cli.py sends os_busy, re-checks on moved cur2, avoids moved->sync-UIA loop on dynamic screens, and runs sync UIA on HWND switch."""
+    import cli as live_cli
+    import wire
+    import time
+    import numpy as np
+
+    sync_calls = []
+    sent_ctrls = []
+    imgs = [np.full((32, 32, 3), i * 25, dtype=np.uint8) for i in range(10)]
+
+    class FakeLink:
+        def waiting(self):
+            return False
+        def send(self, kind, data):
+            if kind == wire.CTRL:
+                sent_ctrls.append(json.loads(data.decode()))
+        def close(self):
+            pass
+        def rtt(self):
+            return 1.0
+
+    class FakeDesk:
+        name = "test"
+        W, H = 32, 32
+        size = (32, 32)
+        waited = 0.0
+        _active_uia_ms = 12.0
+        def __init__(self):
+            self.look_n = 0
+            self.frame_n = 0
+            # Frame 0: initial "appstarting" -> moved recheck "wait"; Frame 1: unreadable None (omitted!);
+            # Frame 2: explicit "none" (clears once!); Frame 3: "appstarting"
+            self.busy_vals = ["appstarting", "wait", None, "none", "appstarting", "appstarting"]
+        def foreground_hwnd(self):
+            # Frames 0, 1, 2 stay on HWND 100 (dynamic pixels!); Frame 3 switches to HWND 200!
+            return 200 if self.frame_n >= 3 else 100
+        def look(self):
+            self.look_n += 1
+            # Every look() returns different pixels on frames 0..2 to stress continuous motion!
+            if self.frame_n >= 3:
+                return imgs[9], time.perf_counter()
+            return imgs[min(self.look_n, 8)], time.perf_counter()
+        def window_context(self, ignore_pid=0, units=None):
+            if self.frame_n >= 3:
+                return {"active": {"app": "KakaoTalkUI.exe", "on_screen": True}, "visible": []}
+            return {"active": {"app": "SearchHost.exe", "on_screen": True}, "visible": []}
+        def cursor_busy(self):
+            return self.busy_vals.pop(0) if self.busy_vals else None
+        def uia_active_elements(self, ignore_pid=0, *, changed=False, expected_fg=None, sync_wait_s=0.0, units=None):
+            sync_calls.append(sync_wait_s)
+            return [{"name": "OK", "kind": "button", "x": 500, "y": 500}]
+        def invalidate_ui_cache(self):
+            pass
+        def pointer(self):
+            return (16, 16)
+        def close(self):
+            pass
+
+    desk_obj = FakeDesk()
+    args = types.SimpleNamespace(frames="none")
+    fake_hands = types.SimpleNamespace(panel_pid=0, drop=lambda: None, close=lambda: None)
+    run = live_cli.Run(args, "test", tmp_path, desk_obj, fake_hands)
+    run.local = False
+    run.link = FakeLink()
+    run.units = [999, 999]
+    ticks = [0]
+
+    def fake_next_tick(nxt):
+        desk_obj.frame_n = ticks[0]
+        ticks[0] += 1
+        if ticks[0] > 4:
+            run.over.set()
+        return nxt
+
+    run.next_tick = fake_next_tick
+    run._wait_settle = lambda sc: run.over.is_set()
+    run.play(5.0)
+    run.saver.shutdown(wait=False)
+
+    # Frame 0 (n=0): sync UIA (0.14s), pixels moved -> os_busy re-checked to "wait", windows expired to {}.
+    assert sync_calls[0] == 0.14
+    by_frame = {c["frame"]: c for c in sent_ctrls}
+    assert by_frame[0]["os_busy"] == "wait"
+    assert by_frame[0]["windows"] == {}
+    # Frames 1 & 2 (same HWND 100, continuously changing pixels!): NO sync UIA loop (0.0s), windows delivered;
+    # Frame 1 unreadable None MUST omit os_busy (never fake "none"), while Frame 2 explicit "none" emits os_busy="none"!
+    assert sync_calls[1] == 0.0
+    assert sync_calls[2] == 0.0
+    assert by_frame[1]["windows"]["active"]["app"] == "SearchHost.exe"
+    assert "os_busy" not in by_frame[1]
+    assert by_frame[2]["os_busy"] == "none"
+    # Frame 3 (actual HWND switch 100 -> 200): triggers sync UIA (0.14s) once and delivers KakaoTalkUI.exe + os_busy!
+    assert sync_calls[3] == 0.14
+    assert by_frame[3]["windows"]["active"]["app"] == "KakaoTalkUI.exe"
+    assert by_frame[3]["os_busy"] == "appstarting"
+
+    # Codex R9/R10/R11 P1/P2 regression: session.MODIFIERS is self-contained (safe under non-atomic Modal
+    # hot-reload without touching wire.py or runtime_files.py) and stays strictly in sync with ril.MODIFIERS!
+    import ril
+    import runtime_files
+    assert session.MODIFIERS == set(ril.MODIFIERS)
+    for compact in (False, True):
+        rf = runtime_files.reload_files(compact)
+        assert "session.py" in rf and "ril.py" not in rf
+
+    # Codex R12 P2 regression: if foreground HWND changes during window_context(), os_busy MUST be omitted
+    # alongside windows={} so post-switch cursor state never attaches to the pre-switch screenshot!
+    sent_switch = []
+
+    class SwitchLink:
+        def waiting(self):
+            return False
+        def send(self, kind, data):
+            if kind == wire.CTRL:
+                sent_switch.append(json.loads(data.decode()))
+        def close(self):
+            pass
+        def rtt(self):
+            return 1.0
+
+    class SwitchDesk:
+        name = "test"
+        W, H = 32, 32
+        size = (32, 32)
+        waited = 0.0
+        def __init__(self):
+            self.fg = 100
+        def foreground_hwnd(self):
+            return self.fg
+        def look(self):
+            return imgs[0], time.perf_counter()
+        def window_context(self, ignore_pid=0, units=None):
+            # Foreground switches mid-window_context!
+            self.fg = 200
+            return {"active": {"app": "SearchHost.exe", "on_screen": True}, "visible": []}
+        def cursor_busy(self):
+            return "appstarting"
+        def uia_active_elements(self, *a, **kw):
+            return []
+        def invalidate_ui_cache(self):
+            pass
+        def pointer(self):
+            return (16, 16)
+        def close(self):
+            pass
+
+    sw_run = live_cli.Run(args, "test", tmp_path, SwitchDesk(), fake_hands)
+    sw_run.local = False
+    sw_run.link = SwitchLink()
+    sw_run.units = [999, 999]
+    sw_ticks = [0]
+    sw_run.next_tick = lambda nxt: (sw_ticks.__setitem__(0, sw_ticks[0] + 1), sw_run.over.set() if sw_ticks[0] > 1 else None, nxt)[2]
+    sw_run._wait_settle = lambda sc: sw_run.over.is_set()
+    sw_run.play(5.0)
+    sw_run.saver.shutdown(wait=False)
+    assert sent_switch and sent_switch[0]["windows"] == {}
+    assert "os_busy" not in sent_switch[0]
+
+    # Codex R13 P2 + Claude R14 P3-4 regression: first capture HWND=100, before cur2 recapture HWND=200,
+    # immediately after look() HWND returns to 100 -> os_busy from 100 MUST NOT attach to cur2 frame
+    # whether cur2 pixels changed OR stayed identical (verifying fg_pre_cur2 != fg_after guard standalone)!
+    for same_pixels in (False, True):
+        sent_cur2_bounce = []
+
+        class BounceLink:
+            def waiting(self):
+                return False
+            def send(self, kind, data):
+                if kind == wire.CTRL:
+                    sent_cur2_bounce.append(json.loads(data.decode()))
+            def close(self):
+                pass
+            def rtt(self):
+                return 1.0
+
+        class Cur2BounceDesk:
+            name = "test"
+            W, H = 32, 32
+            size = (32, 32)
+            waited = 0.0
+            def __init__(self, identical):
+                self.identical = identical
+                self.fg = 100
+                self.looks = 0
+            def foreground_hwnd(self):
+                return self.fg
+            def look(self):
+                self.looks += 1
+                if self.looks == 1:
+                    return imgs[0], time.perf_counter()
+                # cur2 captures pixels while HWND=200, then foreground bounces back to 100 right as look() returns.
+                px = imgs[0] if self.identical else imgs[3]
+                self.fg = 100
+                return px, time.perf_counter()
+            def window_context(self, ignore_pid=0, units=None):
+                return {"active": {"app": "SearchHost.exe", "wid": 100, "on_screen": True}, "visible": []}
+            def cursor_busy(self):
+                return "wait"
+            def uia_active_elements(self, *a, **kw):
+                # Foreground switches to 200 before cur2 recapture begins.
+                self.fg = 200
+                return [{"name": "Search", "role": "Edit", "rect": [0, 0, 10, 10]}]
+            def invalidate_ui_cache(self):
+                pass
+            def pointer(self):
+                return (16, 16)
+            def close(self):
+                pass
+
+        cb_run = live_cli.Run(args, "test", tmp_path, Cur2BounceDesk(same_pixels), fake_hands)
+        cb_run.local = False
+        cb_run.link = BounceLink()
+        cb_run.units = [999, 999]
+        cb_ticks = [0]
+        cb_run.next_tick = lambda nxt: (cb_ticks.__setitem__(0, cb_ticks[0] + 1), cb_run.over.set() if cb_ticks[0] > 1 else None, nxt)[2]
+        cb_run._wait_settle = lambda sc: cb_run.over.is_set()
+        cb_run.play(5.0)
+        cb_run.saver.shutdown(wait=False)
+        assert sent_cur2_bounce and sent_cur2_bounce[0]["windows"] == {}, f"same_pixels={same_pixels}"
+        assert "os_busy" not in sent_cur2_bounce[0], f"same_pixels={same_pixels}"
+
+    # Claude R13 P3-3: foreground HWND switching DURING cursor_busy() in either initial or moved cur2 path
+    # MUST drop os_busy (verifying fg_post_busy and fg_post_busy2 guards).
+    for mode in ("initial", "moved"):
+        sent_mid = []
+
+        class MidLink:
+            def waiting(self):
+                return False
+            def send(self, kind, data):
+                if kind == wire.CTRL:
+                    sent_mid.append(json.loads(data.decode()))
+            def close(self):
+                pass
+            def rtt(self):
+                return 1.0
+
+        class MidBusySwitchDesk:
+            name = "test"
+            W, H = 32, 32
+            size = (32, 32)
+            waited = 0.0
+            def __init__(self, m):
+                self.mode = m
+                self.fg = 100
+                self.looks = 0
+                self.busy_calls = 0
+            def foreground_hwnd(self):
+                return self.fg
+            def look(self):
+                self.looks += 1
+                return (imgs[0] if self.looks == 1 else imgs[1]), time.perf_counter()
+            def window_context(self, ignore_pid=0, units=None):
+                return {"active": {"app": "SearchHost.exe", "wid": 100, "on_screen": True}, "visible": []}
+            def cursor_busy(self):
+                self.busy_calls += 1
+                if self.mode == "initial" and self.busy_calls == 1:
+                    self.fg = 200
+                elif self.mode == "moved" and self.busy_calls == 2:
+                    self.fg = 200
+                return "appstarting"
+            def uia_active_elements(self, *a, **kw):
+                return [{"name": "Item", "role": "Button", "rect": [0, 0, 10, 10]}] if self.mode == "moved" else []
+            def invalidate_ui_cache(self):
+                pass
+            def pointer(self):
+                return (16, 16)
+            def close(self):
+                pass
+
+        mid_run = live_cli.Run(args, "test", tmp_path, MidBusySwitchDesk(mode), fake_hands)
+        mid_run.local = False
+        mid_run.link = MidLink()
+        mid_run.units = [999, 999]
+        mid_ticks = [0]
+        mid_run.next_tick = lambda nxt: (mid_ticks.__setitem__(0, mid_ticks[0] + 1), mid_run.over.set() if mid_ticks[0] > 1 else None, nxt)[2]
+        mid_run._wait_settle = lambda sc: mid_run.over.is_set()
+        mid_run.play(5.0)
+        mid_run.saver.shutdown(wait=False)
+        assert sent_mid, f"no CTRL emitted for mode={mode}"
+        assert "os_busy" not in sent_mid[0], f"os_busy leaked on mid-cursor_busy switch (mode={mode})"

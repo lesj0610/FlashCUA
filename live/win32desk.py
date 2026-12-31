@@ -52,8 +52,19 @@ class Input(C.Structure):
     _fields_ = [("kind", W.DWORD), ("event", Event)]
 
 
+class CursorInfo(C.Structure):
+    _fields_ = [
+        ("cbSize", W.DWORD),
+        ("flags", W.DWORD),
+        ("hCursor", W.HANDLE),
+        ("ptScreenPos", W.POINT),
+    ]
+
+
 send_input = api("SendInput", W.UINT, W.UINT, C.POINTER(Input), C.c_int)
 cursor_pos = api("GetCursorPos", W.BOOL, C.POINTER(W.POINT))
+get_cursor_info = api("GetCursorInfo", W.BOOL, C.POINTER(CursorInfo))
+load_cursor = api("LoadCursorW", W.HANDLE, W.HINSTANCE, C.c_void_p)
 metrics = api("GetSystemMetrics", C.c_int, C.c_int)
 foreground = api("GetForegroundWindow", W.HWND)
 key_state = api("GetAsyncKeyState", C.c_short, C.c_int)
@@ -884,7 +895,7 @@ class Desk(Screen):
             app = app_cached if app_cached is not None else _clean_text(self._process_name(pid, pid_cache), 40)
             active_app = (f"Desktop ({app})" if app else "Desktop") if is_desktop_wallpaper else app
             if is_fg and (active_app or title):
-                active_info = {"app": active_app, "title": title, "on_screen": on_screen}
+                active_info = {"app": active_app, "title": title, "on_screen": on_screen, "wid": int(hwnd)}
                 if rect_norm is not None:
                     active_info["rect"] = rect_norm
             if on_screen and rect_norm is not None:
@@ -920,6 +931,28 @@ class Desk(Screen):
         if include_offscreen and other:
             result["other"] = other
         return result
+
+    def cursor_busy(self):
+        """Return 'appstarting', 'wait', or 'none' for a visible global cursor, or None if unreadable."""
+        try:
+            ci = CursorInfo()
+            ci.cbSize = C.sizeof(CursorInfo)
+            if not get_cursor_info(C.byref(ci)):
+                return None
+            # Require CURSOR_SHOWING (0x1) and not CURSOR_SUPPRESSED (0x2); hidden/suppressed/NULL is unreadable.
+            if not (ci.flags & 0x00000001) or (ci.flags & 0x00000002) or not ci.hCursor:
+                return None
+            h_app = load_cursor(None, C.c_void_p(32650))  # IDC_APPSTARTING (shared; do not destroy)
+            if h_app and ci.hCursor == h_app:
+                return "appstarting"
+            h_wait = load_cursor(None, C.c_void_p(32514))  # IDC_WAIT (shared; do not destroy)
+            if h_wait and ci.hCursor == h_wait:
+                return "wait"
+            if not h_app or not h_wait:
+                return None
+            return "none"
+        except Exception:
+            return None
 
     def uia_elements(self, x1, y1, x2, y2, ignore_pid=0, timeout_s=0.18):
         """Query compact Windows UI Automation controls off the input worker with a hard timeout."""

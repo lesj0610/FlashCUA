@@ -1032,8 +1032,13 @@ class Session(session.Session):
             "- When a visible target window has partially_covered=true and exposed_click is present, "
             "click its exposed_click [x,y] instead of the center of rect (if exposed_click is omitted, "
             "use taskbar/UIA/Alt+Tab instead of clicking covered areas).\n"
-            "- If OS state after click!(x,y) shows you focused the wrong app or stayed on the wrong app, "
-            "NEVER click the same (x,y) again; use exposed_click, UIA control centers, or another method.\n"
+            "- Waiting with noop! takes priority over retrying: if OS state reports an app launch "
+            "in progress, an OS busy cursor (before the 8 s wait cap), or < 1 s elapsed with no visible effect yet, "
+            "wait with noop! instead of clicking or launching again. Once >= 3 s have elapsed with no busy cursor "
+            "(or once OS state reports the 8 s busy wait cap reached), inspect the newest screenshot, window list, "
+            "and taskbar and retry or switch strategy if the target still has not appeared.\n"
+            "- If OS state after >= 1 s (and not during an app launch) shows you focused the wrong app or stayed on "
+            "the wrong app, NEVER click the same (x,y) again; use exposed_click, UIA control centers, or another method.\n"
             "- In OS search/launcher overlays (e.g. Start/Search), type the target app name immediately "
             "once the overlay opens, then press Enter only when the highlighted best match is the target app "
             "(or click the matching app result — never a Recent search history entry or a filter tab like Settings/Documents)."
@@ -1048,8 +1053,8 @@ class Session(session.Session):
                 f"(0..{ux} x 0..{uy}) for zoom!/click!/move!/double!.\n"
                 f"PRECISION CLICK RULE: Before clicking any small/dense target (taskbar icons, system tray, "
                 f"narrow tabs/buttons, spreadsheet cells, ribbon controls, game/remote HUDs) not listed in "
-                f"UIA controls, OR right after a click with no visible effect, call zoom!X1,Y1,X2,Y2 FIRST "
-                f"instead of guessing."
+                f"UIA controls, OR after a click still has no visible effect once >= 1 s has elapsed (and no "
+                f"app launch or busy cursor is active), call zoom!X1,Y1,X2,Y2 FIRST instead of guessing."
             )
             self.ctx.system = self.ctx.system + zoom_doc
         self.ctx.head = self.ctx.enc(self.ctx.system)

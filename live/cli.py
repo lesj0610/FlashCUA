@@ -556,11 +556,14 @@ class Run:
         last_drawn = 0
         last_win_ctx = None
         last_win_frame = None
+        last_sync_fg = None
         last_ui_els = None
         last_ui_frame = None
+        last_os_busy_sent = None
         win_ctx_fn = getattr(self.desk, "window_context", None)
         ui_els_fn = getattr(self.desk, "uia_active_elements", None)
         fg_hwnd_fn = getattr(self.desk, "foreground_hwnd", None)
+        os_busy_fn = getattr(self.desk, "cursor_busy", None)
         service_crop = getattr(self.desk, "_service_pending_crop", None)
         if self.local: self.kick.set()
         try:
@@ -599,6 +602,7 @@ class Run:
                     next_last_win_frame = last_win_frame
                     next_last_ui_els = last_ui_els
                     next_last_ui_frame = last_ui_frame
+                    next_last_os_busy = last_os_busy_sent
                     ignore_pid = getattr(self.hands, "panel_pid", 0) or 0
                     fg_stable = (fg_before == fg_after)
                     win_changed = False
@@ -616,7 +620,10 @@ class Run:
                             except Exception:
                                 win_ctx = {}
                             fg_post_win = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
-                            if fg_post_win != fg_after or not isinstance(win_ctx, dict):
+                            if fg_post_win != fg_after:
+                                win_ctx = {}
+                                fg_stable = False
+                            elif not isinstance(win_ctx, dict):
                                 win_ctx = {}
                         if win_ctx != last_win_ctx:
                             next_last_win_ctx = win_ctx
@@ -627,8 +634,22 @@ class Run:
                             ctrl_payload["win_same"] = True
                             ctrl_payload["win_ref"] = last_win_frame
                     changed_pre = bool(need_whole or (cur is not prev and not np.array_equal(cur, prev)))
+                    os_busy_obs = None
+                    if fg_stable and callable(os_busy_fn):
+                        fg_pre_busy = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
+                        if fg_pre_busy == fg_after:
+                            try:
+                                b_val = os_busy_fn()
+                            except Exception:
+                                b_val = None
+                            fg_post_busy = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
+                            if fg_post_busy == fg_after and b_val in ("appstarting", "wait", "none"):
+                                os_busy_obs = b_val
                     if callable(ui_els_fn):
-                        want_sync_uia = bool(fg_stable and (n == 0 or just_acted))
+                        fg_switched = bool(fg_stable and fg_after is not None and fg_after != last_sync_fg)
+                        want_sync_uia = bool(fg_stable and (n == 0 or just_acted or fg_switched))
+                        if fg_stable and fg_after is not None:
+                            last_sync_fg = fg_after
                         if not fg_stable:
                             inv = getattr(self.desk, "invalidate_ui_cache", None)
                             if callable(inv):
@@ -658,17 +679,24 @@ class Run:
                         # stayed invariant across the UIA query so post-move coordinates/windows never
                         # attach to a mismatched screenshot.
                         if want_sync_uia and isinstance(ui_els, list) and ui_els:
+                            fg_pre_cur2 = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
                             try:
                                 cur2, taken2 = self.desk.look()
                             except Exception:
                                 if self.result is not None: break
                                 raise
                             fg_post_uia = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
-                            moved = (fg_post_uia != fg_after) or (cur2 is not cur and not np.array_equal(cur2, cur))
+                            moved = (
+                                (fg_pre_cur2 != fg_after)
+                                or (fg_post_uia != fg_after)
+                                or (cur2 is not cur and not np.array_equal(cur2, cur))
+                            )
                             if moved:
                                 cur, taken = cur2, taken2
                                 tc = self.ms(taken)
                                 captured = self.ms()
+                                if fg_pre_cur2 != fg_after or fg_post_uia != fg_after:
+                                    last_sync_fg = None
                                 inv = getattr(self.desk, "invalidate_ui_cache", None)
                                 if callable(inv):
                                     inv()
@@ -686,6 +714,18 @@ class Run:
                                         ctrl_payload.pop("windows", None)
                                         next_last_win_ctx = last_win_ctx
                                         next_last_win_frame = last_win_frame
+                                # Re-observe or drop os_busy so cursor state matches cur2, never stale cur.
+                                os_busy_obs = None
+                                if fg_pre_cur2 == fg_after and fg_post_uia == fg_after and callable(os_busy_fn):
+                                    fg_pre_busy2 = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
+                                    if fg_pre_busy2 == fg_after:
+                                        try:
+                                            b_val = os_busy_fn()
+                                        except Exception:
+                                            b_val = None
+                                        fg_post_busy2 = fg_hwnd_fn() if callable(fg_hwnd_fn) else fg_after
+                                        if fg_post_busy2 == fg_after and b_val in ("appstarting", "wait", "none"):
+                                            os_busy_obs = b_val
                         if isinstance(ui_els, list):
                             if ui_els != last_ui_els:
                                 next_last_ui_els = ui_els
@@ -698,6 +738,12 @@ class Run:
                                 uia_ms = getattr(self.desk, "_active_uia_ms", None)
                                 if isinstance(uia_ms, (int, float)):
                                     ctrl_payload["uia_ms"] = round(float(uia_ms), 1)
+                    if os_busy_obs in ("appstarting", "wait"):
+                        ctrl_payload["os_busy"] = os_busy_obs
+                        next_last_os_busy = os_busy_obs
+                    elif os_busy_obs == "none" and last_os_busy_sent in ("appstarting", "wait"):
+                        ctrl_payload["os_busy"] = "none"
+                        next_last_os_busy = "none"
                     if not self.capturing(): continue
                     # Encode the final selected frame ONCE; consume self.resync only after wire.FRAME is sent.
                     encoded_whole = bool(need_whole or self.resync)
@@ -715,6 +761,7 @@ class Run:
                         self.link.send(wire.CTRL, wire.ctrl(**ctrl_payload))
                         last_win_ctx, last_win_frame = next_last_win_ctx, next_last_win_frame
                         last_ui_els, last_ui_frame = next_last_ui_els, next_last_ui_frame
+                        last_os_busy_sent = next_last_os_busy
                     if encoded_whole and self.resync:
                         self.resync = False
                     self.link.send(wire.FRAME, wire.frame(n, tc, b, W, H, acted, payload, x, y))
