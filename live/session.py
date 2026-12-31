@@ -209,6 +209,7 @@ class Session:
         self._pending_zoom = None
         self._zoom_expect_act = None
         self._windows = None
+        self._windows_last_frame = None
         self._windows_by_frame = OrderedDict()
         self._ui_elements = None
         self._ui_last_frame = None
@@ -384,15 +385,28 @@ class Session:
             ):
                 self._pending_zoom = z
         if "after_action" in m: self.after = bool(m["after_action"])
-        if "windows" in m and isinstance(m["windows"], dict):
-            self._windows = m["windows"]
-            w_frame = m.get("frame")
-            if isinstance(w_frame, int) and not isinstance(w_frame, bool):
-                self._windows_by_frame[w_frame] = m["windows"]
-                while len(self._windows_by_frame) > 32:
-                    self._windows_by_frame.popitem(last=False)
         u_frame = m.get("frame")
         has_u_frame = isinstance(u_frame, int) and not isinstance(u_frame, bool)
+        if "windows" in m and isinstance(m["windows"], dict):
+            self._windows = m["windows"]
+            if has_u_frame:
+                self._windows_last_frame = u_frame
+                self._windows_by_frame[u_frame] = m["windows"]
+                while len(self._windows_by_frame) > 32:
+                    self._windows_by_frame.popitem(last=False)
+            else:
+                self._windows_last_frame = None
+        elif (
+            m.get("win_same") is True
+            and has_u_frame
+            and self._windows_last_frame is not None
+            and m.get("win_ref") == self._windows_last_frame
+            and isinstance(self._windows, dict)
+            and self._windows
+        ):
+            self._windows_by_frame[u_frame] = self._windows
+            while len(self._windows_by_frame) > 32:
+                self._windows_by_frame.popitem(last=False)
         if "ui_elements" in m and isinstance(m["ui_elements"], list):
             self._ui_elements = m["ui_elements"]
             if has_u_frame:
@@ -428,19 +442,13 @@ class Session:
                 del self.done_at[oldest]
         if "options" in m: self.o.update(m["options"]); self._settings()
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
-        if not set(m).issubset({"windows", "ui_elements", "ui_same", "ui_ref", "frame"}):
+        if not set(m).issubset({"windows", "win_same", "win_ref", "ui_elements", "ui_same", "ui_ref", "frame"}):
             self.wake.set()
 
     def windows_for_frame(self, f):
         if f is None:
             return None
-        if self._windows_by_frame:
-            best = None
-            for fn, snap in self._windows_by_frame.items():
-                if fn <= f.n:
-                    best = snap
-            return best
-        return self._windows
+        return self._windows_by_frame.get(f.n)
 
     def ui_for_frame(self, f):
         if f is None:

@@ -553,6 +553,7 @@ class Run:
         self.deadline = time.perf_counter() + timeout
         last_drawn = 0
         last_win_ctx = None
+        last_win_frame = None
         last_ui_els = None
         last_ui_frame = None
         win_ctx_fn = getattr(self.desk, "window_context", None)
@@ -614,8 +615,12 @@ class Run:
                                 win_ctx = {}
                         if win_ctx != last_win_ctx:
                             last_win_ctx = win_ctx
+                            last_win_frame = n
                             ctrl_payload["windows"] = win_ctx
                             win_changed = True
+                        elif win_ctx and last_win_frame is not None:
+                            ctrl_payload["win_same"] = True
+                            ctrl_payload["win_ref"] = last_win_frame
                     if callable(ui_els_fn):
                         if not fg_stable:
                             inv = getattr(self.desk, "invalidate_ui_cache", None)

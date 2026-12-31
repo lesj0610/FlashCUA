@@ -424,16 +424,24 @@ def test_active_uia_cache_invalidation_throttle_worker_race_and_idle_resume(monk
             time_mod.sleep(0.005)
         raise AssertionError("worker did not finish")
 
-    # 1. Initial population on fg=101: even if worker completes immediately before return,
-    #    the frame that triggered the worker MUST return [] (never attach post-capture UIA to pre-move frame).
+    # 1. Initial population on fg=101: force deterministic synchronous worker completion BEFORE
+    #    uia_active_elements returns (Codex R2 P1 #2 & Claude R3 L2) — the triggering frame MUST return [].
+    class SyncThread:
+        def __init__(self, target, **kw):
+            self._target = target
+        def start(self):
+            self._target()
+
+    orig_thread = ns["threading"].Thread
+    ns["threading"] = types.SimpleNamespace(Thread=SyncThread, Lock=threading.Lock)
     worker_started.clear()
     worker_release.set()
     responses.append("100\t200\t300\t400\tbutton\tOldBtn\n")
     assert d.uia_active_elements(changed=True, expected_fg=101) == []
-    assert worker_started.wait(timeout=1.0)
-    wait_idle()
+    assert worker_started.is_set()
     res1 = d.uia_active_elements(changed=False, expected_fg=101)
     assert len(res1) == 1 and res1[0]["name"] == "OldBtn"
+    ns["threading"] = threading
 
     # 1b. New foreground window with slow worker (>1 tick): repeated changed=False polls while worker runs
     #     must NOT bump generation and discard the worker's result (Claude R2 H1 livelock regression).
@@ -775,9 +783,12 @@ def test_openai_window_context_sanitization_and_injection():
         f1 = session.Frame(1, 100.0, 1760, 736, 0, "f1", None, 100.0, 1, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
         f5 = session.Frame(5, 200.0, 1760, 736, 0, "f5", None, 200.0, 2, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
         f6 = session.Frame(6, 300.0, 1760, 736, 0, "f6", None, 300.0, 3, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
+        f7 = session.Frame(7, 400.0, 1760, 736, 0, "f7", None, 400.0, 4, (500, 500), raw=b"\x00" * (1760 * 736 * 3))
         assert s.windows_for_frame(f1) == snap1
         assert s.windows_for_frame(f5) == snap2
         assert s.windows_for_frame(None) is None
+        # Exact frame matching: if FRAME 6 arrives before CTRL 6, never reuse frame 5's window context!
+        assert s.windows_for_frame(f6) is None
 
         await s.turn(f5)
         assert s.ctx.current_windows is None  # cleared in finally
@@ -788,10 +799,16 @@ def test_openai_window_context_sanitization_and_injection():
         assert "KakaoTalk.exe" in user_text
         assert s.log[-1]["frame_size"] == [1760, 736]
 
-        # Next turn with unchanged windows still receives snap2 (frame 5 <= 6)
+        # Static-frame confirmation (win_same + win_ref) binds frame 6 to snap2 across turns
+        s._control(0.0, {"win_same": True, "win_ref": 5, "frame": 6})
         await s.turn(f6)
         user_text2 = [p["text"] for p in captured_prompts[1][-1]["content"] if p.get("type") == "text"][0]
         assert "KakaoTalk.exe" in user_text2
+
+        # Once frame 6 is invalidated with {}, stale win_ref=5 must not revive snap2 on frame 7
+        s._control(0.0, {"windows": {}, "frame": 6})
+        s._control(0.0, {"win_same": True, "win_ref": 5, "frame": 7})
+        assert s.windows_for_frame(f7) is None
 
     import asyncio
     asyncio.run(_run())
