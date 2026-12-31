@@ -1,4 +1,5 @@
 """Live desktop capture and RIL execution. The X11 adapter uses mss and XTest."""
+import math
 import os
 import queue
 import threading
@@ -8,6 +9,85 @@ import numpy as np
 from PIL import Image
 
 from ril import MODIFIERS, character
+
+# Aspect-ratio-preserving capture quality tiers (pixel budget + long-edge cap).
+# Every monitor aspect ratio (16:9, 16:10, 21:9, 32:9, portrait, 4:3, odd sizes)
+# is mapped to a 32-aligned capture resolution with minimal aspect distortion.
+CAPTURE_TIERS = {
+    "auto": (1536 * 864, 2304),
+    "fast": (1280 * 736, 1920),
+    "balanced": (1536 * 864, 2304),
+    "high": (1920 * 1088, 2560),
+    "ultra": (2560 * 1440, 3840),
+}
+
+
+def parse_capture_size_spec(spec):
+    """Parse a capture size spec: tier name ('auto', 'fast', 'balanced', 'high', 'ultra') or (W, H) / 'WxH'."""
+    if spec is None:
+        return "auto"
+    if isinstance(spec, (tuple, list)):
+        if len(spec) != 2:
+            raise ValueError("the picture's sides must be positive multiples of 32")
+        w, h = int(spec[0]), int(spec[1])
+        if w <= 0 or h <= 0 or w % 32 or h % 32:
+            raise ValueError("the picture's sides must be positive multiples of 32")
+        return (w, h)
+    s = str(spec).strip().lower()
+    if not s:
+        return "auto"
+    if s in CAPTURE_TIERS:
+        return s
+    if "x" in s:
+        parts = s.split("x", 1)
+        try:
+            w, h = int(parts[0]), int(parts[1])
+        except ValueError as exc:
+            raise ValueError(f"invalid capture size: {spec!r}") from exc
+        if w <= 0 or h <= 0 or w % 32 or h % 32:
+            raise ValueError("the picture's sides must be positive multiples of 32")
+        return (w, h)
+    raise ValueError(f"invalid capture size: {spec!r}")
+
+
+def fit_capture_size(native_w, native_h, spec="auto"):
+    """Compute a 32-aligned (W, H) capture resolution preserving the native aspect ratio."""
+    parsed = parse_capture_size_spec(spec)
+    if isinstance(parsed, tuple):
+        return parsed
+    nw, nh = int(native_w or 0), int(native_h or 0)
+    if nw <= 0 or nh <= 0:
+        return (1280, 736)
+    target_px, max_edge = CAPTURE_TIERS[parsed]
+    scale = min(1.0, math.sqrt(target_px / float(nw * nh)), max_edge / float(max(nw, nh)))
+    ideal_w = max(32.0, nw * scale)
+    ideal_h = max(32.0, nh * scale)
+    max_w = min(max_edge, max(32, ((nw + 31) // 32) * 32))
+    max_h = min(max_edge, max(32, ((nh + 31) // 32) * 32))
+
+    def _cands(val, limit):
+        lo = max(32, min(limit, (int(val) // 32) * 32))
+        hi = max(32, min(limit, ((int(math.ceil(val)) + 31) // 32) * 32))
+        # Also include +/- 32 neighbors so odd aspect ratios can minimize distortion.
+        out = set()
+        for v in (lo - 32, lo, hi, hi + 32):
+            if 32 <= v <= limit and v % 32 == 0:
+                out.add(v)
+        return sorted(out) or [max(32, min(limit, 32))]
+
+    native_ratio = nw / float(nh)
+    ideal_area = ideal_w * ideal_h
+    best = None
+    best_score = None
+    for w in _cands(ideal_w, max_w):
+        for h in _cands(ideal_h, max_h):
+            aspect_err = abs((w / float(h)) / native_ratio - 1.0)
+            area_err = abs((w * h) / ideal_area - 1.0)
+            score = aspect_err + 0.08 * area_err
+            if best_score is None or score < best_score:
+                best_score = score
+                best = (w, h)
+    return best or (1280, 736)
 
 SYMS = {"return": "Return", "enter": "Return", "kp_enter": "KP_Enter", "tab": "Tab", "space": "space", "backspace": "BackSpace", "delete": "Delete",
         "forwarddelete": "Delete", "escape": "Escape", "esc": "Escape", "left": "Left", "right": "Right", "up": "Up", "down": "Down", "home": "Home", "end": "End",
@@ -32,11 +112,13 @@ class Screen:
 
 
 class Desk(Screen):
-    """The whole screen of an X display, squeezed to the size of the pictures sent (multiples of 32)."""
-    def __init__(self, display=None, size=(1280, 736)):
+    """The whole screen of an X display, scaled to a 32-aligned capture size."""
+    def __init__(self, display=None, size="auto"):
         from Xlib import display as xd
         self.name = display or os.environ.get("DISPLAY") or ":0"; self.x = xd.Display(self.name); s = self.x.screen()
-        self.W, self.H, self.root = s.width_in_pixels, s.height_in_pixels, s.root; self.size = tuple(size); self.local = threading.local()
+        self.W, self.H, self.root = s.width_in_pixels, s.height_in_pixels, s.root
+        self.size = fit_capture_size(self.W, self.H, size)
+        self.local = threading.local()
         assert self.size[0] % 32 == 0 and self.size[1] % 32 == 0, "the picture's sides must be multiples of 32"
 
     def grab(self):

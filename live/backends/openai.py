@@ -11,6 +11,7 @@ import base64
 import contextlib
 import io
 import json
+import math
 import os
 import signal
 import sys
@@ -818,19 +819,45 @@ class Session(session.Session):
     def _zoom_enabled(self) -> bool:
         return bool(self.o.get("zoom", False))
 
+    def _small_size_for(self, w, h):
+        """Preserve the capture frame's actual aspect ratio when shrinking history thumbnails."""
+        if not self.small:
+            return (w, h)
+        base_w, base_h = self.small
+        if w <= 0 or h <= 0:
+            return (base_w, base_h)
+        target_px = float(base_w * base_h)
+        max_edge = max(base_w, base_h, 768)
+        scale = min(1.0, math.sqrt(target_px / float(w * h)), max_edge / float(max(w, h)))
+        sw = max(32, int(round(w * scale / 2.0)) * 2)
+        sh = max(32, int(round(h * scale / 2.0)) * 2)
+        return (sw, sh)
+
     def _settings(self):
         self.supports_zoom = self._zoom_enabled()
         if not self.supports_zoom:
             self._pending_zoom = None
             self._zoom_expect_act = None
         super()._settings()
+        if self.units == (999, 999) and "The screen's resolution is 1000x1000." in self.ctx.system:
+            self.ctx.system = self.ctx.system.replace(
+                "The screen's resolution is 1000x1000.",
+                "Coordinates use a normalized 0..999 x 0..999 full-screen grid matching the screenshot's exact aspect ratio "
+                "(any monitor aspect ratio: 16:9, 16:10, 21:9, 32:9, portrait, etc.).",
+            )
+            self.ctx.head = self.ctx.enc(self.ctx.system)
         if self.supports_zoom:
             ux, uy = int(self.units[0]), int(self.units[1])
             zoom_doc = (
                 f"\nzoom!X1,Y1,X2,Y2: inspect (X1,Y1)..(X2,Y2) at native monitor resolution with a full-screen "
                 f"coordinate grid, live pointer crosshair ring, and OS UI element centers (when available), "
                 f"without moving the mouse. Always use the same full-screen coordinates as click! "
-                f"(0..{ux} x 0..{uy}) for zoom!/click!/move!/double!."
+                f"(0..{ux} x 0..{uy}) for zoom!/click!/move!/double!.\n"
+                f"PRECISION CLICK RULE: Before clicking any small/dense target (taskbar icons, system tray, "
+                f"narrow tabs/buttons, spreadsheet cells, ribbon controls, game/remote HUDs), OR immediately "
+                f"after any click that has no visible effect, call zoom!X1,Y1,X2,Y2 around that region FIRST "
+                f"instead of guessing or retrying the same coordinates. Read the exact center from the zoomed "
+                f"grid or UIA centers list, then click once accurately."
             )
             self.ctx.system = self.ctx.system + zoom_doc
             self.ctx.head = self.ctx.enc(self.ctx.system)

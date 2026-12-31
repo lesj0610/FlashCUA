@@ -270,6 +270,8 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                 print(f"session {k}: round trip {link.rtt():.1f} ms, options {o}", flush=True)
                 cls, frames = backend.bind(engine, o, frames)
                 s = cls(engine, link, frames, o)
+                live_log = run / f"active_session{k:05d}.json"
+                s._live_log_path = live_log
                 sess_rec = {"session": s, "epoch": k, "closed_ev": threading.Event(), "closed_ok": False}
                 with relay_lock:
                     active_relay["session"] = s
@@ -318,9 +320,12 @@ async def main(run, argv, *, backend=None, wait_for_go=True):
                     tmp = log.with_suffix(".tmp")
                     tmp.write_text(json.dumps(s.log))
                     tmp.replace(log)
+                    live_log.unlink(missing_ok=True)
                     print(f"session {k} over: {len(s.log)} entries", flush=True)
                     await asyncio.sleep(0.5)
                 finally:
+                    live_log.unlink(missing_ok=True)
+                    live_log.with_suffix(".tmp").unlink(missing_ok=True)
                     try:
                         link.close()
                         link_closed_ok = True

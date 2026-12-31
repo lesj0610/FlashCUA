@@ -819,10 +819,11 @@ namespace FlashCUA {
             var controlMenu = new MenuItem { Header = T("제어 및 안전", "Control & safety") };
             var captureSizeMenu = new MenuItem { Header = T("캡처 해상도", "Capture resolution") };
             foreach (var pair in new[] {
-                Tuple.Create(T("기본값 (CLI / 1280×736)", "Default (CLI / 1280×736)"), ""),
-                Tuple.Create(T("빠름 (1280×736)", "Fast (1280×736)"), "1280x736"),
-                Tuple.Create(T("균형 (1536×864)", "Balanced (1536×864)"), "1536x864"),
-                Tuple.Create(T("고화질 (1920×1088)", "High detail (1920×1088)"), "1920x1088")
+                Tuple.Create(T("자동 · 화면 비율 유지 (권장)", "Auto · preserve aspect ratio (recommended)"), ""),
+                Tuple.Create(T("빠름 · 비율 유지 (~0.9MP)", "Fast · aspect-preserving (~0.9 MP)"), "fast"),
+                Tuple.Create(T("균형 · 비율 유지 (~1.3MP)", "Balanced · aspect-preserving (~1.3 MP)"), "balanced"),
+                Tuple.Create(T("고화질 · 비율 유지 (~2.1MP)", "High detail · aspect-preserving (~2.1 MP)"), "high"),
+                Tuple.Create(T("초고화질 · 비율 유지 (~3.7MP)", "Ultra detail · aspect-preserving (~3.7 MP)"), "ultra")
             }) {
                 string sz = pair.Item2;
                 var item = new MenuItem { Header = pair.Item1, IsCheckable = true };

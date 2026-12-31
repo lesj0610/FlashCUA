@@ -192,6 +192,7 @@ class Session:
         self.ctx = self.context_type(frames)
         self.latest = None; self.used = -1; self.said = []; self.wake = asyncio.Event(); self.closed = False; self.resting = True; self.prose = 0; self.hold = 0.0
         self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
+        self._live_log_path = None
         self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.shrunk = None; self.gaps = []; self.prime_ms = 60.0; self.last_end = 0.0
         if id(self.ctx.tok) not in DUMP_TOK: import copy; DUMP_TOK[id(self.ctx.tok)] = copy.deepcopy(self.ctx.tok)     # (the dump decodes in a thread: a tokenizer of its own)
         self.pressed = []                                                                  # what keydown! and mousedown! hold down now, for the screenshots to say
@@ -568,12 +569,27 @@ class Session:
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
         rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids) if out.prompt_tokens is None else out.prompt_tokens, say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
         if self.o.get("dump", True): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)
-        self.log.append(rec); self.link.send(wire.LOG, wire.ctrl(turn={k: v for k, v in rec.items() if k not in ("jpg", "asked")}))
+        self.log.append(rec); self._flush_live_log(); self.link.send(wire.LOG, wire.ctrl(turn={k: v for k, v in rec.items() if k not in ("jpg", "asked")}))
+
+    def _flush_live_log(self):
+        path = self._live_log_path
+        if path is None:
+            return
+        try:
+            compact = [{k: v for k, v in entry.items() if k not in ("jpg", "asked")} for entry in self.log]
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(compact), encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            pass
+
+    def _small_size_for(self, w, h):
+        return self.small
 
     def _shrink(self, f, item):
         """The screenshot as it stays in the history: small. (a thread of its own, while the turn runs)"""
         from PIL import Image
-        W, H = self.small; im = Image.frombytes("RGB", (f.w, f.h), bytes(f.raw) if f.raw is not None else self.frames.rgb(item)).resize((W, H), Image.BILINEAR, reducing_gap=2.0)
+        W, H = self._small_size_for(f.w, f.h); im = Image.frombytes("RGB", (f.w, f.h), bytes(f.raw) if f.raw is not None else self.frames.rgb(item)).resize((W, H), Image.BILINEAR, reducing_gap=2.0)
         b = bytearray(im.tobytes()); return dataclasses.replace(f, w=W, h=H, ident=f.ident + "-s", item=self.frames.item(W, H, b), sent=False, raw=b if f.raw is not None else None)
 
     def _dump(self, ids, f):

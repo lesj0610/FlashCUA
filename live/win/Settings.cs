@@ -30,7 +30,7 @@ namespace FlashCUA {
         public int actionDelayMs = 0;                // 0 (fast) | 120 (normal) | 350 (slow)
         public int typingMs = 1;                     // 1 (fast) | 15 (normal) | 40 (slow)
         public int timeoutSec = 300;                 // 60 | 180 | 300 | 600
-        public string captureSize = "";              // "" (CLI default) | "1280x736" | "1536x864" | "1920x1088"
+        public string captureSize = "";              // "" (auto aspect-preserving) | "fast" | "balanced" | "high" | "ultra" | legacy "1280x736"/"1536x864"/"1920x1088"
         public bool autoPauseOnInput = true;         // pause immediately on physical mouse/keyboard input
         public bool showMarks = true;                // show click/arrow overlay annotations
         public bool soundOnDone = false;             // play subtle system chime on result/error
@@ -63,7 +63,11 @@ namespace FlashCUA {
                 typingMs = 1;
             if (timeoutSec != 60 && timeoutSec != 180 && timeoutSec != 300 && timeoutSec != 600)
                 timeoutSec = 300;
-            if (captureSize != "" && captureSize != "1280x736" && captureSize != "1536x864" && captureSize != "1920x1088")
+            if (captureSize == "1280x736") captureSize = "fast";
+            else if (captureSize == "1536x864") captureSize = "balanced";
+            else if (captureSize == "1920x1088") captureSize = "high";
+            if (captureSize != "" && captureSize != "auto" && captureSize != "fast" &&
+                captureSize != "balanced" && captureSize != "high" && captureSize != "ultra")
                 captureSize = "";
             if (voiceEngine != "windows" && voiceEngine != "remote")
                 voiceEngine = "windows";

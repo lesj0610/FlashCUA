@@ -209,6 +209,7 @@ class DesktopHands(win.Hands):
     panel_pid = None
     pass_click = False
     user_at = give_back = None
+    task_active = None
     action_delay_ms = 0
 
     def __init__(self, desk, cmd="ctrl", typing_ms=1.0, *, draw=None, action_delay_ms=0):
@@ -284,24 +285,45 @@ class DesktopHands(win.Hands):
         x, y = self.at
         return (point.x - self.desk.left - x) ** 2 + (point.y - self.desk.top - y) ** 2 <= 4
 
+    def _task_busy(self):
+        return self.task_active is not None and self.task_active.is_set()
+
+    def _restore_user_cursor(self):
+        if self.user_at is None:
+            return
+        target_user = self.user_at
+        self.user_at = None
+        p = win.W.POINT()
+        if (not self.mouse_held
+                and not any(win.key_state(b) & 0x8000 for b in (1, 2, 4))
+                and win.cursor_pos(C.byref(p)) and self._at_target(p)):
+            win.user.SetCursorPos(*target_user)
+
+    def _let_go(self):
+        try:
+            super()._let_go()
+        finally:
+            self.give_back = None
+            self._restore_user_cursor()
+
     def _next_job(self):
-        # A pen tap moves the Windows pointer asynchronously. Like the Mac
-        # client, let the app receive it, then restore on the input thread
-        # only if the user hasn't moved and no further action has arrived.
+        # A pen tap moves the Windows pointer asynchronously. When idle
+        # (no active task), restore the user's cursor only if the user hasn't
+        # moved and no further action has arrived. While a task is running,
+        # keep the pointer at the last action so hover states stay open and
+        # the model's pointer feedback matches the last click/move.
         if self.give_back is not None:
             deadline, self.give_back = self.give_back, None
-            try:
-                job = self.q.get(timeout=max(0, deadline - time.perf_counter()))
-                # The queue barrier that acknowledges an action isn't input.
-                if job and job[1] and job[1][:2] == ("event", "noop"):
-                    self.give_back = deadline
-                return job
-            except queue.Empty:
-                p = win.W.POINT()
-                if (not self.active.is_set() and not self.mouse_held
-                        and not any(win.key_state(b) & 0x8000 for b in (1, 2, 4))
-                        and win.cursor_pos(C.byref(p)) and self._at_target(p) and self.q.empty()):
-                    win.user.SetCursorPos(*self.user_at)
+            if not self._task_busy():
+                try:
+                    job = self.q.get(timeout=max(0, deadline - time.perf_counter()))
+                    # The queue barrier that acknowledges an action isn't input.
+                    if job and job[1] and job[1][:2] == ("event", "noop"):
+                        self.give_back = deadline
+                    return job
+                except queue.Empty:
+                    if not self.active.is_set() and self.q.empty():
+                        self._restore_user_cursor()
         return super()._next_job()
 
     def perform(self, step):
@@ -314,7 +336,7 @@ class DesktopHands(win.Hands):
             if step[1] != "scroll" and self.point(step[2], 0):
                 self.draw(("event", "click", step[2][:2], []), self.units)
             super().perform(step)
-            if restore and not self.mouse_held and not self.active.is_set():
+            if restore and not self.mouse_held and not self.active.is_set() and not self._task_busy():
                 self.give_back = time.perf_counter() + .060
         else:
             super().perform(step)
@@ -330,6 +352,8 @@ class Conversation(cli.Run):
         super().__init__(args, task, out, desk, hands)
         self.events = events
         self.active = threading.Event()
+        if hasattr(hands, "task_active"):
+            hands.task_active = self.active
         self.words = []
         self.serial = 0
         self.overlap = False
@@ -446,8 +470,13 @@ class Conversation(cli.Run):
         self.events.put(("draw", (self, event)))
 
 
+_CAPTURE_TIERS = ("auto", "fast", "balanced", "high", "ultra")
+
+
 def _valid_capture_size(value):
     s = str(value or "").strip().lower()
+    if s in _CAPTURE_TIERS:
+        return s
     if "x" not in s:
         return None
     parts = s.split("x", 1)
@@ -480,7 +509,7 @@ class Client:
         self.jobs = {}
         self.last_screens = []
         self.last_selected_screen = 1
-        self.cli_capture_size = _valid_capture_size(getattr(args, "size", None)) or "1280x736"
+        self.cli_capture_size = _valid_capture_size(getattr(args, "size", None)) or "auto"
         self.last_capture_size = self.cli_capture_size
         self.device_id = ensure_device_id()
         self.hostname = socket.gethostname() or self.device_id
@@ -1194,7 +1223,7 @@ def main(argv, launch=None):
     parser.add_argument("--relay", help="Live server host:port")
     parser.add_argument("--display", type=int, help="monitor number, starting at 1")
     parser.add_argument("--timeout", type=float, default=300)
-    parser.add_argument("--size", default="1280x736")
+    parser.add_argument("--size", default="auto")
     parser.set_defaults(cmd="ctrl", typing_ms=1.0, machine=cli.WINDOWS_MACHINE)
     args = parser.parse_args(argv)
     win.physical_pixels()

@@ -333,9 +333,11 @@ def test_capture_size_presets_wired_across_settings_live_and_panel():
     live_cs = (WIN_DIR / "Live.cs").read_text(encoding="utf-8")
     panel_py = (ROOT / "live" / "panel.py").read_text(encoding="utf-8")
 
-    for preset in ("1280x736", "1536x864", "1920x1088"):
-        assert preset in settings_cs, f"Missing captureSize preset {preset} in Settings.cs"
-        assert preset in live_cs, f"Missing captureSize preset {preset} in Live.cs"
+    for tier in ("fast", "balanced", "high", "ultra"):
+        assert f'"{tier}"' in settings_cs, f"Missing captureSize tier {tier} in Settings.cs"
+        assert f'"{tier}"' in live_cs, f"Missing captureSize tier {tier} in Live.cs"
+    for legacy in ("1280x736", "1536x864", "1920x1088"):
+        assert legacy in settings_cs, f"Missing legacy captureSize compatibility {legacy} in Settings.cs"
 
     assert "_valid_capture_size" in panel_py
     assert "captureSizeItems" in live_cs

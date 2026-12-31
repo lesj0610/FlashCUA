@@ -425,11 +425,10 @@ class ScaledCapture:
 class Desk(Screen):
     """Capture one monitor, or a fixed foreground client area for desktop tests."""
 
-    def __init__(self, display=None, size=(1280, 736), *, window=None):
+    def __init__(self, display=None, size="auto", *, window=None):
+        from desk import fit_capture_size, parse_capture_size_spec
         physical_pixels()
-        self.size = tuple(size)
-        if len(size) != 2 or any(n <= 0 or n % 32 for n in size):
-            raise ValueError("the picture's sides must be positive multiples of 32")
+        parsed_size = parse_capture_size_spec(size)
         self.window = window
         self.panel = self.window_filter = None
         self.local, self.waited = False, 0.0
@@ -459,6 +458,7 @@ class Desk(Screen):
         self.left, self.top, self.W, self.H = self.box
         if min(self.W, self.H) <= 0:
             raise RuntimeError("no visible desktop")
+        self.size = fit_capture_size(self.W, self.H, parsed_size)
         self.check()
 
     def check(self):

@@ -697,8 +697,8 @@ def desktop(a):
 
 
 def capture(a):
-    w, h = (int(x) for x in a.size.lower().split("x"))
-    return desktop(a).Desk(a.display, (w, h))
+    from desk import parse_capture_size_spec
+    return desktop(a).Desk(a.display, parse_capture_size_spec(a.size))
 
 
 def load_key():
@@ -716,8 +716,8 @@ def setup_env(a):
     options = dict(json.loads(a.options)) if a.options else {}
     if a.machine: options["machine"] = a.machine
     adapter = desktop(a)
-    w, h = (int(x) for x in a.size.lower().split("x"))
-    desk = adapter.Desk(a.display, (w, h))
+    from desk import parse_capture_size_spec
+    desk = adapter.Desk(a.display, parse_capture_size_spec(a.size))
     return options, desk, adapter.Hands(desk, cmd=a.cmd, typing_ms=a.typing_ms)
 
 
@@ -814,7 +814,8 @@ def cmd_look(a):
 
 def cmd_act(a):
     adapter = desktop(a)
-    d = adapter.Desk(a.display, tuple(int(x) for x in a.size.lower().split("x")))
+    from desk import parse_capture_size_spec
+    d = adapter.Desk(a.display, parse_capture_size_spec(a.size))
     h = adapter.Hands(d, cmd=a.cmd, typing_ms=a.typing_ms)
     h.units = tuple(float(x) for x in a.units.split(","))
     done = threading.Event(); steps = Reader().feed(a.program)
@@ -853,7 +854,7 @@ def main():
     def common(p):
         p.add_argument("--display", help="monitor number, 1-based (default primary)" if WINDOWS else "X display (default $DISPLAY)")
         if not WINDOWS: p.add_argument("--xvfb", metavar="WxH", help="start a virtual display of this size for the run (Xvfb)")
-        p.add_argument("--size", default="1280x736", help="pictures sent, WxH, multiples of 32")
+        p.add_argument("--size", default="auto", help="pictures sent: auto/fast/balanced/high/ultra or WxH (multiples of 32)")
         p.add_argument("--cmd", default="ctrl", choices=["ctrl", "super"], help="what cmd! means here"); p.add_argument("--typing-ms", type=float, default=1.0, help="ms between typed characters")
     for name in ("run", "batch"):
         p = sub.add_parser(name); p.add_argument("task" if name == "run" else "file"); common(p)
