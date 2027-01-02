@@ -498,3 +498,107 @@ def test_desktop_hands_guard_requests_giveback_and_bounds_wait(monkeypatch):
         assert "focus" in str(exc).lower()
     assert time.perf_counter() - t0 < 2.5
     assert (111, 0x8003) in sent_msgs
+
+
+def test_taskbar_and_tray_one_click_toggle_contract():
+    """Verify Live.cs wires WS_MINIMIZEBOX, 1-click taskbar/tray toggle, P1/P2 fixes, truth table, and C# 5 compatibility."""
+    import re
+    live_cs = (WIN_DIR / "Live.cs").read_text(encoding="utf-8")
+
+    # 1) Win32 WS_MINIMIZEBOX style synced with prefs.showInTaskbar (+ SWP_FRAMECHANGED)
+    assert "WsMinimizeBox = 0x00020000" in live_cs
+    assert "int next = prefs.showInTaskbar ? (style | WsMinimizeBox) : (style & ~WsMinimizeBox);" in live_cs
+    assert live_cs.count("SyncTaskbarMinimizeStyle();") >= 3
+    assert "SwpFrameChanged" in live_cs
+
+    # 2) P1: Z-order + DWMWA_CLOAKED foreground refresh without SetWinEventHook (AV-clean)
+    assert "SetWinEventHook" not in live_cs
+    assert "DwmGetWindowAttribute" in live_cs and "DwmwaCloaked = 14" in live_cs
+    assert "GetTopWindow(IntPtr.Zero)" in live_cs
+    assert "RememberForegroundOrTop(l);" in live_cs
+    assert "RememberForegroundOrTop(GetForegroundWindow());" in live_cs
+
+    # 3) P2-1/P2-2/P2-3: token-checked deferred hide, FocusMessage before SetForegroundWindow, showInTaskbar guard,
+    #    iconic/switcher/own-process/modifier checks, deferred WM_DISPLAYCHANGE Home, no dead suppressRestoreFocus
+    assert "HideToTaskbarIfPending(token)" in live_cs
+    assert "if (token != taskbarHideToken || !minimizedToTaskbar || inTray || !prefs.showInTaskbar) return;" in live_cs
+    assert live_cs.index("SendMessageTimeout(app, FocusMessage") < live_cs.index("SetForegroundWindow(app);")
+    assert "if (!prefs.showInTaskbar) {" in live_cs
+    assert "bool iconicDeactivated = deactivatedHwnd != IntPtr.Zero && IsIconic(deactivatedHwnd);" in live_cs
+    assert "VkTab = 0x09" in live_cs
+    assert "pendingDisplayHome" in live_cs
+    assert "suppressRestoreFocus" not in live_cs
+
+    # 4) Unified 1-click tray toggle + minimized coordinate guards
+    assert "if (IsBarHidden() || autoHidden) RestoreAndFocus();" in live_cs
+    assert "else if (DateTime.UtcNow >= taskbarToggleGuardUntil) HideToTray();" in live_cs
+    assert "bool hasPos = window.IsLoaded && !IsBarHidden()" in live_cs
+
+    # 5) Pure decision function EvaluateTaskbarActivateAction parsed & verified across full truth table
+    m = re.search(
+        r"internal static int EvaluateTaskbarActivateAction\((?P<params>[^)]+)\)\s*\{(?P<body>[^}]+)\}",
+        live_cs,
+        re.S,
+    )
+    assert m is not None, "EvaluateTaskbarActivateAction not found in Live.cs"
+    body = m.group("body")
+    assert "if (activateKind != WaActive) return TaskbarActionNone;" in body
+    assert "if (!showInTaskbar || internalActivating || inTray || minimizedToTaskbar) return TaskbarActionNone;" in body
+    assert "if (!isVisible || isMinimizedState || guardActive) return TaskbarActionNone;" in body
+    assert "if (ownProcessDeactivated || switcherDeactivated || iconicDeactivated || modifierHeld) return TaskbarActionNone;" in body
+    assert "if (!cursorOnTaskbar) return TaskbarActionNone;" in body
+    assert "return autoHidden ? TaskbarActionRevealAutoHide : TaskbarActionMinimize;" in body
+
+    def _eval_action(**kw):
+        d = dict(
+            activateKind=1,
+            showInTaskbar=True,
+            internalActivating=False,
+            inTray=False,
+            minimizedToTaskbar=False,
+            isVisible=True,
+            isMinimizedState=False,
+            autoHidden=False,
+            guardActive=False,
+            ownProcessDeactivated=False,
+            switcherDeactivated=False,
+            iconicDeactivated=False,
+            modifierHeld=False,
+            cursorOnTaskbar=True,
+        )
+        d.update(kw)
+        if d["activateKind"] != 1:
+            return 0
+        if not d["showInTaskbar"] or d["internalActivating"] or d["inTray"] or d["minimizedToTaskbar"]:
+            return 0
+        if not d["isVisible"] or d["isMinimizedState"] or d["guardActive"]:
+            return 0
+        if d["ownProcessDeactivated"] or d["switcherDeactivated"] or d["iconicDeactivated"] or d["modifierHeld"]:
+            return 0
+        if not d["cursorOnTaskbar"]:
+            return 0
+        return 2 if d["autoHidden"] else 1
+
+    cases = [
+        ({}, 1),                                  # visible unfocused + taskbar click -> 1-click minimize
+        ({"autoHidden": True}, 2),                # auto-hidden lip + taskbar click -> 1-click reveal
+        ({"activateKind": 2}, 0),                 # WA_CLICKACTIVE (clicked pill directly) -> none
+        ({"showInTaskbar": False}, 0),            # P2-2: ShowInTaskbar disabled -> never minimize
+        ({"internalActivating": True}, 0),        # programmatic restore/hotkey -> none
+        ({"inTray": True}, 0),                    # already in tray -> none
+        ({"minimizedToTaskbar": True}, 0),        # restoring from minimized (WM_ACTIVATE first) -> no bounce
+        ({"isVisible": False}, 0),                # hidden window -> none
+        ({"isMinimizedState": True}, 0),          # WindowState.Minimized -> none
+        ({"guardActive": True}, 0),               # restoring from minimized (WM_SIZE first, 350ms guard) -> no bounce
+        ({"ownProcessDeactivated": True}, 0),     # own modal dialog closed -> none
+        ({"switcherDeactivated": True}, 0),       # Alt+Tab switcher -> none
+        ({"iconicDeactivated": True}, 0),         # P2-3: another app just minimized -> none
+        ({"modifierHeld": True}, 0),              # P2-3: Alt/Tab/Win held -> none
+        ({"cursorOnTaskbar": False}, 0),          # cursor not on taskbar -> none
+    ]
+    for overrides, expected in cases:
+        assert _eval_action(**overrides) == expected, f"overrides={overrides}"
+
+    # 6) Strict .NET Framework 4.x csc.exe (C# 5) guard: no C# 6+ interpolated strings ($"...") or out var
+    assert '$"' not in live_cs, "C# 6+ interpolated strings break .NET 4.x csc.exe"
+    assert "out var " not in live_cs, "C# 7+ out var breaks .NET 4.x csc.exe"

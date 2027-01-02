@@ -69,12 +69,21 @@ namespace FlashCUA {
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
         [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+        [DllImport("user32.dll")] static extern IntPtr GetTopWindow(IntPtr hWnd);
         [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
         [DllImport("user32.dll")] static extern IntPtr FindWindow(string cls, string name);
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int key);
         [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int key, int value);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT pt);
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
         [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT pt);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
         [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
@@ -95,6 +104,14 @@ namespace FlashCUA {
         enum AnchorV { Top, Bottom }
 
         const int FocusMessage = 0x8001, PassClickMessage = 0x8002, GiveBackMessage = 0x8003;
+        const int WmActivate = 0x0006, WaActive = 1;
+        const int WmSysCommand = 0x0112, ScMinimize = 0xF020, ScRestore = 0xF120;
+        const int GwlStyle = -16, WsMinimizeBox = 0x00020000;
+        const int DwmwaCloaked = 14, WsExTopmost = 0x00000008;
+        const uint SwpNoSize = 0x0001, SwpNoMove = 0x0002, SwpNoZOrder = 0x0004, SwpNoActivate = 0x0010, SwpFrameChanged = 0x0020;
+        const uint GaRoot = 2;
+        const int VkTab = 0x09, VkMenu = 0x12, VkLWin = 0x5B, VkRWin = 0x5C;
+        const int TaskbarActionNone = 0, TaskbarActionMinimize = 1, TaskbarActionRevealAutoHide = 2;
         const int WmHotkey = 0x0312, HotkeyId = 0x4643;
         const int WhKeyboardLl = 13, WhMouseLl = 14;
         const int WmKeyDown = 0x0100, WmSysKeyDown = 0x0104;
@@ -157,7 +174,9 @@ namespace FlashCUA {
         double anchorX, anchorY;
         Rect anchorArea = SystemParameters.WorkArea;
         bool working, paused = true, loading, failed, listening, saveScreenshots, reportReady;
-        bool hovering, menuOpen, menuOpenedExpanded, autoHidden, inTray, hotkeyRegistered, compactCollapsed;
+        bool hovering, menuOpen, menuOpenedExpanded, autoHidden, inTray, minimizedToTaskbar, hotkeyRegistered, compactCollapsed;
+        bool internalActivating, pendingDisplayHome;
+        int taskbarHideToken;
         bool envHasKey, localMode;
         string activeRelay = "", launcherPath = "";
         bool controlEnabled = true, controlRunning, hermesInstalled, hubConnected;
@@ -168,6 +187,7 @@ namespace FlashCUA {
         DateTime autoHideLeaveAt = DateTime.MinValue;
         DateTime focusHoldUntil = DateTime.MinValue;
         DateTime inputMonitorArmAt = DateTime.MinValue;
+        DateTime taskbarToggleGuardUntil = DateTime.MinValue;
         int screen = 1, serial;
         string startup = "", pauseReason = null;
 
@@ -184,8 +204,10 @@ namespace FlashCUA {
                 if (!first) {
                     IntPtr app = FindWindow(null, "FlashCUA Live");
                     if (app != IntPtr.Zero) {
+                        IntPtr res;
+                        if (SendMessageTimeout(app, FocusMessage, IntPtr.Zero, IntPtr.Zero, 2, 500, out res) == IntPtr.Zero)
+                            PostMessage(app, FocusMessage, IntPtr.Zero, IntPtr.Zero);
                         SetForegroundWindow(app);
-                        PostMessage(app, FocusMessage, IntPtr.Zero, IntPtr.Zero);
                     }
                     return;
                 }
@@ -250,6 +272,8 @@ namespace FlashCUA {
             window.SourceInitialized += delegate {
                 hwnd = new WindowInteropHelper(window).Handle;
                 HwndSource.FromHwnd(hwnd).AddHook(Hook);
+                SyncTaskbarMinimizeStyle();
+                taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(400);
                 marks.Prepare();
                 SetupTray();
                 ApplySettings(reposition: true);
@@ -257,6 +281,7 @@ namespace FlashCUA {
                 Send(new { kind = "open", hwnd = hwnd.ToInt64() });
                 new Thread(Read) { IsBackground = true, Name = "Live events" }.Start();
             };
+            window.StateChanged += OnWindowStateChanged;
             window.Closed += delegate {
                 SetInputMonitor(false);
                 speech.Off();
@@ -585,59 +610,236 @@ namespace FlashCUA {
             }
         }
 
+        bool IsBarHidden() {
+            return inTray || minimizedToTaskbar || !window.IsVisible || window.WindowState == WindowState.Minimized;
+        }
+
+        void SyncTaskbarMinimizeStyle() {
+            if (hwnd == IntPtr.Zero) return;
+            int style = GetWindowLong(hwnd, GwlStyle);
+            int next = prefs.showInTaskbar ? (style | WsMinimizeBox) : (style & ~WsMinimizeBox);
+            if (next != style) {
+                SetWindowLong(hwnd, GwlStyle, next);
+                SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
+                    SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
+            }
+        }
+
+        static string GetWindowClassName(IntPtr w) {
+            if (w == IntPtr.Zero) return "";
+            var sb = new StringBuilder(128);
+            int len = GetClassName(w, sb, sb.Capacity);
+            return len > 0 ? sb.ToString(0, len) : "";
+        }
+
+        static bool IsTaskbarWindow(IntPtr w) {
+            if (w == IntPtr.Zero) return false;
+            IntPtr root = GetAncestor(w, GaRoot);
+            if (root == IntPtr.Zero) root = w;
+            string cls = GetWindowClassName(root);
+            return cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd";
+        }
+
+        static bool IsSwitcherWindow(IntPtr w) {
+            if (w == IntPtr.Zero) return false;
+            IntPtr root = GetAncestor(w, GaRoot);
+            if (root == IntPtr.Zero) root = w;
+            string cls = GetWindowClassName(root);
+            return cls == "XamlExplorerHostIslandWindow" || cls == "MultitaskingViewFrame" || cls == "TaskSwitcherWnd";
+        }
+
+        static bool IsCloakedWindow(IntPtr w) {
+            if (w == IntPtr.Zero) return false;
+            try {
+                int cloaked = 0;
+                return DwmGetWindowAttribute(w, DwmwaCloaked, out cloaked, sizeof(int)) == 0 && cloaked != 0;
+            } catch {
+                return false;
+            }
+        }
+
+        bool IsOwnProcessWindow(IntPtr w) {
+            if (w == IntPtr.Zero) return false;
+            uint pid;
+            GetWindowThreadProcessId(w, out pid);
+            return pid != 0 && pid == selfPid;
+        }
+
+        static bool IsPointOnTaskbar(POINT pt) {
+            IntPtr under = WindowFromPoint(pt);
+            return under != IntPtr.Zero && IsTaskbarWindow(under);
+        }
+
+        internal static int EvaluateTaskbarActivateAction(
+            int activateKind,
+            bool showInTaskbar,
+            bool internalActivating,
+            bool inTray,
+            bool minimizedToTaskbar,
+            bool isVisible,
+            bool isMinimizedState,
+            bool autoHidden,
+            bool guardActive,
+            bool ownProcessDeactivated,
+            bool switcherDeactivated,
+            bool iconicDeactivated,
+            bool modifierHeld,
+            bool cursorOnTaskbar) {
+            if (activateKind != WaActive) return TaskbarActionNone;
+            if (!showInTaskbar || internalActivating || inTray || minimizedToTaskbar) return TaskbarActionNone;
+            if (!isVisible || isMinimizedState || guardActive) return TaskbarActionNone;
+            if (ownProcessDeactivated || switcherDeactivated || iconicDeactivated || modifierHeld) return TaskbarActionNone;
+            if (!cursorOnTaskbar) return TaskbarActionNone;
+            return autoHidden ? TaskbarActionRevealAutoHide : TaskbarActionMinimize;
+        }
+
+        int ClassifyTaskbarActivate(IntPtr deactivatedHwnd, int activateKind) {
+            bool modifierHeld =
+                (GetAsyncKeyState(VkMenu) & 0x8000) != 0 ||
+                (GetAsyncKeyState(VkTab) & 0x8000) != 0 ||
+                (GetAsyncKeyState(VkLWin) & 0x8000) != 0 ||
+                (GetAsyncKeyState(VkRWin) & 0x8000) != 0;
+            bool iconicDeactivated = deactivatedHwnd != IntPtr.Zero && IsIconic(deactivatedHwnd);
+            POINT pt;
+            bool cursorOnTaskbar = GetCursorPos(out pt) && IsPointOnTaskbar(pt);
+            return EvaluateTaskbarActivateAction(
+                activateKind,
+                prefs.showInTaskbar,
+                internalActivating,
+                inTray,
+                minimizedToTaskbar,
+                window.IsVisible,
+                window.WindowState == WindowState.Minimized,
+                autoHidden,
+                DateTime.UtcNow < taskbarToggleGuardUntil,
+                IsOwnProcessWindow(deactivatedHwnd),
+                IsSwitcherWindow(deactivatedHwnd),
+                iconicDeactivated,
+                modifierHeld,
+                cursorOnTaskbar);
+        }
+
+        void HideToTaskbarIfPending(int token) {
+            if (token != taskbarHideToken || !minimizedToTaskbar || inTray || !prefs.showInTaskbar) return;
+            HideToTaskbar();
+        }
+
+        void HideToTaskbar() {
+            if (inTray || !prefs.showInTaskbar) return;
+            menu.IsOpen = false;
+            edgePoll.Stop();
+            focusHoldUntil = DateTime.MinValue;
+            minimizedToTaskbar = true;
+            taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(350);
+            if (autoHidden) SetAutoHidden(false);
+            GiveBack();
+            if (window.WindowState != WindowState.Minimized)
+                window.WindowState = WindowState.Minimized;
+            SyncMenuChecks();
+        }
+
+        void OnWindowStateChanged(object sender, EventArgs e) {
+            if (window.WindowState == WindowState.Minimized) {
+                if (!prefs.showInTaskbar) {
+                    RestoreFromTray(focus: false);
+                    return;
+                }
+                minimizedToTaskbar = true;
+                taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(350);
+                menu.IsOpen = false;
+                edgePoll.Stop();
+                focusHoldUntil = DateTime.MinValue;
+                if (autoHidden) SetAutoHidden(false);
+                if (GetForegroundWindow() == hwnd) GiveBack();
+                SyncMenuChecks();
+            } else if (window.WindowState == WindowState.Normal && minimizedToTaskbar) {
+                minimizedToTaskbar = false;
+                taskbarHideToken++;
+                taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(350);
+                if (!inTray) FinishRestore(focus: true);
+            }
+        }
+
+        void FinishRestore(bool focus) {
+            bool prevInternal = internalActivating;
+            internalActivating = true;
+            try {
+                if (autoHidden) SetAutoHidden(false);
+                if (focus) {
+                    focusHoldUntil = DateTime.UtcNow.AddMilliseconds(400);
+                    SetCompactCollapsed(false);
+                    inputHost.UpdateLayout();
+                }
+                if (pendingDisplayHome) {
+                    pendingDisplayHome = false;
+                    Home();
+                } else {
+                    Place();
+                }
+                if (prefs.displayMode == "autohide") {
+                    autoHideLeaveAt = DateTime.UtcNow;
+                    if (!edgePoll.IsEnabled) edgePoll.Start();
+                }
+                if (focus) {
+                    if (hwnd != IntPtr.Zero) SetForegroundWindow(hwnd);
+                    window.Activate();
+                    input.Focus();
+                    Keyboard.Focus(input);
+                    if (!window.IsActive || !input.IsKeyboardFocused) {
+                        hoverLeaveTimer.Stop();
+                        hoverLeaveTimer.Interval = TimeSpan.FromMilliseconds(450);
+                        hoverLeaveTimer.Start();
+                    }
+                }
+            } finally {
+                internalActivating = prevInternal;
+            }
+            SyncMenuChecks();
+            UpdateVisualState();
+        }
+
         void HideToTray() {
             if (!prefs.showTrayIcon) {
                 prefs.showTrayIcon = true;
                 ConfigStore.SavePanel(prefs);
             }
             if (trayIcon != null) trayIcon.Visible = true;
+            menu.IsOpen = false;
             edgePoll.Stop();
             focusHoldUntil = DateTime.MinValue;
-            if (autoHidden) SetAutoHidden(false);
+            taskbarHideToken++;
             inTray = true;
+            minimizedToTaskbar = false;
+            taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(350);
+            if (autoHidden) SetAutoHidden(false);
             GiveBack();
             window.Hide();
             SyncMenuChecks();
         }
 
         void RestoreFromTray(bool focus) {
-            if (inTray) {
-                inTray = false;
-                window.Show();
-                window.WindowState = WindowState.Normal;
+            bool wasHidden = IsBarHidden();
+            if (wasHidden) taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(350);
+            taskbarHideToken++;
+            inTray = false;
+            minimizedToTaskbar = false;
+            bool prevInternal = internalActivating;
+            internalActivating = true;
+            try {
+                if (!window.IsVisible) window.Show();
+                if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
+                FinishRestore(focus);
+            } finally {
+                internalActivating = prevInternal;
             }
-            if (autoHidden) SetAutoHidden(false);
-            if (focus) {
-                focusHoldUntil = DateTime.UtcNow.AddMilliseconds(400);
-                SetCompactCollapsed(false);
-                inputHost.UpdateLayout();
-            }
-            Place();
-            if (prefs.displayMode == "autohide") {
-                autoHideLeaveAt = DateTime.UtcNow;
-                if (!edgePoll.IsEnabled) edgePoll.Start();
-            }
-            if (focus) {
-                if (hwnd != IntPtr.Zero) SetForegroundWindow(hwnd);
-                window.Activate();
-                input.Focus();
-                Keyboard.Focus(input);
-                if (!window.IsActive || !input.IsKeyboardFocused) {
-                    hoverLeaveTimer.Stop();
-                    hoverLeaveTimer.Interval = TimeSpan.FromMilliseconds(450);
-                    hoverLeaveTimer.Start();
-                }
-            }
-            SyncMenuChecks();
-            UpdateVisualState();
         }
 
         void RestoreAndFocus() { RestoreFromTray(focus: true); }
 
         void ToggleFromTray() {
-            if (inTray || !window.IsVisible) RestoreAndFocus();
-            else if (window.IsActive && input.IsKeyboardFocused) HideToTray();
-            else RestoreAndFocus();
+            RememberForegroundOrTop(GetForegroundWindow());
+            if (IsBarHidden() || autoHidden) RestoreAndFocus();
+            else if (DateTime.UtcNow >= taskbarToggleGuardUntil) HideToTray();
         }
 
         // ---- Global hotkey presets
@@ -669,6 +871,7 @@ namespace FlashCUA {
                 hotkeyRegistered = false;
                 SetHotkey(prefs.hotkeyPreset);
             }
+            SyncTaskbarMinimizeStyle();
         }
 
         // ---- Dialog triggers
@@ -1221,16 +1424,19 @@ namespace FlashCUA {
             if (prefs.dockPosition != prevDock) ConfigStore.SavePanel(prefs);
             if (window.Topmost != prefs.alwaysOnTop) window.Topmost = prefs.alwaysOnTop;
             if (window.ShowInTaskbar != prefs.showInTaskbar) {
+                if (!prefs.showInTaskbar && (minimizedToTaskbar || window.WindowState == WindowState.Minimized))
+                    RestoreFromTray(focus: false);
                 window.ShowInTaskbar = prefs.showInTaskbar;
                 EnsureHwndHook();
             }
+            SyncTaskbarMinimizeStyle();
             if (trayIcon != null) trayIcon.Visible = prefs.showTrayIcon || inTray;
             SetHotkey(prefs.hotkeyPreset);
             SetInputMonitor(working);
             if (prefs.displayMode == "autohide") {
                 if (reposition) Home();
                 autoHideLeaveAt = DateTime.UtcNow;
-                if (!inTray) edgePoll.Start();
+                if (!IsBarHidden()) edgePoll.Start();
             } else {
                 edgePoll.Stop();
                 if (autoHidden) SetAutoHidden(false);
@@ -1260,23 +1466,56 @@ namespace FlashCUA {
         }
 
         IntPtr Hook(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) {
-            if (msg == 0x21) Remember(GetForegroundWindow()); // WM_MOUSEACTIVATE
-            if (msg == 6 && (w.ToInt64() & 0xffff) != 0) Remember(l); // WM_ACTIVATE
+            if (msg == 0x21) RememberForegroundOrTop(GetForegroundWindow()); // WM_MOUSEACTIVATE
+            if (msg == WmSysCommand) {
+                int cmd = (int)(w.ToInt64() & 0xFFF0);
+                if (cmd == ScMinimize) {
+                    if (!prefs.showInTaskbar) {
+                        handled = true;
+                        return IntPtr.Zero;
+                    }
+                    minimizedToTaskbar = true;
+                    taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(350);
+                    if (!IsUsableExternalTarget(previous)) RememberForegroundOrTop(IntPtr.Zero);
+                    if (GetForegroundWindow() == hwnd) GiveBack();
+                } else if (cmd == ScRestore) {
+                    taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(350);
+                }
+            }
+            if (msg == WmActivate) {
+                int act = (int)(w.ToInt64() & 0xffff);
+                if (act != 0) {
+                    RememberForegroundOrTop(l);
+                    int action = ClassifyTaskbarActivate(l, act);
+                    if (action == TaskbarActionMinimize) {
+                        int token = ++taskbarHideToken;
+                        minimizedToTaskbar = true;
+                        taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(350);
+                        window.Dispatcher.BeginInvoke(new Action(() => HideToTaskbarIfPending(token)));
+                    } else if (action == TaskbarActionRevealAutoHide) {
+                        taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(350);
+                        window.Dispatcher.BeginInvoke(new Action(RestoreAndFocus));
+                    }
+                }
+            }
             if (msg == 0x7e) { // WM_DISPLAYCHANGE
                 window.Dispatcher.BeginInvoke(new Action(() => {
                     if (working || !paused) Pause();
-                    Home();
+                    if (IsBarHidden()) pendingDisplayHome = true;
+                    else Home();
                     Send(new { kind = "screens" });
                 }));
             }
             if (msg == FocusMessage) {
+                taskbarHideToken++;
+                taskbarToggleGuardUntil = DateTime.UtcNow.AddMilliseconds(400);
                 RestoreAndFocus();
                 Home();
                 handled = true;
             }
             if (msg == WmHotkey && w.ToInt32() == HotkeyId) {
-                Remember(GetForegroundWindow());
-                if (inTray || !window.IsVisible || autoHidden || !window.IsActive || !input.IsKeyboardFocused)
+                RememberForegroundOrTop(GetForegroundWindow());
+                if (IsBarHidden() || autoHidden || !window.IsActive || !input.IsKeyboardFocused)
                     RestoreAndFocus();
                 else
                     GiveBack();
@@ -1311,28 +1550,48 @@ namespace FlashCUA {
             GetWindowThreadProcessId(w, out pid);
             return pid != 0 && pid != selfPid;
         }
+        bool IsUsableExternalTarget(IntPtr w) {
+            if (!IsExternalWindow(w) || IsIconic(w)) return false;
+            if (IsTaskbarWindow(w) || IsSwitcherWindow(w) || IsCloakedWindow(w)) return false;
+            if (w == GetShellWindow()) return false;
+            int ex = GetWindowLong(w, -20);
+            if ((ex & 0x08000080) != 0) return false; // skip WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            RECT r;
+            return GetWindowRect(w, out r) && (r.Right - r.Left) > 0 && (r.Bottom - r.Top) > 0;
+        }
+        IntPtr FindTopExternalWindow() {
+            IntPtr topmostFallback = IntPtr.Zero;
+            int hops = 0;
+            for (IntPtr w = GetTopWindow(IntPtr.Zero); w != IntPtr.Zero && hops < 512; w = GetWindow(w, GwHwndNext), hops++) {
+                if (!IsUsableExternalTarget(w)) continue;
+                int ex = GetWindowLong(w, -20);
+                if ((ex & WsExTopmost) == 0) return w;
+                if (topmostFallback == IntPtr.Zero) topmostFallback = w;
+            }
+            return topmostFallback;
+        }
         void Remember(IntPtr w) {
-            if (IsExternalWindow(w)) previous = w;
+            if (IsUsableExternalTarget(w)) previous = w;
+        }
+        void RememberForegroundOrTop(IntPtr candidate) {
+            if (IsUsableExternalTarget(candidate)) {
+                previous = candidate;
+                return;
+            }
+            IntPtr top = FindTopExternalWindow();
+            if (top != IntPtr.Zero) previous = top;
         }
         bool GiveBack() {
             focusHoldUntil = DateTime.MinValue;
             if (GetForegroundWindow() != hwnd) return true;
             Keyboard.ClearFocus();
-            if (IsExternalWindow(previous) && !IsIconic(previous))
+            if (IsUsableExternalTarget(previous))
                 SetForegroundWindow(previous);
             if (GetForegroundWindow() == hwnd) {
-                int hops = 0;
-                for (IntPtr w = GetWindow(hwnd, GwHwndNext); w != IntPtr.Zero && hops < 512; w = GetWindow(w, GwHwndNext), hops++) {
-                    if (!IsExternalWindow(w) || IsIconic(w)) continue;
-                    int ex = GetWindowLong(w, -20);
-                    if ((ex & 0x08000080) != 0) continue; // skip WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
-                    RECT r;
-                    if (!GetWindowRect(w, out r) || (r.Right - r.Left) <= 0 || (r.Bottom - r.Top) <= 0) continue;
-                    SetForegroundWindow(w);
-                    if (GetForegroundWindow() != hwnd) {
-                        previous = w;
-                        break;
-                    }
+                IntPtr top = FindTopExternalWindow();
+                if (top != IntPtr.Zero) {
+                    SetForegroundWindow(top);
+                    if (GetForegroundWindow() != hwnd) previous = top;
                 }
             }
             if (GetForegroundWindow() == hwnd) {
@@ -1358,7 +1617,7 @@ namespace FlashCUA {
 
         Rect CurrentMonitorWorkAreaDip() {
             var pt = new POINT { X = 0, Y = 0 };
-            bool hasPos = window.IsLoaded && window.ActualWidth > 0 && window.ActualHeight > 0;
+            bool hasPos = window.IsLoaded && !IsBarHidden() && window.ActualWidth > 0 && window.ActualHeight > 0;
             if (hasPos) {
                 var src = PresentationSource.FromVisual(window);
                 if (src != null && src.CompositionTarget != null) {
@@ -1414,7 +1673,7 @@ namespace FlashCUA {
         }
 
         void Place() {
-            if (inTray) return;
+            if (IsBarHidden()) return;
             double w = window.ActualWidth;
             double h = window.ActualHeight;
             double left;
@@ -1456,7 +1715,7 @@ namespace FlashCUA {
         }
 
         void EdgePollTick(object sender, EventArgs e) {
-            if (prefs.displayMode != "autohide" || inTray) return;
+            if (prefs.displayMode != "autohide" || IsBarHidden()) return;
             POINT devCursor;
             if (!GetCursorPos(out devCursor)) return;
             var cursor = GetFromDeviceMatrix().Transform(new WpfPoint(devCursor.X, devCursor.Y));
@@ -1783,7 +2042,7 @@ namespace FlashCUA {
                             : text;
                         Chip(shownErr, "error", failed ? 0 : prefs.resultDurationSec);
                         if (prefs.soundOnDone) SystemSounds.Exclamation.Play();
-                        if (inTray && prefs.trayNotifications && trayIcon != null && !string.IsNullOrWhiteSpace(shownErr))
+                        if ((inTray || minimizedToTaskbar) && prefs.trayNotifications && trayIcon != null && !string.IsNullOrWhiteSpace(shownErr))
                             trayIcon.ShowBalloonTip(4000, "FlashCUA Error", shownErr, Forms.ToolTipIcon.Error);
                     }
                     break;
@@ -1803,7 +2062,7 @@ namespace FlashCUA {
                     State();
                     Chip(text, "result", prefs.resultDurationSec);
                     if (prefs.soundOnDone) SystemSounds.Asterisk.Play();
-                    if (inTray && prefs.trayNotifications && trayIcon != null && !string.IsNullOrWhiteSpace(text))
+                    if ((inTray || minimizedToTaskbar) && prefs.trayNotifications && trayIcon != null && !string.IsNullOrWhiteSpace(text))
                         trayIcon.ShowBalloonTip(4000, "FlashCUA", text, Forms.ToolTipIcon.Info);
                     break;
             }
